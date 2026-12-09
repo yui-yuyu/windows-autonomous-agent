@@ -15,6 +15,11 @@ public sealed class ToolDefinition
     /// 許可する第1引数（サブコマンド／スイッチ）の一覧。空なら引数制限なし。
     /// </summary>
     public List<string> AllowedArguments { get; set; } = new();
+    /// <summary>
+    /// 起動時検証で疎通確認に使う引数（例: ["--version"]）。任意項目。
+    /// 指定があれば短いタイムアウトで実行し、終了コード 0 をもって検証OKとする。
+    /// </summary>
+    public List<string> VersionArgs { get; set; } = new();
     public int TimeoutSeconds { get; set; } = 60;
     /// <summary>true の場合、実行前に上司役の承認が必須。</summary>
     public bool RequiresApproval { get; set; }

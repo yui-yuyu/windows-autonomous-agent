@@ -125,8 +125,41 @@ public sealed class AgentSettings
         && Uri.TryCreate(ResolvedAzureEndpoint, UriKind.Absolute, out _)
         && !string.IsNullOrWhiteSpace(ResolvedAzureDeploymentName);
 
-    /// <summary>ファイルツールの作業ルート。</summary>
+    /// <summary>ファイルツールの作業ルート（直接指定する場合のみ）。</summary>
     public string WorkRoot { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 実際に使う作業ルート。優先順位は 環境変数／.env の AGENT_WORK_ROOT ＞
+    /// プロパティ WorkRoot ＞ 既定の %AppData%\WindowsAutonomousAgent\work。
+    /// ファイルツールはこのフォルダ配下しか触れない。
+    /// </summary>
+    public string ResolvedWorkRoot
+    {
+        get
+        {
+            var configured = GetConfiguredValue("AGENT_WORK_ROOT");
+            if (!string.IsNullOrWhiteSpace(configured))
+            {
+                return Path.GetFullPath(configured);
+            }
+            if (!string.IsNullOrWhiteSpace(WorkRoot))
+            {
+                return Path.GetFullPath(WorkRoot);
+            }
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "WindowsAutonomousAgent", "work");
+        }
+    }
+
+    /// <summary>
+    /// 実際に使うスキルフォルダ。相対指定なら実行ファイルの場所を基準に解決する
+    /// （配布物では exe 隣の skills フォルダを指す）。
+    /// </summary>
+    public string ResolvedSkillsRoot =>
+        Path.IsPathRooted(SkillsRoot)
+            ? SkillsRoot
+            : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, SkillsRoot));
 
     /// <summary>状態ファイルの保存先。既定は %AppData%/WindowsAutonomousAgent/state.json。</summary>
     public string StateFilePath { get; set; } = Path.Combine(

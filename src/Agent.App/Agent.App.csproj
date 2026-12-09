@@ -18,4 +18,10 @@
     <ProjectReference Include="..\Agent.Core\Agent.Core.csproj" />
   </ItemGroup>
 
+  <!-- 配布物でも exe 隣の config/tools.json と skills/ を探索できるよう、出力へコピーする -->
+  <ItemGroup>
+    <None Include="..\..\config\tools.json" Link="config\tools.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\skills\**\*" Link="skills\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

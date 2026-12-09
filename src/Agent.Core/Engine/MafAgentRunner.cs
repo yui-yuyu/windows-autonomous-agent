@@ -3,9 +3,12 @@ using System.ClientModel.Primitives;
 using System.Text.Json;
 using Agent.Core.Models;
 using Agent.Core.Settings;
+using Agent.Core.Skills;
+using Agent.Core.Tools;
 using Azure.AI.OpenAI;
 using Azure.Identity;
 using Microsoft.Agents.AI;
+using Microsoft.Extensions.AI;
 using OpenAI.Responses;
 
 namespace Agent.Core.Engine;
@@ -25,6 +28,9 @@ namespace Agent.Core.Engine;
 /// トークン使用量は AgentResponse.Usage を優先し、取れない場合はセッションログ側で
 /// レスポンスボディから拾った usage の合計にフォールバックする。キャッシュ内訳
 /// （リード／ライト）も同様に追跡し、UsageDetails で欠けた項目はボディ側で補う。
+/// ツール接続（Issue #6）: Execute セッションに限り、短期ゴールが指定したスキルの
+/// 本文を指示に含め、スキルが宣言したツールのうち検証OKなものだけを AIFunction として
+/// 渡す。Propose / Verify にはツールを渡さない（Verify は基準と証拠だけで判定させる）。
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner
 {
@@ -35,12 +41,15 @@ public sealed class MafAgentRunner : IAgentRunner
 
     private readonly AgentSettings _settings;
     private readonly PipelineTransport? _transport;
+    private readonly ToolSetup? _toolSetup;
     private readonly Lazy<AzureOpenAIClient> _client;
 
-    public MafAgentRunner(AgentSettings settings, PipelineTransport? transport = null)
+    public MafAgentRunner(
+        AgentSettings settings, PipelineTransport? transport = null, ToolSetup? toolSetup = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _transport = transport;
+        _toolSetup = toolSetup;
         _client = new Lazy<AzureOpenAIClient>(CreateClient);
     }
 
@@ -70,10 +79,11 @@ public sealed class MafAgentRunner : IAgentRunner
     /// <summary>
     /// 役割ごとのエージェントを作り、新規セッションで1回だけ実行して
     /// 応答テキストとトークン使用量を返す。実行中はセッションログを開く。
+    /// tools が指定された場合、そのセッションにだけそのツール群を渡す（Execute 専用）。
     /// </summary>
     private async Task<(string Text, TokenUsage Usage)> RunOnceAsync(
         string sessionKind, string name, string instructions, string prompt,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, IList<AITool>? tools = null)
     {
         // GetResponsesClient は OpenAI SDK 2.15.0 では実験的 API（OPENAI001）。
         // Azure.AI.OpenAI 2.1.0 に Responses 専用クライアントは無く、これが唯一の経路。
@@ -82,7 +92,7 @@ public sealed class MafAgentRunner : IAgentRunner
             .GetResponsesClient()
             .AsAIAgent(
                 model: _settings.ResolvedAzureDeploymentName,
-                instructions: instructions, name: name);
+                instructions: instructions, name: name, tools: tools);
 #pragma warning restore OPENAI001
         using var log = SessionLog.Begin(
             _settings.LogDirectory, sessionKind, name, _settings.ResolvedAzureDeploymentName);
@@ -136,6 +146,17 @@ public sealed class MafAgentRunner : IAgentRunner
             : result;
     }
 
+    /// <summary>スキル名からスキルを引く。見つからなければ null（メタデータのみ読む）。</summary>
+    private SkillMetadata? FindSkill(string? skillName)
+    {
+        if (string.IsNullOrWhiteSpace(skillName))
+        {
+            return null;
+        }
+        return SkillLoader.Scan(_settings.ResolvedSkillsRoot)
+            .FirstOrDefault(s => s.Name.Equals(skillName, StringComparison.OrdinalIgnoreCase));
+    }
+
     public async Task<ProposalsResult> ProposeShortTermGoalsAsync(
         AgentState state, CancellationToken cancellationToken)
     {
@@ -144,15 +165,23 @@ public sealed class MafAgentRunner : IAgentRunner
             .OrderBy(i => i.Priority)
             .Select(i => $"- {i.Title}")
             .ToList();
+        var skills = SkillLoader.Scan(_settings.ResolvedSkillsRoot);
+        var skillCatalog = skills.Count == 0
+            ? "（利用可能なスキルなし）"
+            : string.Join("\n", skills.Select(s =>
+                $"- {s.Name}: {s.Description}（使えるツール: {(s.Tools.Count == 0 ? "なし" : string.Join(", ", s.Tools))}）"));
         var prompt = $"""
             現在の状態:
             - 長期ゴール: 『{state.CurrentGoal?.Title}』（v{state.CurrentGoal?.Version}）
             - 長期ゴールの説明: {state.CurrentGoal?.Description}
             - 完了サイクル数: {state.CycleCount}
+            - 作業ルート: {_settings.ResolvedWorkRoot}（文書作業や成果物はこの配下で完結させる）
             - バックログ（未着手）:
             {(backlog.Count == 0 ? "（なし）" : string.Join("\n", backlog))}
             - 教訓メモ:
             {(state.Lessons.Count == 0 ? "（なし）" : string.Join("\n", state.Lessons.Select(l => $"- {l}")))}
+            - 利用可能なスキル:
+            {skillCatalog}
 
             長期ゴールに貢献する短期ゴール候補を2〜3件提案してください。
             各候補には title（件名）、rationale（長期ゴールへの貢献）、expectedArtifact（期待する成果物）、
@@ -172,6 +201,41 @@ public sealed class MafAgentRunner : IAgentRunner
     public async Task<ExecutionResult> ExecuteAsync(
         ShortTermGoal goal, CancellationToken cancellationToken)
     {
+        var workRoot = _settings.ResolvedWorkRoot;
+        var instructions = ExecuteInstructions;
+        IList<AITool>? tools = null;
+        var toolNotes = new List<string>();
+
+        // スキルが指定されていれば、そのスキル本文（手順）を指示に含め、
+        // スキルが宣言したツールだけをセッションへ渡す（段階的開示の2段目）。
+        var skill = FindSkill(goal.SkillName);
+        if (skill is not null)
+        {
+            var body = await SkillLoader.LoadBodyOnlyAsync(skill, cancellationToken);
+            instructions += $"""
+
+                ## 適用スキル: {skill.Name}
+                以下のスキル手順に従って作業してください。
+                {body}
+                """;
+            var fileTools = new FileTools(workRoot);
+            var built = ExecuteToolBuilder.Build(skill.Tools, fileTools, _toolSetup, toolNotes);
+            tools = built.Count > 0 ? built : null;
+            if (tools is not null)
+            {
+                instructions += """
+
+                    このセッションでは提供されたツール（ファイル操作／登録済みCLIツール）を使って実際に作業してください。
+                    ツールのパスは作業ルート配下の相対パスで指定します。抽出結果などの中間成果物はファイルに書き出し、
+                    文脈には要約と参照だけを残してください。作業が終わったら、最後に結果を所定のJSON形式で返してください。
+                    """;
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(goal.SkillName))
+        {
+            toolNotes.Add($"指定スキル '{goal.SkillName}' が見つかりませんでした。ツール無しで実行します。");
+        }
+
         var prompt = $"""
             次の短期ゴールを実行してください。
             - 件名: {goal.Title}
@@ -181,9 +245,11 @@ public sealed class MafAgentRunner : IAgentRunner
             {string.Join("\n", goal.Criteria.Select(c => $"- {c}"))}
             - 使うスキル: {goal.SkillName ?? "（指定なし）"}
             - 予算ステップ数: {goal.BudgetSteps}
+            - 作業ルート: {workRoot}（対象フォルダや成果物はこの配下に置くこと。ファイルツールのパスはこの配下の相対パス）
+            {(toolNotes.Count == 0 ? string.Empty : "- ツールに関する注意:\n" + string.Join("\n", toolNotes.Select(n => $"  - {n}")))}
             """;
         var (text, usage) = await RunOnceAsync(
-            "execute", "Executor", ExecuteInstructions, prompt, cancellationToken);
+            "execute", "Executor", instructions, prompt, cancellationToken, tools);
         var dto = ParseJson<ExecutionDto>(text);
         if (dto is null)
         {

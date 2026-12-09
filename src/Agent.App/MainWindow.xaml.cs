@@ -4,6 +4,7 @@ using Agent.Core.Engine;
 using Agent.Core.Models;
 using Agent.Core.Settings;
 using Agent.Core.State;
+using Agent.Core.Tools;
 
 namespace Agent.App;
 
@@ -12,6 +13,7 @@ public partial class MainWindow : System.Windows.Window
     private readonly AgentSettings _settings = new();
     private readonly AgentStateStore _store;
     private readonly AgentState _state = new();
+    private readonly ToolSetup _toolSetup;
     private readonly GoalCycleEngine _engine;
     private readonly string _runnerName;
     private readonly System.Windows.Forms.NotifyIcon _trayIcon;
@@ -25,9 +27,12 @@ public partial class MainWindow : System.Windows.Window
         InitializeComponent();
 
         _store = new AgentStateStore(_settings.StateFilePath);
+        // ツール台帳（tools.json）を読み込む。検証は OnLoaded で非同期に行い、
+        // ランナーは実行時点の検証結果を参照する（検証OKなツールだけが渡る）
+        _toolSetup = ToolSetup.Load();
         // Azure 設定が揃っていれば MAF 実装、無ければダミーにフォールバックする
         IAgentRunner runner = _settings.HasAzureConfiguration
-            ? new MafAgentRunner(_settings)
+            ? new MafAgentRunner(_settings, toolSetup: _toolSetup)
             : new DummyAgentRunner();
         _runnerName = runner is MafAgentRunner ? "MAF（Azure OpenAI）" : "ダミー";
         _engine = new GoalCycleEngine(runner, _state);
@@ -54,6 +59,17 @@ public partial class MainWindow : System.Windows.Window
     /// <summary>起動時に前回の状態を復元する。壊れていても新規状態で起動し、落とさない。</summary>
     private async void OnLoaded(object sender, System.Windows.RoutedEventArgs e)
     {
+        // ツールの起動時検証（存在チェック＋バージョン確認）。失敗しても起動は継続する
+        try
+        {
+            await _toolSetup.ValidateAsync();
+        }
+        catch (Exception ex)
+        {
+            ToolsStatusText.Text = $"ツール: 検証に失敗しました - {ex.Message}";
+        }
+        RefreshToolsStatus();
+
         try
         {
             var loaded = await _store.LoadAsync();
@@ -126,6 +142,29 @@ public partial class MainWindow : System.Windows.Window
             ? $"（トークン 入力 {report.InputTokens:N0}{cache} / 出力 {report.OutputTokens:N0} / 合計 {report.TotalTokens:N0}）"
             : string.Empty;
         return $"#{report.CycleNumber} {mark} {report.ShortTermGoalTitle} - {report.CompletedSummary}{tokens}";
+    }
+
+    /// <summary>ツール台帳の検証結果をステータス付近に小さく表示する。</summary>
+    private void RefreshToolsStatus()
+    {
+        if (_toolSetup.LoadError is not null)
+        {
+            ToolsStatusText.Text = $"ツール: {_toolSetup.LoadError}（ツール無しで動作）";
+            return;
+        }
+        if (_toolSetup.ConfigPath is null)
+        {
+            ToolsStatusText.Text = "ツール: tools.json が見つかりません（ツール無しで動作）";
+            return;
+        }
+        var parts = _toolSetup.AllStatuses.Select(s => s.Status switch
+        {
+            ToolStatus.Ok => $"{s.ToolId} OK",
+            ToolStatus.Missing => $"{s.ToolId} 未配置",
+            ToolStatus.Error => $"{s.ToolId} エラー（{s.Detail}）",
+            _ => $"{s.ToolId} 未検証",
+        });
+        ToolsStatusText.Text = "ツール: " + string.Join(" / ", parts);
     }
 
     /// <summary>累計トークン消費をステータス付近に小さく表示する。</summary>

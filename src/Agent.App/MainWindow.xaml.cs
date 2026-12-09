@@ -88,6 +88,8 @@ public partial class MainWindow : System.Windows.Window
         target.TotalInputTokens = source.TotalInputTokens;
         target.TotalOutputTokens = source.TotalOutputTokens;
         target.TotalTokens = source.TotalTokens;
+        target.TotalCachedReadTokens = source.TotalCachedReadTokens;
+        target.TotalCacheWriteTokens = source.TotalCacheWriteTokens;
         target.Lessons.Clear();
         target.Lessons.AddRange(source.Lessons);
         target.LastUpdatedAt = source.LastUpdatedAt;
@@ -117,8 +119,11 @@ public partial class MainWindow : System.Windows.Window
     private static string FormatReportLine(CycleReport report)
     {
         var mark = report.NeedsSupervisorAttention ? "【確認待ち】" : "【報告】";
+        var cache = report.CachedReadTokens > 0 || report.CacheWriteTokens > 0
+            ? $"（読 {report.CachedReadTokens:N0}／書 {report.CacheWriteTokens:N0}）"
+            : string.Empty;
         var tokens = report.TotalTokens > 0
-            ? $"（トークン 入力 {report.InputTokens:N0} / 出力 {report.OutputTokens:N0} / 合計 {report.TotalTokens:N0}）"
+            ? $"（トークン 入力 {report.InputTokens:N0}{cache} / 出力 {report.OutputTokens:N0} / 合計 {report.TotalTokens:N0}）"
             : string.Empty;
         return $"#{report.CycleNumber} {mark} {report.ShortTermGoalTitle} - {report.CompletedSummary}{tokens}";
     }
@@ -127,7 +132,8 @@ public partial class MainWindow : System.Windows.Window
     private void UpdateTokenUsageDisplay()
     {
         TokenUsageText.Text =
-            $"累計トークン: 入力 {_state.TotalInputTokens:N0} / 出力 {_state.TotalOutputTokens:N0} / 合計 {_state.TotalTokens:N0}";
+            $"累計トークン: 入力 {_state.TotalInputTokens:N0}（読 {_state.TotalCachedReadTokens:N0}／書 {_state.TotalCacheWriteTokens:N0}）" +
+            $" / 出力 {_state.TotalOutputTokens:N0} / 合計 {_state.TotalTokens:N0}";
     }
 
     /// <summary>状態を保存する。失敗してもアプリは落とさず、ステータスに表示する。</summary>

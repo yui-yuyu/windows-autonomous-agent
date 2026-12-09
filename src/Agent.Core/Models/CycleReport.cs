@@ -33,6 +33,10 @@ public sealed class CycleReport
     public long OutputTokens { get; set; }
     /// <summary>このサイクルで消費したトークン（合計）。</summary>
     public long TotalTokens { get; set; }
+    /// <summary>このサイクルの入力のうちキャッシュから読まれたトークン（入力の内訳）。</summary>
+    public long CachedReadTokens { get; set; }
+    /// <summary>このサイクルの入力のうちキャッシュへ書かれたトークン（入力の内訳）。</summary>
+    public long CacheWriteTokens { get; set; }
 
     public bool NeedsSupervisorAttention => EscalationReason is not null;
 }

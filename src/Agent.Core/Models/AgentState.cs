@@ -16,6 +16,10 @@ public sealed class AgentState
     public long TotalOutputTokens { get; set; }
     /// <summary>累計トークン消費（合計）。</summary>
     public long TotalTokens { get; set; }
+    /// <summary>累計のうちキャッシュから読まれたトークン（入力の内訳）。旧 state.json では 0。</summary>
+    public long TotalCachedReadTokens { get; set; }
+    /// <summary>累計のうちキャッシュへ書かれたトークン（入力の内訳）。旧 state.json では 0。</summary>
+    public long TotalCacheWriteTokens { get; set; }
     /// <summary>前回の検証結果や教訓などの自由メモ。</summary>
     public List<string> Lessons { get; set; } = new();
     public DateTimeOffset LastUpdatedAt { get; set; } = DateTimeOffset.Now;

@@ -193,8 +193,24 @@ internal sealed class SessionLogPolicy : PipelinePolicy
             }
             long Get(string name) =>
                 usage.TryGetProperty(name, out var value) && value.TryGetInt64(out var n) ? n : 0;
+            // キャッシュ内訳は usage.input_tokens_details の下にある
+            // （cached_tokens = キャッシュリード、cache_write_tokens = キャッシュライト）
+            long cachedRead = 0, cacheWrite = 0;
+            if (usage.TryGetProperty("input_tokens_details", out var details)
+                && details.ValueKind == JsonValueKind.Object)
+            {
+                if (details.TryGetProperty("cached_tokens", out var cr) && cr.TryGetInt64(out var crn))
+                {
+                    cachedRead = crn;
+                }
+                if (details.TryGetProperty("cache_write_tokens", out var cw) && cw.TryGetInt64(out var cwn))
+                {
+                    cacheWrite = cwn;
+                }
+            }
             var result = new TokenUsage(
-                Get("input_tokens"), Get("output_tokens"), Get("total_tokens")).Normalized();
+                Get("input_tokens"), Get("output_tokens"), Get("total_tokens"),
+                cachedRead, cacheWrite).Normalized();
             return result.InputTokens == 0 && result.OutputTokens == 0 && result.TotalTokens == 0
                 ? null
                 : result;

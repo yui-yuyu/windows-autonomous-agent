@@ -112,7 +112,10 @@ public sealed class GoalCycleEngine
         _state.TotalInputTokens += cycleUsage.InputTokens;
         _state.TotalOutputTokens += cycleUsage.OutputTokens;
         _state.TotalTokens += cycleUsage.TotalTokens;
-        Log?.Invoke($"[cycle {cycleNumber}] トークン消費: 入力 {cycleUsage.InputTokens} / " +
+        _state.TotalCachedReadTokens += cycleUsage.CachedReadTokens;
+        _state.TotalCacheWriteTokens += cycleUsage.CacheWriteTokens;
+        Log?.Invoke($"[cycle {cycleNumber}] トークン消費: 入力 {cycleUsage.InputTokens}" +
+                    $"（読 {cycleUsage.CachedReadTokens}／書 {cycleUsage.CacheWriteTokens}） / " +
                     $"出力 {cycleUsage.OutputTokens} / 合計 {cycleUsage.TotalTokens}" +
                     $"（累計 {_state.TotalTokens}）");
 
@@ -149,6 +152,8 @@ public sealed class GoalCycleEngine
             InputTokens = cycleUsage.InputTokens,
             OutputTokens = cycleUsage.OutputTokens,
             TotalTokens = cycleUsage.TotalTokens,
+            CachedReadTokens = cycleUsage.CachedReadTokens,
+            CacheWriteTokens = cycleUsage.CacheWriteTokens,
         };
         _state.Reports.Add(report);
         Phase = escalation is null ? CyclePhase.Completed : CyclePhase.Escalated;

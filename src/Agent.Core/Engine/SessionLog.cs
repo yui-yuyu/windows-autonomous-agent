@@ -121,6 +121,8 @@ internal sealed class SessionLog : IDisposable
                     inputTokens = entry.Usage.InputTokens,
                     outputTokens = entry.Usage.OutputTokens,
                     totalTokens = entry.Usage.TotalTokens,
+                    cachedReadTokens = entry.Usage.CachedReadTokens,
+                    cacheWriteTokens = entry.Usage.CacheWriteTokens,
                 },
         });
     }

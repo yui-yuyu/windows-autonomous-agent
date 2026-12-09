@@ -23,7 +23,8 @@ namespace Agent.Core.Engine;
 /// 可観測性: 各エージェント実行はセッションログ（SessionLog）を開き、SessionLogPolicy が
 /// 実際に流れたリクエスト／レスポンスと usage を %AppData% 配下へダンプする。
 /// トークン使用量は AgentResponse.Usage を優先し、取れない場合はセッションログ側で
-/// レスポンスボディから拾った usage の合計にフォールバックする。
+/// レスポンスボディから拾った usage の合計にフォールバックする。キャッシュ内訳
+/// （リード／ライト）も同様に追跡し、UsageDetails で欠けた項目はボディ側で補う。
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner
 {
@@ -87,21 +88,49 @@ public sealed class MafAgentRunner : IAgentRunner
             _settings.LogDirectory, sessionKind, name, _settings.ResolvedAzureDeploymentName);
         var session = await agent.CreateSessionAsync(cancellationToken);
         var response = await agent.RunAsync(prompt, session, cancellationToken: cancellationToken);
-        var usage = FromUsageDetails(response.Usage) ?? log.TotalUsage;
+        var usage = FromUsageDetails(response.Usage);
+        // UsageDetails が取れなければボディ由来の合計を使い、取れていても
+        // キャッシュ内訳の欠けた項目はボディ由来の値で補う（キャッシュライト対策）。
+        usage = usage is null
+            ? log.TotalUsage
+            : usage.FillCacheFrom(log.TotalUsage);
         return (response.Text, usage.Normalized());
     }
 
-    /// <summary>MAF の UsageDetails を TokenUsage に変換する。全て未設定なら null。</summary>
+    /// <summary>
+    /// MAF の UsageDetails を TokenUsage に変換する。全て未設定なら null。
+    /// キャッシュリードは CachedInputTokenCount（Responses の cached_tokens 由来）。
+    /// キャッシュライトは専用プロパティが無いため AdditionalCounts の候補キーを探し、
+    /// 無ければ 0 のままにして呼び出し側でボディ由来の値にフォールバックさせる。
+    /// </summary>
     private static TokenUsage? FromUsageDetails(Microsoft.Extensions.AI.UsageDetails? usage)
     {
         if (usage is null)
         {
             return null;
         }
+        long cacheWrite = 0;
+        if (usage.AdditionalCounts is not null)
+        {
+            foreach (var key in new[]
+                     {
+                         "CacheWriteTokenCount", "CacheWriteTokens", "cache_write_tokens",
+                         "CacheWriteInputTokenCount",
+                     })
+            {
+                if (usage.AdditionalCounts.TryGetValue(key, out var value) && value > 0)
+                {
+                    cacheWrite = value;
+                    break;
+                }
+            }
+        }
         var result = new TokenUsage(
             usage.InputTokenCount ?? 0,
             usage.OutputTokenCount ?? 0,
-            usage.TotalTokenCount ?? 0).Normalized();
+            usage.TotalTokenCount ?? 0,
+            usage.CachedInputTokenCount ?? 0,
+            cacheWrite).Normalized();
         return result.InputTokens == 0 && result.OutputTokens == 0 && result.TotalTokens == 0
             ? null
             : result;

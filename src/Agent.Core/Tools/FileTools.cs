@@ -2,7 +2,8 @@ namespace Agent.Core.Tools;
 
 /// <summary>
 /// ファイル基本ツール（ネイティブ実装）。作業ルートフォルダ外へは出ない。
-/// 骨格では一覧／読み／書きを提供する。移動・削除は承認必須のため次段階で追加する。
+/// 一覧／読み（行範囲の部分読み込み対応）／書き／置換を提供する。
+/// 移動・削除は承認必須のため次段階で追加する。
 /// </summary>
 public sealed class FileTools
 {
@@ -39,10 +40,67 @@ public sealed class FileTools
             .ToList();
     }
 
-    public async Task<string> ReadTextAsync(string relativePath, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// テキストを読む。startLine（1始まり）を指定すると、その行から lineCount 行だけを返す
+    /// 部分読み込みになる（全文読み込みのコストを避けるため、読み込みツールに統合した）。
+    /// </summary>
+    public async Task<string> ReadTextAsync(
+        string relativePath,
+        int? startLine = null,
+        int? lineCount = null,
+        CancellationToken cancellationToken = default)
     {
         var full = ResolveInsideRoot(relativePath);
-        return await File.ReadAllTextAsync(full, cancellationToken);
+        if (startLine is null)
+        {
+            return await File.ReadAllTextAsync(full, cancellationToken);
+        }
+        if (startLine < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(startLine), "startLine は 1 以上で指定してください。");
+        }
+        var lines = await File.ReadAllLinesAsync(full, cancellationToken);
+        var take = lineCount ?? lines.Length;
+        return string.Join(Environment.NewLine, lines.Skip(startLine.Value - 1).Take(take));
+    }
+
+    /// <summary>
+    /// ファイル内の文字列を置換して書き戻す（全文の読み直し・書き直しを避けるための置換ツール）。
+    /// oldText が見つからない場合は例外。複数ヒット時は allowMultiple が false なら例外にし、
+    /// 置換した件数を返す。
+    /// </summary>
+    public async Task<int> ReplaceTextAsync(
+        string relativePath,
+        string oldText,
+        string newText,
+        bool allowMultiple = false,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrEmpty(oldText))
+        {
+            throw new ArgumentException("置換元の文字列が空です。", nameof(oldText));
+        }
+        var full = ResolveInsideRoot(relativePath);
+        var content = await File.ReadAllTextAsync(full, cancellationToken);
+        var count = 0;
+        var index = 0;
+        while ((index = content.IndexOf(oldText, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += oldText.Length;
+        }
+        if (count == 0)
+        {
+            throw new InvalidOperationException($"置換元の文字列が見つかりません: {relativePath}");
+        }
+        if (count > 1 && !allowMultiple)
+        {
+            throw new InvalidOperationException(
+                $"置換元の文字列が {count} 件ヒットしました。一意に特定できる文字列にするか、allowMultiple を有効にしてください: {relativePath}");
+        }
+        var replaced = content.Replace(oldText, newText, StringComparison.Ordinal);
+        await File.WriteAllTextAsync(full, replaced, cancellationToken);
+        return count;
     }
 
     public async Task WriteTextAsync(string relativePath, string content, CancellationToken cancellationToken = default)

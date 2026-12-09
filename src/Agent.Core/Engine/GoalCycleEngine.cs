@@ -54,7 +54,8 @@ public sealed class GoalCycleEngine
 
         // 2. 短期ゴール生成（候補→優先順位付け、落選はバックログへ）
         Phase = CyclePhase.Proposing;
-        var proposals = await _runner.ProposeShortTermGoalsAsync(_state, cancellationToken);
+        var proposalsResult = await _runner.ProposeShortTermGoalsAsync(_state, cancellationToken);
+        var proposals = proposalsResult.Proposals;
         if (proposals.Count == 0)
         {
             throw new InvalidOperationException("短期ゴール候補が生成されませんでした。");
@@ -105,6 +106,16 @@ public sealed class GoalCycleEngine
         _state.CycleCount = cycleNumber;
         _state.LastUpdatedAt = DateTimeOffset.Now;
 
+        // トークン消費: サイクル合計を報告へ、累計を状態へ積む
+        var cycleUsage = proposalsResult.Usage
+            .Add(execution.Usage).Add(verification.Usage).Normalized();
+        _state.TotalInputTokens += cycleUsage.InputTokens;
+        _state.TotalOutputTokens += cycleUsage.OutputTokens;
+        _state.TotalTokens += cycleUsage.TotalTokens;
+        Log?.Invoke($"[cycle {cycleNumber}] トークン消費: 入力 {cycleUsage.InputTokens} / " +
+                    $"出力 {cycleUsage.OutputTokens} / 合計 {cycleUsage.TotalTokens}" +
+                    $"（累計 {_state.TotalTokens}）");
+
         string? escalation = null;
         string? noEscalationReason = null;
         if (!verification.Passed)
@@ -135,6 +146,9 @@ public sealed class GoalCycleEngine
                 .FirstOrDefault() ?? "（バックログ空。次サイクルで新規生成）",
             EscalationReason = escalation,
             NoEscalationReason = noEscalationReason,
+            InputTokens = cycleUsage.InputTokens,
+            OutputTokens = cycleUsage.OutputTokens,
+            TotalTokens = cycleUsage.TotalTokens,
         };
         _state.Reports.Add(report);
         Phase = escalation is null ? CyclePhase.Completed : CyclePhase.Escalated;

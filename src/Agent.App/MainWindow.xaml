@@ -8,6 +8,7 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -21,7 +22,10 @@
             <TextBlock x:Name="StatusText" VerticalAlignment="Center" Text="状態: 停止中" />
         </StackPanel>
 
-        <GroupBox Grid.Row="3" Header="サイクル報告">
+        <TextBlock Grid.Row="3" x:Name="TokenUsageText" Margin="0,0,0,8"
+                   FontSize="11" Foreground="Gray" Text="累計トークン: -" />
+
+        <GroupBox Grid.Row="4" Header="サイクル報告">
             <ListBox x:Name="ReportsList" />
         </GroupBox>
     </Grid>

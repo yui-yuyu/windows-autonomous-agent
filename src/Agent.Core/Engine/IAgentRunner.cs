@@ -11,16 +11,23 @@ public sealed record ShortTermGoalProposal(
     int BudgetSteps,
     string? SkillName = null);
 
+/// <summary>短期ゴール候補の提案結果。消費したトークン量も一緒に返す。</summary>
+public sealed record ProposalsResult(
+    IReadOnlyList<ShortTermGoalProposal> Proposals,
+    TokenUsage Usage);
+
 /// <summary>実行結果。生出力は文脈に入れず、要約と証拠参照だけを返す前提。</summary>
 public sealed record ExecutionResult(
     bool Succeeded,
     string Summary,
-    IReadOnlyList<string> Evidence);
+    IReadOnlyList<string> Evidence,
+    TokenUsage Usage);
 
 /// <summary>自己検証の判定。実行とは別セッションで「基準と証拠だけ」から判定させる想定。</summary>
 public sealed record VerificationResult(
     bool Passed,
-    string Notes);
+    string Notes,
+    TokenUsage Usage);
 
 /// <summary>
 /// LLM／エージェント実行の境界。次段階で Microsoft Agent Framework 実装に差し替える。
@@ -29,7 +36,7 @@ public sealed record VerificationResult(
 public interface IAgentRunner
 {
     /// <summary>現状（状態ファイル相当）から短期ゴール候補を複数提案する。</summary>
-    Task<IReadOnlyList<ShortTermGoalProposal>> ProposeShortTermGoalsAsync(
+    Task<ProposalsResult> ProposeShortTermGoalsAsync(
         AgentState state, CancellationToken cancellationToken);
 
     /// <summary>短期ゴールを実行する（中位ループの内側）。</summary>

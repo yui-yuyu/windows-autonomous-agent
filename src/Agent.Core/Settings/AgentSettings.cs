@@ -127,6 +127,11 @@ public sealed class AgentSettings
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "WindowsAutonomousAgent", "state.json");
 
+    /// <summary>セッションログの保存先。既定は %AppData%/WindowsAutonomousAgent/logs。</summary>
+    public string LogDirectory { get; set; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "WindowsAutonomousAgent", "logs");
+
     /// <summary>スキルフォルダの場所。</summary>
     public string SkillsRoot { get; set; } = "skills";
 

@@ -27,5 +27,12 @@ public sealed class CycleReport
     /// <summary>自己完結で閉じた場合に「相談しなかった理由」を1行残す。</summary>
     public string? NoEscalationReason { get; set; }
 
+    /// <summary>このサイクルで消費したトークン（入力）。Propose／Execute／Verify の合計。</summary>
+    public long InputTokens { get; set; }
+    /// <summary>このサイクルで消費したトークン（出力）。</summary>
+    public long OutputTokens { get; set; }
+    /// <summary>このサイクルで消費したトークン（合計）。</summary>
+    public long TotalTokens { get; set; }
+
     public bool NeedsSupervisorAttention => EscalationReason is not null;
 }

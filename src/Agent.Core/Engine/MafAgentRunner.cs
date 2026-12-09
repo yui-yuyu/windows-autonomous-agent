@@ -20,6 +20,10 @@ namespace Agent.Core.Engine;
 /// 無ければ DefaultAzureCredential（Entra ID）。ApiKeyCredential が api-key ヘッダを付与するため、
 /// ヘッダ付与はそちらに一本化し、ポリシー側では重ねない（RequestSettingsPolicy は
 /// api-version 等のクエリと追加ヘッダ／クエリの付与を担当する）。
+/// 可観測性: 各エージェント実行はセッションログ（SessionLog）を開き、SessionLogPolicy が
+/// 実際に流れたリクエスト／レスポンスと usage を %AppData% 配下へダンプする。
+/// トークン使用量は AgentResponse.Usage を優先し、取れない場合はセッションログ側で
+/// レスポンスボディから拾った usage の合計にフォールバックする。
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner
 {
@@ -29,11 +33,13 @@ public sealed class MafAgentRunner : IAgentRunner
     };
 
     private readonly AgentSettings _settings;
+    private readonly PipelineTransport? _transport;
     private readonly Lazy<AzureOpenAIClient> _client;
 
-    public MafAgentRunner(AgentSettings settings)
+    public MafAgentRunner(AgentSettings settings, PipelineTransport? transport = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _transport = transport;
         _client = new Lazy<AzureOpenAIClient>(CreateClient);
     }
 
@@ -47,15 +53,26 @@ public sealed class MafAgentRunner : IAgentRunner
             new RequestSettingsPolicy(
                 _settings.ResolvedAzureHeaders, _settings.ResolvedAzureQueryParameters),
             PipelinePosition.BeforeTransport);
+        // セッションログ記録は設定付与の後ろに差し込み、最終形のリクエストを残す。
+        options.AddPolicy(new SessionLogPolicy(), PipelinePosition.BeforeTransport);
+        if (_transport is not null)
+        {
+            // テスト／検証用にトランスポートを差し替えられるようにする（通常は null）
+            options.Transport = _transport;
+        }
         var apiKey = _settings.ResolvedAzureApiKey;
         return string.IsNullOrWhiteSpace(apiKey)
             ? new AzureOpenAIClient(endpoint, new DefaultAzureCredential(), options)
             : new AzureOpenAIClient(endpoint, new ApiKeyCredential(apiKey), options);
     }
 
-    /// <summary>役割ごとのエージェントを作り、新規セッションで1回だけ実行して応答テキストを返す。</summary>
-    private async Task<string> RunOnceAsync(
-        string name, string instructions, string prompt, CancellationToken cancellationToken)
+    /// <summary>
+    /// 役割ごとのエージェントを作り、新規セッションで1回だけ実行して
+    /// 応答テキストとトークン使用量を返す。実行中はセッションログを開く。
+    /// </summary>
+    private async Task<(string Text, TokenUsage Usage)> RunOnceAsync(
+        string sessionKind, string name, string instructions, string prompt,
+        CancellationToken cancellationToken)
     {
         // GetResponsesClient は OpenAI SDK 2.15.0 では実験的 API（OPENAI001）。
         // Azure.AI.OpenAI 2.1.0 に Responses 専用クライアントは無く、これが唯一の経路。
@@ -66,12 +83,31 @@ public sealed class MafAgentRunner : IAgentRunner
                 model: _settings.ResolvedAzureDeploymentName,
                 instructions: instructions, name: name);
 #pragma warning restore OPENAI001
+        using var log = SessionLog.Begin(
+            _settings.LogDirectory, sessionKind, name, _settings.ResolvedAzureDeploymentName);
         var session = await agent.CreateSessionAsync(cancellationToken);
         var response = await agent.RunAsync(prompt, session, cancellationToken: cancellationToken);
-        return response.Text;
+        var usage = FromUsageDetails(response.Usage) ?? log.TotalUsage;
+        return (response.Text, usage.Normalized());
     }
 
-    public async Task<IReadOnlyList<ShortTermGoalProposal>> ProposeShortTermGoalsAsync(
+    /// <summary>MAF の UsageDetails を TokenUsage に変換する。全て未設定なら null。</summary>
+    private static TokenUsage? FromUsageDetails(Microsoft.Extensions.AI.UsageDetails? usage)
+    {
+        if (usage is null)
+        {
+            return null;
+        }
+        var result = new TokenUsage(
+            usage.InputTokenCount ?? 0,
+            usage.OutputTokenCount ?? 0,
+            usage.TotalTokenCount ?? 0).Normalized();
+        return result.InputTokens == 0 && result.OutputTokens == 0 && result.TotalTokens == 0
+            ? null
+            : result;
+    }
+
+    public async Task<ProposalsResult> ProposeShortTermGoalsAsync(
         AgentState state, CancellationToken cancellationToken)
     {
         var backlog = state.Backlog
@@ -94,12 +130,14 @@ public sealed class MafAgentRunner : IAgentRunner
             criteria（実行前に固定できる検証基準の配列）、budgetSteps（必要ステップ数の目安）、
             skillName（使うスキル名。なければ null）を含めてください。
             """;
-        var text = await RunOnceAsync("Proposer", ProposeInstructions, prompt, cancellationToken);
+        var (text, usage) = await RunOnceAsync(
+            "propose", "Proposer", ProposeInstructions, prompt, cancellationToken);
         var dtos = ParseJson<List<ProposalDto>>(text)
             ?? throw new InvalidOperationException(
                 $"短期ゴール候補の応答をJSONとして解釈できませんでした: {Truncate(text)}");
-        return dtos.Select(d => new ShortTermGoalProposal(
+        var proposals = dtos.Select(d => new ShortTermGoalProposal(
             d.Title, d.Rationale, d.ExpectedArtifact, d.Criteria, d.BudgetSteps, d.SkillName)).ToList();
+        return new ProposalsResult(proposals, usage);
     }
 
     public async Task<ExecutionResult> ExecuteAsync(
@@ -115,7 +153,8 @@ public sealed class MafAgentRunner : IAgentRunner
             - 使うスキル: {goal.SkillName ?? "（指定なし）"}
             - 予算ステップ数: {goal.BudgetSteps}
             """;
-        var text = await RunOnceAsync("Executor", ExecuteInstructions, prompt, cancellationToken);
+        var (text, usage) = await RunOnceAsync(
+            "execute", "Executor", ExecuteInstructions, prompt, cancellationToken);
         var dto = ParseJson<ExecutionDto>(text);
         if (dto is null)
         {
@@ -123,9 +162,10 @@ public sealed class MafAgentRunner : IAgentRunner
             return new ExecutionResult(
                 Succeeded: false,
                 Summary: $"実行結果の応答をJSONとして解釈できませんでした: {Truncate(text)}",
-                Evidence: Array.Empty<string>());
+                Evidence: Array.Empty<string>(),
+                Usage: usage);
         }
-        return new ExecutionResult(dto.Succeeded, dto.Summary, dto.Evidence);
+        return new ExecutionResult(dto.Succeeded, dto.Summary, dto.Evidence, usage);
     }
 
     public async Task<VerificationResult> VerifyAsync(
@@ -139,16 +179,18 @@ public sealed class MafAgentRunner : IAgentRunner
             証拠:
             {(result.Evidence.Count == 0 ? "（証拠なし）" : string.Join("\n", result.Evidence.Select(e => $"- {e}")))}
             """;
-        var text = await RunOnceAsync("Verifier", VerifyInstructions, prompt, cancellationToken);
+        var (text, usage) = await RunOnceAsync(
+            "verify", "Verifier", VerifyInstructions, prompt, cancellationToken);
         var dto = ParseJson<VerificationDto>(text);
         if (dto is null)
         {
             // 判定不能は合格に倒さず、上司役の確認（エスカレーション）に倒す
             return new VerificationResult(
                 Passed: false,
-                Notes: $"判定不能: 検証応答をJSONとして解釈できませんでした: {Truncate(text)}");
+                Notes: $"判定不能: 検証応答をJSONとして解釈できませんでした: {Truncate(text)}",
+                Usage: usage);
         }
-        return new VerificationResult(dto.Passed, dto.Notes);
+        return new VerificationResult(dto.Passed, dto.Notes, usage);
     }
 
     private const string ProposeInstructions = """

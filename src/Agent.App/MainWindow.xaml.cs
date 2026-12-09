@@ -85,6 +85,9 @@ public partial class MainWindow : System.Windows.Window
         target.Reports.Clear();
         target.Reports.AddRange(source.Reports);
         target.CycleCount = source.CycleCount;
+        target.TotalInputTokens = source.TotalInputTokens;
+        target.TotalOutputTokens = source.TotalOutputTokens;
+        target.TotalTokens = source.TotalTokens;
         target.Lessons.Clear();
         target.Lessons.AddRange(source.Lessons);
         target.LastUpdatedAt = source.LastUpdatedAt;
@@ -102,6 +105,7 @@ public partial class MainWindow : System.Windows.Window
         {
             ReportsList.Items.Insert(0, FormatReportLine(report));
         }
+        UpdateTokenUsageDisplay();
 
         StatusText.Text = _stateCorrupted
             ? "状態: 状態ファイルが壊れていたため、新規状態で起動しました"
@@ -113,7 +117,17 @@ public partial class MainWindow : System.Windows.Window
     private static string FormatReportLine(CycleReport report)
     {
         var mark = report.NeedsSupervisorAttention ? "【確認待ち】" : "【報告】";
-        return $"#{report.CycleNumber} {mark} {report.ShortTermGoalTitle} - {report.CompletedSummary}";
+        var tokens = report.TotalTokens > 0
+            ? $"（トークン 入力 {report.InputTokens:N0} / 出力 {report.OutputTokens:N0} / 合計 {report.TotalTokens:N0}）"
+            : string.Empty;
+        return $"#{report.CycleNumber} {mark} {report.ShortTermGoalTitle} - {report.CompletedSummary}{tokens}";
+    }
+
+    /// <summary>累計トークン消費をステータス付近に小さく表示する。</summary>
+    private void UpdateTokenUsageDisplay()
+    {
+        TokenUsageText.Text =
+            $"累計トークン: 入力 {_state.TotalInputTokens:N0} / 出力 {_state.TotalOutputTokens:N0} / 合計 {_state.TotalTokens:N0}";
     }
 
     /// <summary>状態を保存する。失敗してもアプリは落とさず、ステータスに表示する。</summary>
@@ -173,6 +187,7 @@ public partial class MainWindow : System.Windows.Window
         Dispatcher.Invoke(() =>
         {
             ReportsList.Items.Insert(0, FormatReportLine(report));
+            UpdateTokenUsageDisplay();
             StatusText.Text = report.NeedsSupervisorAttention
                 ? $"状態: 確認待ち - {report.EscalationReason}"
                 : $"状態: サイクル {report.CycleNumber} 完了";

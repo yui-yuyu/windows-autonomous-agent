@@ -7,7 +7,7 @@ namespace Agent.Core.Engine;
 /// </summary>
 public sealed class DummyAgentRunner : IAgentRunner
 {
-    public Task<IReadOnlyList<ShortTermGoalProposal>> ProposeShortTermGoalsAsync(
+    public Task<ProposalsResult> ProposeShortTermGoalsAsync(
         AgentState state, CancellationToken cancellationToken)
     {
         var goalTitle = state.CurrentGoal?.Title ?? "（長期ゴール未設定）";
@@ -27,7 +27,8 @@ public sealed class DummyAgentRunner : IAgentRunner
                 BudgetSteps: 20,
                 SkillName: "doc-summary"),
         };
-        return Task.FromResult(proposals);
+        // ダミーは API を呼ばないためトークン消費は 0
+        return Task.FromResult(new ProposalsResult(proposals, TokenUsage.Zero));
     }
 
     public Task<ExecutionResult> ExecuteAsync(
@@ -36,7 +37,8 @@ public sealed class DummyAgentRunner : IAgentRunner
         var result = new ExecutionResult(
             Succeeded: true,
             Summary: $"（ダミー実行）短期ゴール『{goal.Title}』を実行した体で完了扱いにしました。",
-            Evidence: new[] { "dummy://no-artifact" });
+            Evidence: new[] { "dummy://no-artifact" },
+            Usage: TokenUsage.Zero);
         return Task.FromResult(result);
     }
 
@@ -47,6 +49,6 @@ public sealed class DummyAgentRunner : IAgentRunner
         var notes = passed
             ? "（ダミー検証）証拠が提示され、検証基準が固定されていたため合格扱い。"
             : "（ダミー検証）証拠不足または検証基準未設定のため不合格。";
-        return Task.FromResult(new VerificationResult(passed, notes));
+        return Task.FromResult(new VerificationResult(passed, notes, TokenUsage.Zero));
     }
 }

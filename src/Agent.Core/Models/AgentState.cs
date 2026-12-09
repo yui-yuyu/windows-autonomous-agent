@@ -10,6 +10,12 @@ public sealed class AgentState
     public List<BacklogItem> Backlog { get; set; } = new();
     public List<CycleReport> Reports { get; set; } = new();
     public int CycleCount { get; set; }
+    /// <summary>累計トークン消費（入力）。再起動後も状態ファイルから引き継ぐ。</summary>
+    public long TotalInputTokens { get; set; }
+    /// <summary>累計トークン消費（出力）。</summary>
+    public long TotalOutputTokens { get; set; }
+    /// <summary>累計トークン消費（合計）。</summary>
+    public long TotalTokens { get; set; }
     /// <summary>前回の検証結果や教訓などの自由メモ。</summary>
     public List<string> Lessons { get; set; } = new();
     public DateTimeOffset LastUpdatedAt { get; set; } = DateTimeOffset.Now;

@@ -38,9 +38,32 @@ public sealed class AgentSettings
     /// <summary>リクエストへ付与する追加クエリパラメータ（直接指定する場合のみ）。</summary>
     public Dictionary<string, string> AzureQueryParameters { get; set; } = new();
 
-    /// <summary>実際に使うエンドポイント。環境変数／.env があればそちらを優先する。</summary>
+    /// <summary>
+    /// 実際に使うエンドポイント。環境変数／.env があればそちらを優先する。
+    /// 解決した値のパスが空（素のエンドポイント）の場合は openai/v1/ を補完する。
+    /// Responses API の宛先は {endpoint}/openai/v1/responses であり、素の
+    /// エンドポイントのままだと SDK が {endpoint}/responses へ投げて 404 になるため。
+    /// 既にパスが入っている場合（補完済み、ゲートウェイ配下のパス指定など）は変更しない。
+    /// </summary>
     public string ResolvedAzureEndpoint =>
-        GetConfiguredValue("AZURE_OPENAI_ENDPOINT") ?? AzureEndpoint;
+        NormalizeAzureEndpoint(GetConfiguredValue("AZURE_OPENAI_ENDPOINT") ?? AzureEndpoint);
+
+    /// <summary>
+    /// エンドポイントのパスが空または "/" のときだけ末尾に openai/v1/ を補う。
+    /// URI として解釈できない値や、パスが既にある値はそのまま返す。
+    /// </summary>
+    private static string NormalizeAzureEndpoint(string endpoint)
+    {
+        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri))
+        {
+            return endpoint;
+        }
+        if (uri.AbsolutePath is { Length: > 0 } and not "/")
+        {
+            return endpoint;
+        }
+        return endpoint.TrimEnd('/') + "/openai/v1/";
+    }
 
     /// <summary>実際に使うデプロイ名。環境変数／.env があればそちらを優先する。</summary>
     public string ResolvedAzureDeploymentName =>

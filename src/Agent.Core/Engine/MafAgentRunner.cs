@@ -1,20 +1,25 @@
 using System.ClientModel;
+using System.ClientModel.Primitives;
 using System.Text.Json;
 using Agent.Core.Models;
 using Agent.Core.Settings;
 using Azure.AI.OpenAI;
 using Azure.Identity;
 using Microsoft.Agents.AI;
-using OpenAI.Chat;
+using OpenAI.Responses;
 
 namespace Agent.Core.Engine;
 
 /// <summary>
 /// Microsoft Agent Framework（MAF）による IAgentRunner 実装（Issue #4）。
-/// Azure OpenAI の ChatClient を AsAIAgent でエージェント化して使う。
+/// Azure OpenAI の Responses クライアントを AsAIAgent でエージェント化して使う
+/// （GPT-6 Luna ではツールコールが Responses API 前提のため、Chat Completions は使わない）。
 /// Propose / Execute / Verify は毎回新しいセッションで実行し、状態を共有しない
 /// （特に Verify は実行セッションと分離し、検証基準と証拠だけで判定させる）。
-/// 認証は環境変数 AZURE_OPENAI_API_KEY があれば API キー、無ければ DefaultAzureCredential（Entra ID）。
+/// 認証は API キー（環境変数／.env の AZURE_OPENAI_API_KEY）があれば ApiKeyCredential、
+/// 無ければ DefaultAzureCredential（Entra ID）。ApiKeyCredential が api-key ヘッダを付与するため、
+/// ヘッダ付与はそちらに一本化し、ポリシー側では重ねない（RequestSettingsPolicy は
+/// api-version 等のクエリと追加ヘッダ／クエリの付与を担当する）。
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner
 {
@@ -35,19 +40,32 @@ public sealed class MafAgentRunner : IAgentRunner
     private AzureOpenAIClient CreateClient()
     {
         var endpoint = new Uri(_settings.ResolvedAzureEndpoint);
-        var apiKey = Environment.GetEnvironmentVariable("AZURE_OPENAI_API_KEY");
+        var options = new AzureOpenAIClientOptions();
+        // 追加ヘッダ／クエリ（api-version 含む）をリクエスト直前に付与する。
+        // BeforeTransport なので Responses サブクライアントにも同じパイプラインが効く。
+        options.AddPolicy(
+            new RequestSettingsPolicy(
+                _settings.ResolvedAzureHeaders, _settings.ResolvedAzureQueryParameters),
+            PipelinePosition.BeforeTransport);
+        var apiKey = _settings.ResolvedAzureApiKey;
         return string.IsNullOrWhiteSpace(apiKey)
-            ? new AzureOpenAIClient(endpoint, new DefaultAzureCredential())
-            : new AzureOpenAIClient(endpoint, new ApiKeyCredential(apiKey));
+            ? new AzureOpenAIClient(endpoint, new DefaultAzureCredential(), options)
+            : new AzureOpenAIClient(endpoint, new ApiKeyCredential(apiKey), options);
     }
 
     /// <summary>役割ごとのエージェントを作り、新規セッションで1回だけ実行して応答テキストを返す。</summary>
     private async Task<string> RunOnceAsync(
         string name, string instructions, string prompt, CancellationToken cancellationToken)
     {
+        // GetResponsesClient は OpenAI SDK 2.15.0 では実験的 API（OPENAI001）。
+        // Azure.AI.OpenAI 2.1.0 に Responses 専用クライアントは無く、これが唯一の経路。
+#pragma warning disable OPENAI001
         AIAgent agent = _client.Value
-            .GetChatClient(_settings.ResolvedAzureDeploymentName)
-            .AsAIAgent(instructions: instructions, name: name);
+            .GetResponsesClient()
+            .AsAIAgent(
+                model: _settings.ResolvedAzureDeploymentName,
+                instructions: instructions, name: name);
+#pragma warning restore OPENAI001
         var session = await agent.CreateSessionAsync(cancellationToken);
         var response = await agent.RunAsync(prompt, session, cancellationToken: cancellationToken);
         return response.Text;

@@ -1,10 +1,20 @@
 namespace Agent.Core.Settings;
 
 /// <summary>
-/// アプリ設定。Azure の資格情報そのものは保持しない（Entra ID 本命／APIキーは環境変数等から）。
+/// アプリ設定。Azure の資格情報そのものはコードに保持しない。
+/// 接続まわりの値は「実環境変数 > .env ファイル > このクラスのプロパティ」の優先順位で解決する。
+/// 対象の環境変数: AZURE_OPENAI_ENDPOINT / AZURE_OPENAI_DEPLOYMENT / AZURE_OPENAI_API_KEY /
+/// AZURE_OPENAI_API_VERSION / AZURE_OPENAI_HEADERS / AZURE_OPENAI_QUERY。
+/// .env の探索順は DotEnv を参照。キー等の値をログに出してはいけない。
 /// </summary>
 public sealed class AgentSettings
 {
+    public AgentSettings()
+    {
+        // 初期化時に .env を読み、未設定の項目を補えるようにする
+        DotEnv.EnsureLoaded();
+    }
+
     /// <summary>Azure OpenAI エンドポイント（プレースホルダ。実値は環境側で設定する）。</summary>
     public string AzureEndpoint { get; set; } = "https://<your-resource>.openai.azure.com/";
 
@@ -14,17 +24,88 @@ public sealed class AgentSettings
     /// </summary>
     public string AzureDeploymentName { get; set; } = "gpt-6-luna";
 
-    /// <summary>実際に使うエンドポイント。環境変数 AZURE_OPENAI_ENDPOINT があればそちらを優先する。</summary>
-    public string ResolvedAzureEndpoint =>
-        Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT") is { Length: > 0 } env
-            ? env
-            : AzureEndpoint;
+    /// <summary>APIキー（直接指定する場合のみ。通常は環境変数／.env から与える）。</summary>
+    public string? AzureApiKey { get; set; }
 
-    /// <summary>実際に使うデプロイ名。環境変数 AZURE_OPENAI_DEPLOYMENT があればそちらを優先する。</summary>
+    /// <summary>クエリパラメータ api-version の値（直接指定する場合のみ）。</summary>
+    public string? AzureApiVersion { get; set; }
+
+    /// <summary>リクエストへ付与する追加ヘッダ（直接指定する場合のみ）。</summary>
+    public Dictionary<string, string> AzureHeaders { get; set; } = new();
+
+    /// <summary>リクエストへ付与する追加クエリパラメータ（直接指定する場合のみ）。</summary>
+    public Dictionary<string, string> AzureQueryParameters { get; set; } = new();
+
+    /// <summary>実際に使うエンドポイント。環境変数／.env があればそちらを優先する。</summary>
+    public string ResolvedAzureEndpoint =>
+        GetConfiguredValue("AZURE_OPENAI_ENDPOINT") ?? AzureEndpoint;
+
+    /// <summary>実際に使うデプロイ名。環境変数／.env があればそちらを優先する。</summary>
     public string ResolvedAzureDeploymentName =>
-        Environment.GetEnvironmentVariable("AZURE_OPENAI_DEPLOYMENT") is { Length: > 0 } env
-            ? env
-            : AzureDeploymentName;
+        GetConfiguredValue("AZURE_OPENAI_DEPLOYMENT") ?? AzureDeploymentName;
+
+    /// <summary>実際に使うAPIキー。環境変数／.env があればそちらを優先する。</summary>
+    public string? ResolvedAzureApiKey =>
+        GetConfiguredValue("AZURE_OPENAI_API_KEY") ?? AzureApiKey;
+
+    /// <summary>実際に使う api-version。環境変数／.env があればそちらを優先する。</summary>
+    public string? ResolvedAzureApiVersion =>
+        GetConfiguredValue("AZURE_OPENAI_API_VERSION") ?? AzureApiVersion;
+
+    /// <summary>
+    /// 実際に付与するヘッダ。プロパティ指定に環境変数 AZURE_OPENAI_HEADERS
+    /// （Name=Value;Name2=Value2 形式）を上書きマージする。
+    /// </summary>
+    public IReadOnlyDictionary<string, string> ResolvedAzureHeaders =>
+        MergePairs(AzureHeaders, GetConfiguredValue("AZURE_OPENAI_HEADERS"));
+
+    /// <summary>
+    /// 実際に付与するクエリパラメータ。プロパティ指定に環境変数 AZURE_OPENAI_QUERY
+    /// （同形式）を上書きマージし、最後に api-version（ResolvedAzureApiVersion）を反映する。
+    /// </summary>
+    public IReadOnlyDictionary<string, string> ResolvedAzureQueryParameters
+    {
+        get
+        {
+            var merged = MergePairs(AzureQueryParameters, GetConfiguredValue("AZURE_OPENAI_QUERY"));
+            if (ResolvedAzureApiVersion is { Length: > 0 } version)
+            {
+                merged["api-version"] = version;
+            }
+            return merged;
+        }
+    }
+
+    /// <summary>実環境変数 > .env の順で値を引く（どちらも無ければ null）。</summary>
+    private static string? GetConfiguredValue(string name)
+    {
+        var env = Environment.GetEnvironmentVariable(name);
+        return string.IsNullOrWhiteSpace(env) ? DotEnv.Get(name) : env;
+    }
+
+    private static Dictionary<string, string> MergePairs(
+        Dictionary<string, string> basePairs, string? serializedPairs)
+    {
+        var merged = new Dictionary<string, string>(basePairs, StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(serializedPairs))
+        {
+            return merged;
+        }
+        foreach (var part in serializedPairs.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var separator = part.IndexOf('=');
+            if (separator <= 0)
+            {
+                continue;
+            }
+            var name = part[..separator].Trim();
+            if (name.Length > 0)
+            {
+                merged[name] = part[(separator + 1)..].Trim();
+            }
+        }
+        return merged;
+    }
 
     /// <summary>
     /// Azure 接続に使える設定が揃っているか（プレースホルダのままなら false）。

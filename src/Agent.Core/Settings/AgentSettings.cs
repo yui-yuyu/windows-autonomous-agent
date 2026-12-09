@@ -14,6 +14,28 @@ public sealed class AgentSettings
     /// </summary>
     public string AzureDeploymentName { get; set; } = "gpt-6-luna";
 
+    /// <summary>実際に使うエンドポイント。環境変数 AZURE_OPENAI_ENDPOINT があればそちらを優先する。</summary>
+    public string ResolvedAzureEndpoint =>
+        Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT") is { Length: > 0 } env
+            ? env
+            : AzureEndpoint;
+
+    /// <summary>実際に使うデプロイ名。環境変数 AZURE_OPENAI_DEPLOYMENT があればそちらを優先する。</summary>
+    public string ResolvedAzureDeploymentName =>
+        Environment.GetEnvironmentVariable("AZURE_OPENAI_DEPLOYMENT") is { Length: > 0 } env
+            ? env
+            : AzureDeploymentName;
+
+    /// <summary>
+    /// Azure 接続に使える設定が揃っているか（プレースホルダのままなら false）。
+    /// App はこれを見て MafAgentRunner と DummyAgentRunner を切り替える。
+    /// </summary>
+    public bool HasAzureConfiguration =>
+        !string.IsNullOrWhiteSpace(ResolvedAzureEndpoint)
+        && !ResolvedAzureEndpoint.Contains('<')
+        && Uri.TryCreate(ResolvedAzureEndpoint, UriKind.Absolute, out _)
+        && !string.IsNullOrWhiteSpace(ResolvedAzureDeploymentName);
+
     /// <summary>ファイルツールの作業ルート。</summary>
     public string WorkRoot { get; set; } = string.Empty;
 

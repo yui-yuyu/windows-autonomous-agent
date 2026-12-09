@@ -1,0 +1,206 @@
+using System.ClientModel;
+using System.Text.Json;
+using Agent.Core.Models;
+using Agent.Core.Settings;
+using Azure.AI.OpenAI;
+using Azure.Identity;
+using Microsoft.Agents.AI;
+using OpenAI.Chat;
+
+namespace Agent.Core.Engine;
+
+/// <summary>
+/// Microsoft Agent Framework（MAF）による IAgentRunner 実装（Issue #4）。
+/// Azure OpenAI の ChatClient を AsAIAgent でエージェント化して使う。
+/// Propose / Execute / Verify は毎回新しいセッションで実行し、状態を共有しない
+/// （特に Verify は実行セッションと分離し、検証基準と証拠だけで判定させる）。
+/// 認証は環境変数 AZURE_OPENAI_API_KEY があれば API キー、無ければ DefaultAzureCredential（Entra ID）。
+/// </summary>
+public sealed class MafAgentRunner : IAgentRunner
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+    };
+
+    private readonly AgentSettings _settings;
+    private readonly Lazy<AzureOpenAIClient> _client;
+
+    public MafAgentRunner(AgentSettings settings)
+    {
+        _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _client = new Lazy<AzureOpenAIClient>(CreateClient);
+    }
+
+    private AzureOpenAIClient CreateClient()
+    {
+        var endpoint = new Uri(_settings.ResolvedAzureEndpoint);
+        var apiKey = Environment.GetEnvironmentVariable("AZURE_OPENAI_API_KEY");
+        return string.IsNullOrWhiteSpace(apiKey)
+            ? new AzureOpenAIClient(endpoint, new DefaultAzureCredential())
+            : new AzureOpenAIClient(endpoint, new ApiKeyCredential(apiKey));
+    }
+
+    /// <summary>役割ごとのエージェントを作り、新規セッションで1回だけ実行して応答テキストを返す。</summary>
+    private async Task<string> RunOnceAsync(
+        string name, string instructions, string prompt, CancellationToken cancellationToken)
+    {
+        AIAgent agent = _client.Value
+            .GetChatClient(_settings.ResolvedAzureDeploymentName)
+            .AsAIAgent(instructions: instructions, name: name);
+        var session = await agent.CreateSessionAsync(cancellationToken);
+        var response = await agent.RunAsync(prompt, session, cancellationToken: cancellationToken);
+        return response.Text;
+    }
+
+    public async Task<IReadOnlyList<ShortTermGoalProposal>> ProposeShortTermGoalsAsync(
+        AgentState state, CancellationToken cancellationToken)
+    {
+        var backlog = state.Backlog
+            .Where(i => i.Status == BacklogItemStatus.Pending)
+            .OrderBy(i => i.Priority)
+            .Select(i => $"- {i.Title}")
+            .ToList();
+        var prompt = $"""
+            現在の状態:
+            - 長期ゴール: 『{state.CurrentGoal?.Title}』（v{state.CurrentGoal?.Version}）
+            - 長期ゴールの説明: {state.CurrentGoal?.Description}
+            - 完了サイクル数: {state.CycleCount}
+            - バックログ（未着手）:
+            {(backlog.Count == 0 ? "（なし）" : string.Join("\n", backlog))}
+            - 教訓メモ:
+            {(state.Lessons.Count == 0 ? "（なし）" : string.Join("\n", state.Lessons.Select(l => $"- {l}")))}
+
+            長期ゴールに貢献する短期ゴール候補を2〜3件提案してください。
+            各候補には title（件名）、rationale（長期ゴールへの貢献）、expectedArtifact（期待する成果物）、
+            criteria（実行前に固定できる検証基準の配列）、budgetSteps（必要ステップ数の目安）、
+            skillName（使うスキル名。なければ null）を含めてください。
+            """;
+        var text = await RunOnceAsync("Proposer", ProposeInstructions, prompt, cancellationToken);
+        var dtos = ParseJson<List<ProposalDto>>(text)
+            ?? throw new InvalidOperationException(
+                $"短期ゴール候補の応答をJSONとして解釈できませんでした: {Truncate(text)}");
+        return dtos.Select(d => new ShortTermGoalProposal(
+            d.Title, d.Rationale, d.ExpectedArtifact, d.Criteria, d.BudgetSteps, d.SkillName)).ToList();
+    }
+
+    public async Task<ExecutionResult> ExecuteAsync(
+        ShortTermGoal goal, CancellationToken cancellationToken)
+    {
+        var prompt = $"""
+            次の短期ゴールを実行してください。
+            - 件名: {goal.Title}
+            - 狙い: {goal.Rationale}
+            - 期待する成果物: {goal.ExpectedArtifact}
+            - 検証基準（実行前に固定済み。事後に緩めないこと）:
+            {string.Join("\n", goal.Criteria.Select(c => $"- {c}"))}
+            - 使うスキル: {goal.SkillName ?? "（指定なし）"}
+            - 予算ステップ数: {goal.BudgetSteps}
+            """;
+        var text = await RunOnceAsync("Executor", ExecuteInstructions, prompt, cancellationToken);
+        var dto = ParseJson<ExecutionDto>(text);
+        if (dto is null)
+        {
+            // パース不能な実行結果は「失敗」として返し、検証フェーズで不合格→エスカレーションに倒す
+            return new ExecutionResult(
+                Succeeded: false,
+                Summary: $"実行結果の応答をJSONとして解釈できませんでした: {Truncate(text)}",
+                Evidence: Array.Empty<string>());
+        }
+        return new ExecutionResult(dto.Succeeded, dto.Summary, dto.Evidence);
+    }
+
+    public async Task<VerificationResult> VerifyAsync(
+        ShortTermGoal goal, ExecutionResult result, CancellationToken cancellationToken)
+    {
+        // 検証には検証基準と証拠だけを渡す（実行の自己申告や経緯は渡さない）
+        var prompt = $"""
+            次の検証基準と証拠だけから合否を判定してください。
+            検証基準:
+            {string.Join("\n", goal.Criteria.Select(c => $"- {c}"))}
+            証拠:
+            {(result.Evidence.Count == 0 ? "（証拠なし）" : string.Join("\n", result.Evidence.Select(e => $"- {e}")))}
+            """;
+        var text = await RunOnceAsync("Verifier", VerifyInstructions, prompt, cancellationToken);
+        var dto = ParseJson<VerificationDto>(text);
+        if (dto is null)
+        {
+            // 判定不能は合格に倒さず、上司役の確認（エスカレーション）に倒す
+            return new VerificationResult(
+                Passed: false,
+                Notes: $"判定不能: 検証応答をJSONとして解釈できませんでした: {Truncate(text)}");
+        }
+        return new VerificationResult(dto.Passed, dto.Notes);
+    }
+
+    private const string ProposeInstructions = """
+        あなたは自律エージェントの計画担当です。長期ゴールに向けて、次に取り組むべき短期ゴールを提案します。
+        応答はJSON配列のみを返してください。説明文やコードフェンスは付けないでください。
+        形式: [{"title":"...","rationale":"...","expectedArtifact":"...","criteria":["...", "..."],"budgetSteps":10,"skillName":null}]
+        """;
+
+    private const string ExecuteInstructions = """
+        あなたは自律エージェントの実行担当です。与えられた短期ゴールを実行し、結果を報告します。
+        応答はJSONオブジェクトのみを返してください。説明文やコードフェンスは付けないでください。
+        形式: {"succeeded":true,"summary":"実行内容の要約","evidence":["成果物のパスや数値などの証拠"]}
+        証拠は後段の検証担当が検証基準と照合できる具体的なもの（ファイルパス、件数、ログ参照）だけを挙げてください。
+        """;
+
+    private const string VerifyInstructions = """
+        あなたは自律エージェントの検証担当です。実行担当とは独立に、検証基準と証拠だけから合否を判定します。
+        基準を満たす証拠が不足している場合は不合格にしてください。推測で合格にしないでください。
+        応答はJSONオブジェクトのみを返してください。説明文やコードフェンスは付けないでください。
+        形式: {"passed":true,"notes":"判定理由"}
+        """;
+
+    /// <summary>LLM応答からJSON部分を取り出してパースする。失敗したら null。</summary>
+    private static T? ParseJson<T>(string text) where T : class
+    {
+        var json = ExtractJson(text);
+        if (json is null)
+        {
+            return null;
+        }
+        try
+        {
+            return JsonSerializer.Deserialize<T>(json, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string? ExtractJson(string text)
+    {
+        var start = text.IndexOfAny(new[] { '{', '[' });
+        var end = Math.Max(text.LastIndexOf('}'), text.LastIndexOf(']'));
+        return start < 0 || end <= start ? null : text[start..(end + 1)];
+    }
+
+    private static string Truncate(string text) =>
+        text.Length <= 200 ? text : text[..200] + "…";
+
+    private sealed class ProposalDto
+    {
+        public string Title { get; set; } = string.Empty;
+        public string Rationale { get; set; } = string.Empty;
+        public string ExpectedArtifact { get; set; } = string.Empty;
+        public List<string> Criteria { get; set; } = new();
+        public int BudgetSteps { get; set; } = 20;
+        public string? SkillName { get; set; }
+    }
+
+    private sealed class ExecutionDto
+    {
+        public bool Succeeded { get; set; }
+        public string Summary { get; set; } = string.Empty;
+        public List<string> Evidence { get; set; } = new();
+    }
+
+    private sealed class VerificationDto
+    {
+        public bool Passed { get; set; }
+        public string Notes { get; set; } = string.Empty;
+    }
+}

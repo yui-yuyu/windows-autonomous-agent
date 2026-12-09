@@ -3,6 +3,8 @@ namespace Agent.Core.Settings;
 /// <summary>
 /// アプリ設定。Azure の資格情報そのものはコードに保持しない。
 /// 接続まわりの値は「実環境変数 > .env ファイル > このクラスのプロパティ」の優先順位で解決する。
+/// なお .env はアプリ起動時にプロセス環境変数へも適用される（DotEnv.ApplyToProcessEnvironment、
+/// 実環境変数は上書きしない）ため、本クラスが環境変数経由で引く値とも矛盾しない。
 /// 対象の環境変数: AZURE_OPENAI_ENDPOINT / AZURE_OPENAI_DEPLOYMENT / AZURE_OPENAI_API_KEY /
 /// AZURE_OPENAI_API_VERSION / AZURE_OPENAI_HEADERS / AZURE_OPENAI_QUERY。
 /// .env の探索順は DotEnv を参照。キー等の値をログに出してはいけない。

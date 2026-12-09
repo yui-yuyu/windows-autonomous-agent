@@ -1,13 +1,13 @@
 namespace Agent.Core.Settings;
 
 /// <summary>
-/// 軽量な .env ローダ。実環境変数が未設定の項目を補うためだけに使う（優先順位: 実環境変数 > .env）。
+/// 軽量な .env ローダ。
 /// 探索順は「アプリ実行ファイルの隣（AppContext.BaseDirectory）→ カレントディレクトリ →
 /// %AppData%\WindowsAutonomousAgent\.env」で、最初に見つかった1ファイルだけを読む。
 /// 形式は KEY=VALUE のみ（# コメント行・空行は無視、値の前後の空白と引用符は除去）。
-/// 読み込んだ値をログ等に出してはいけない（キー等の秘密情報を含み得るため）。
+/// 読み込んだ値はログ等に出してはいけない（キー等の秘密情報を含み得るため）。
 /// </summary>
-internal static class DotEnv
+public static class DotEnv
 {
     private static readonly Lazy<IReadOnlyDictionary<string, string>> Cache = new(Load);
 
@@ -17,6 +17,29 @@ internal static class DotEnv
     /// <summary>.env に定義された値を返す（無ければ null）。</summary>
     internal static string? Get(string name) =>
         Cache.Value.TryGetValue(name, out var value) ? value : null;
+
+    /// <summary>
+    /// .env の全キーをプロセス環境変数へ適用する（アプリ起動直後に1回だけ呼ぶ想定）。
+    /// 実環境変数に同名キーが既にある場合は絶対に上書きしない（優先順位: 実環境変数 > .env）。
+    /// 対象はプロセススコープのみで、ユーザー／マシンスコープには書き込まない。
+    /// これにより AZURE_OPENAI_* に限らず https_proxy / http_proxy / no_proxy 等の任意のキーが
+    /// プログラム全体で有効になる（HttpClient.DefaultProxy がプロキシ環境変数を拾うのは
+    /// 初回 HTTP 利用時なので、起動の最初に適用することが重要）。
+    /// 戻り値は適用したキー名の一覧（値そのものは返さない・出さない）。
+    /// </summary>
+    public static IReadOnlyList<string> ApplyToProcessEnvironment()
+    {
+        var applied = new List<string>();
+        foreach (var (key, value) in Cache.Value)
+        {
+            if (Environment.GetEnvironmentVariable(key) is null)
+            {
+                Environment.SetEnvironmentVariable(key, value);
+                applied.Add(key);
+            }
+        }
+        return applied;
+    }
 
     private static IReadOnlyDictionary<string, string> Load()
     {

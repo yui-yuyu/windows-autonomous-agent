@@ -1,0 +1,31 @@
+namespace Agent.Core.Models;
+
+/// <summary>
+/// サイクル報告（短期ゴール完了ごとに1枚）。
+/// 完了内容／自己検証の証拠／長期ゴールへの進捗／次の短期ゴール案／（あれば）長期ゴール変更提案。
+/// </summary>
+public sealed class CycleReport
+{
+    public int CycleNumber { get; set; }
+    public DateTimeOffset StartedAt { get; set; }
+    public DateTimeOffset FinishedAt { get; set; }
+    public string ShortTermGoalTitle { get; set; } = string.Empty;
+    public ShortTermGoalStatus Outcome { get; set; }
+    /// <summary>完了内容。</summary>
+    public string CompletedSummary { get; set; } = string.Empty;
+    /// <summary>自己検証の証拠。</summary>
+    public List<string> VerificationEvidence { get; set; } = new();
+    public bool VerificationPassed { get; set; }
+    /// <summary>長期ゴールへの進捗メモ。</summary>
+    public string ProgressNote { get; set; } = string.Empty;
+    /// <summary>次の短期ゴール案。</summary>
+    public string NextProposal { get; set; } = string.Empty;
+    /// <summary>長期ゴールの変更提案（根拠付き）。なければ null。</summary>
+    public string? LongTermGoalChangeProposal { get; set; }
+    /// <summary>上司役の確認が必要な理由（確認型事項）。なければ null＝報告のみで進行可。</summary>
+    public string? EscalationReason { get; set; }
+    /// <summary>自己完結で閉じた場合に「相談しなかった理由」を1行残す。</summary>
+    public string? NoEscalationReason { get; set; }
+
+    public bool NeedsSupervisorAttention => EscalationReason is not null;
+}

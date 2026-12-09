@@ -1,0 +1,13 @@
+{
+  "tools": [
+    {
+      "id": "xleak",
+      "displayName": "xleak (Excel viewer/exporter)",
+      "path": "C:\\Tools\\xleak\\xleak.exe",
+      "description": "OSSのExcel読み取りツール (Rust製, MIT)。エージェント用には対話TUIではなく --export の非対話モードでCSV/JSONへ書き出して使う。path はプレースホルダなので、実際の配置先に書き換えること。",
+      "allowedArguments": [ "--export" ],
+      "timeoutSeconds": 60,
+      "requiresApproval": false
+    }
+  ]
+}

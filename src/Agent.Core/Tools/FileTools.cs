@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace Agent.Core.Tools;
 
 /// <summary>
@@ -99,6 +101,42 @@ public sealed class FileTools
                 $"置換元の文字列が {count} 件ヒットしました。一意に特定できる文字列にするか、allowMultiple を有効にしてください: {relativePath}");
         }
         var replaced = content.Replace(oldText, newText, StringComparison.Ordinal);
+        await File.WriteAllTextAsync(full, replaced, cancellationToken);
+        return count;
+    }
+
+    /// <summary>
+    /// 正規表現でマッチした箇所をまとめて置換する（複数箇所の一括修正用）。
+    /// replacement では $1 などのグループ参照が使える（.NET 標準の置換文字列）。
+    /// マッチが無い場合と正規表現が不正な場合は例外。正規表現の暴走を避けるためタイムアウト付き。
+    /// </summary>
+    public async Task<int> ReplaceRegexAsync(
+        string relativePath,
+        string pattern,
+        string replacement,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrEmpty(pattern))
+        {
+            throw new ArgumentException("正規表現パターンが空です。", nameof(pattern));
+        }
+        var full = ResolveInsideRoot(relativePath);
+        var content = await File.ReadAllTextAsync(full, cancellationToken);
+        Regex regex;
+        try
+        {
+            regex = new Regex(pattern, RegexOptions.None, TimeSpan.FromSeconds(5));
+        }
+        catch (ArgumentException ex)
+        {
+            throw new InvalidOperationException($"正規表現が不正です: {ex.Message}", ex);
+        }
+        var count = regex.Count(content);
+        if (count == 0)
+        {
+            throw new InvalidOperationException($"正規表現にマッチする箇所がありません: {relativePath}");
+        }
+        var replaced = regex.Replace(content, replacement);
         await File.WriteAllTextAsync(full, replaced, cancellationToken);
         return count;
     }

@@ -1,120 +1,215 @@
 using System.ComponentModel;
+using System.Text.Json;
 using Agent.Core.Engine;
 using Agent.Core.Models;
+using Agent.Core.Settings;
+using Agent.Core.State;
 
 namespace Agent.App;
 
-public partial class MainWindow : System.Windows.Window
+public partial class MainWindow: System.Windows.Window
 {
-    private readonly AgentState _state = new();
-    private readonly GoalCycleEngine _engine;
-    private readonly System.Windows.Forms.NotifyIcon _trayIcon;
-    private CancellationTokenSource? _runCts;
-    private bool _exitRequested;
+private readonly AgentSettings _settings = new();
+private readonly AgentStateStore _store;
+private readonly AgentState _state = new();
+private readonly GoalCycleEngine _engine;
+private readonly System.Windows.Forms.NotifyIcon _trayIcon;
+private CancellationTokenSource? _runCts;
+private bool _exitRequested;
+private bool _stateCorrupted;
+private bool _stateRestored;
 
-    public MainWindow()
-    {
-        InitializeComponent();
+public MainWindow()
+{
+InitializeComponent();
 
-        _engine = new GoalCycleEngine(new DummyAgentRunner(), _state);
-        _engine.ReportProduced += OnReportProduced;
-        _engine.Log += message => Dispatcher.Invoke(
-            () => StatusText.Text = $"状態: {message}");
+_store = new AgentStateStore(_settings.StateFilePath);
+_engine = new GoalCycleEngine(new DummyAgentRunner(), _state);
+_engine.ReportProduced += OnReportProduced;
+_engine.Log += message => Dispatcher.Invoke(
+() => StatusText.Text = $"状態: {message}");
 
-        // トレイ常駐の土台: 閉じる=トレイ格納、終了はトレイメニューからのみ
-        _trayIcon = new System.Windows.Forms.NotifyIcon
-        {
-            Icon = System.Drawing.SystemIcons.Application,
-            Text = "Windows Autonomous Agent",
-            Visible = true,
-        };
-        var menu = new System.Windows.Forms.ContextMenuStrip();
-        menu.Items.Add("開く", null, (_, _) => ShowFromTray());
-        menu.Items.Add("終了", null, (_, _) => ExitFromTray());
-        _trayIcon.ContextMenuStrip = menu;
-        _trayIcon.DoubleClick += (_, _) => ShowFromTray();
-    }
+// トレイ常駐の土台: 閉じる=トレイ格納、終了はトレイメニューからのみ
+_trayIcon = new System.Windows.Forms.NotifyIcon
+{
+Icon = System.Drawing.SystemIcons.Application,
+Text = "Windows Autonomous Agent",
+Visible = true,
+};
+var menu = new System.Windows.Forms.ContextMenuStrip();
+menu.Items.Add("開く", null, (_, _) => ShowFromTray());
+menu.Items.Add("終了", null, (_, _) => ExitFromTray());
+_trayIcon.ContextMenuStrip = menu;
+_trayIcon.DoubleClick += (_, _) => ShowFromTray();
 
-    private async void StartButton_Click(object sender, System.Windows.RoutedEventArgs e)
-    {
-        _state.CurrentGoal = new LongTermGoal
-        {
-            Title = GoalTitleBox.Text.Trim(),
-            Status = LongTermGoalStatus.Active,
-        };
+Loaded += OnLoaded;
+}
 
-        StartButton.IsEnabled = false;
-        PauseButton.IsEnabled = true;
-        StatusText.Text = "状態: 稼働中";
+/// <summary>起動時に前回の状態を復元する。壊れていても新規状態で起動し、落とさない。</summary>
+private async void OnLoaded(object sender, System.Windows.RoutedEventArgs e)
+{
+try
+{
+var loaded = await _store.LoadAsync();
+CopyStateInto(_state, loaded);
+_stateRestored = loaded.CurrentGoal is not null
+|| loaded.CycleCount > 0
+|| loaded.Reports.Count > 0;
+}
+catch (JsonException)
+{
+// 状態ファイルが壊れている場合は新規状態のまま起動する
+_stateCorrupted = true;
+}
+catch (Exception ex)
+{
+StatusText.Text = $"状態: 状態ファイルの読み込みに失敗しました（新規状態で起動） - {ex.Message}";
+return;
+}
+RefreshFromState();
+}
 
-        _runCts = new CancellationTokenSource();
-        try
-        {
-            await _engine.RunContinuouslyAsync(_runCts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            StatusText.Text = "状態: 停止中";
-        }
-        finally
-        {
-            StartButton.IsEnabled = true;
-            PauseButton.IsEnabled = false;
-        }
-    }
+private static void CopyStateInto(AgentState target, AgentState source)
+{
+target.CurrentGoal = source.CurrentGoal;
+target.ShortTermGoals.Clear();
+target.ShortTermGoals.AddRange(source.ShortTermGoals);
+target.Backlog.Clear();
+target.Backlog.AddRange(source.Backlog);
+target.Reports.Clear();
+target.Reports.AddRange(source.Reports);
+target.CycleCount = source.CycleCount;
+target.Lessons.Clear();
+target.Lessons.AddRange(source.Lessons);
+target.LastUpdatedAt = source.LastUpdatedAt;
+}
 
-    private void PauseButton_Click(object sender, System.Windows.RoutedEventArgs e)
-    {
-        _runCts?.Cancel();
-        StatusText.Text = "状態: 一時停止";
-    }
+/// <summary>復元した状態を画面に反映する（長期ゴール、報告履歴、復元した旨の表示）。</summary>
+private void RefreshFromState()
+{
+if (_state.CurrentGoal is not null)
+{
+GoalTitleBox.Text = _state.CurrentGoal.Title;
+}
+ReportsList.Items.Clear();
+foreach (var report in _state.Reports)
+{
+ReportsList.Items.Insert(0, FormatReportLine(report));
+}
 
-    private void OnReportProduced(CycleReport report)
-    {
-        Dispatcher.Invoke(() =>
-        {
-            var mark = report.NeedsSupervisorAttention ? "【確認待ち】" : "【報告】";
-            ReportsList.Items.Insert(0,
-                $"#{report.CycleNumber} {mark} {report.ShortTermGoalTitle} - {report.CompletedSummary}");
-            StatusText.Text = report.NeedsSupervisorAttention
-                ? $"状態: 確認待ち - {report.EscalationReason}"
-                : $"状態: サイクル {report.CycleNumber} 完了";
-            if (report.NeedsSupervisorAttention)
-            {
-                _trayIcon.ShowBalloonTip(5000, "確認が必要です",
-                    report.EscalationReason ?? "サイクル報告を確認してください。",
-                    System.Windows.Forms.ToolTipIcon.Warning);
-            }
-        });
-    }
+StatusText.Text = _stateCorrupted
+? "状態: 状態ファイルが壊れていたため、新規状態で起動しました"
+: _stateRestored
+? $"状態: 前回の状態を復元しました（完了サイクル {_state.CycleCount} 件、最終更新 {_state.LastUpdatedAt:yyyy/MM/dd HH:mm}）"
+: "状態: 停止中";
+}
 
-    private void Window_Closing(object? sender, CancelEventArgs e)
-    {
-        if (_exitRequested)
-        {
-            return;
-        }
-        // 閉じても終了せずトレイに格納し、エンジンは継続する
-        e.Cancel = true;
-        Hide();
-        _trayIcon.ShowBalloonTip(3000, "Windows Autonomous Agent",
-            "トレイに格納しました。処理は継続しています。",
-            System.Windows.Forms.ToolTipIcon.Info);
-    }
+private static string FormatReportLine(CycleReport report)
+{
+var mark = report.NeedsSupervisorAttention? "": "";
+return $"#{report.CycleNumber} {mark} {report.ShortTermGoalTitle} - {report.CompletedSummary}";
+}
 
-    private void ShowFromTray()
-    {
-        Show();
-        WindowState = System.Windows.WindowState.Normal;
-        Activate();
-    }
+/// <summary>状態を保存する。失敗してもアプリは落とさず、ステータスに表示する。</summary>
+private async Task SaveStateAsync()
+{
+try
+{
+await _store.SaveAsync(_state);
+}
+catch (Exception ex)
+{
+Dispatcher.Invoke(() => StatusText.Text = $"状態: 状態の保存に失敗しました - {ex.Message}");
+}
+}
 
-    private void ExitFromTray()
-    {
-        _exitRequested = true;
-        _runCts?.Cancel();
-        _trayIcon.Visible = false;
-        _trayIcon.Dispose();
-        System.Windows.Application.Current.Shutdown();
-    }
+private async void StartButton_Click(object sender, System.Windows.RoutedEventArgs e)
+{
+_state.CurrentGoal = new LongTermGoal
+{
+Title = GoalTitleBox.Text.Trim(),
+Status = LongTermGoalStatus.Active,
+};
+await SaveStateAsync();
+
+StartButton.IsEnabled = false;
+PauseButton.IsEnabled = true;
+StatusText.Text = "状態: 稼働中";
+
+_runCts = new CancellationTokenSource();
+try
+{
+await _engine.RunContinuouslyAsync(_runCts.Token);
+}
+catch (OperationCanceledException)
+{
+StatusText.Text = "状態: 停止中";
+}
+catch (Exception ex)
+{
+StatusText.Text = $"状態: エラーで停止しました - {ex.Message}";
+}
+finally
+{
+StartButton.IsEnabled = true;
+PauseButton.IsEnabled = false;
+}
+}
+
+private void PauseButton_Click(object sender, System.Windows.RoutedEventArgs e)
+{
+_runCts?.Cancel();
+StatusText.Text = "状態: 一時停止";
+}
+
+private async void OnReportProduced(CycleReport report)
+{
+Dispatcher.Invoke(() =>
+{
+ReportsList.Items.Insert(0, FormatReportLine(report));
+StatusText.Text = report.NeedsSupervisorAttention
+? $"状態: 確認待ち - {report.EscalationReason}"
+: $"状態: サイクル {report.CycleNumber} 完了";
+if (report.NeedsSupervisorAttention)
+{
+_trayIcon.ShowBalloonTip(5000, "確認が必要です",
+report.EscalationReason?? "サイクル報告を確認してください。",
+System.Windows.Forms.ToolTipIcon.Warning);
+}
+});
+// サイクル完了ごとに状態を保存する
+await SaveStateAsync();
+}
+
+private void Window_Closing(object? sender, CancelEventArgs e)
+{
+if (_exitRequested)
+{
+return;
+}
+// 閉じても終了せずトレイに格納し、エンジンは継続する
+e.Cancel = true;
+Hide();
+_trayIcon.ShowBalloonTip(3000, "Windows Autonomous Agent",
+"トレイに格納しました。処理は継続しています。",
+System.Windows.Forms.ToolTipIcon.Info);
+}
+
+private void ShowFromTray()
+{
+Show();
+WindowState = System.Windows.WindowState.Normal;
+Activate();
+}
+
+private async void ExitFromTray()
+{
+_exitRequested = true;
+_runCts?.Cancel();
+// 終了前に状態を保存する
+await SaveStateAsync();
+_trayIcon.Visible = false;
+_trayIcon.Dispose();
+System.Windows.Application.Current.Shutdown();
+}
 }

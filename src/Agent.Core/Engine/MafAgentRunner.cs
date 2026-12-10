@@ -42,12 +42,15 @@ namespace Agent.Core.Engine;
 /// 要約・成否・時刻・所要時間）、ExecutionResult.Steps 経由で試行記録に残す。
 /// ワーカーの動きの見える化と、将来の逸脱検知の土台になる。
 /// Propose / Verify にはツールを渡さない（Verify は基準と証拠だけで判定させる）。
-/// 検証フィードバックループ: Verify が不合格の場合、エンジンが検証メモ（notes）を
-/// 次の Execute のプロンプトへ「前回の検証で不合格になった指摘」として渡し、改善して
-/// 再実行させる。Verify の notes がそのまま改善指示になるため、判定理由は基準単位で
-/// 具体的に書かせる。判定の物差しは固定された基準のみとし、基準外の要求で落とさない
-/// （Issue #14）。リトライ上限後も不合格なら、Escalation 専用セッションが試行履歴から
-/// 残る論点と推奨案を作り、上司役へは提案形式で確認を求める。
+/// 検証フィードバックループ: Verify が不合格の場合、エンジンが不合格だった基準の
+/// 「不足分」だけを次の Execute のプロンプトへ改善指示として渡し、改善して再実行させる。
+/// 検証は基準ごとの構造化判定（満たす／満たさない／確認できない＋根拠＋不足分）を返し、
+/// 合否はその集計で決める。検証者は「判定だけの役」であり、基準を超える改善提案は
+/// 参考意見として分離され、合否にもリトライ指示にも使われない（意見が作業に変換されて
+/// 範囲が広がり、リトライが上限まで回る問題への対策）。基準自体の曖昧さも判定とは
+/// 分けて記録し、拡大解釈で落とさない。判定の物差しは固定された基準のみとし、
+/// 基準外の要求で落とさない（Issue #14）。リトライ上限後も不合格なら、Escalation
+/// 専用セッションが試行履歴から残る論点と推奨案を作り、上司役へは提案形式で確認を求める。
 /// ロードマップ: 長期ゴールをステップ列へ分解する生成セッションと、直近の報告・
 /// 証拠からステップ状態と達成可否を判定する評価セッションを、それぞれ専用セッション
 /// で実行する。Propose にはロードマップ（ステップと状態）を含め、候補は最も手前の
@@ -1187,10 +1190,12 @@ public sealed class MafAgentRunner : IAgentRunner
             - 作業ルート: {workRoot}（対象フォルダや成果物はこの配下に置くこと。ファイルツールのパスはこの配下の相対パス）
             {(toolNotes.Count == 0 ? string.Empty : "- ツールに関する注意:\n" + string.Join("\n", toolNotes.Select(n => $"  - {n}")))}
             {(string.IsNullOrWhiteSpace(verificationFeedback) ? string.Empty : $"""
-            - 前回の検証で不合格になった指摘（再実行にあたっての改善指示）:
+            - 前回の検証で不合格になった基準と不足分（再実行にあたっての改善指示）:
             {verificationFeedback}
-            検証基準は前回から変更されていません。指摘された基準について、検証担当が証拠だけから
-            確認できる形で、成果物と証拠を整え直してください。
+            検証基準は前回から変更されていません。対応は各基準の範囲内で行ってください。
+            不足分への対応として、対象を広げる・確認項目や情報を追加する方向で解決しないで
+            ください（基準自体がそれを求めている場合を除く）。指摘された基準について、
+            検証担当が証拠だけから確認できる形で、成果物と証拠を整え直してください。
             """)}
             """;
         var (text, usage) = await RunOnceAsync(
@@ -1234,8 +1239,73 @@ public sealed class MafAgentRunner : IAgentRunner
                 Notes: $"判定不能: 検証応答をJSONとして解釈できませんでした: {Truncate(text)}",
                 Usage: usage);
         }
-        return new VerificationResult(dto.Passed, dto.Notes, usage);
+        if (dto.Items is { Count: > 0 })
+        {
+            var items = dto.Items.Select(ToVerificationItem).ToList();
+            // 応答に判定が含まれなかった基準は「確認できない」として補う
+            // （判定の落とし漏れで合格に倒さないため）
+            foreach (var criterion in goal.Criteria)
+            {
+                if (!items.Any(i => CriteriaMatch(i.Criterion, criterion)))
+                {
+                    items.Add(new VerificationItem
+                    {
+                        Criterion = criterion,
+                        Verdict = VerificationVerdict.Unconfirmable,
+                        Missing = "検証応答にこの基準の判定が含まれていなかったため、確認できませんでした。",
+                    });
+                }
+            }
+            var opinions = CleanStrings(dto.Opinions);
+            var ambiguities = CleanStrings(dto.Ambiguities);
+            // 合否は基準ごとの判定の集計で決める（全基準が「満たす」のときだけ合格）
+            var passed = items.All(i => i.Verdict == VerificationVerdict.Met);
+            var notes = VerificationText.ComposeNotes(items, opinions, ambiguities);
+            return new VerificationResult(passed, notes, usage, items, opinions, ambiguities);
+        }
+        // 旧形式（notes のみの応答）も受ける。構造化が無い場合は自由文のメモで判定する
+        return new VerificationResult(dto.Passed, dto.Notes ?? string.Empty, usage);
     }
+
+    /// <summary>検証応答の基準1件分をドメイン型へ変換する。</summary>
+    private static VerificationItem ToVerificationItem(VerificationItemDto dto) => new()
+    {
+        Criterion = dto.Criterion,
+        Verdict = ParseVerdict(dto.Verdict),
+        Evidence = dto.Evidence ?? string.Empty,
+        Missing = dto.Missing ?? string.Empty,
+    };
+
+    /// <summary>
+    /// 判定トークンを解釈する。想定外の表記は「確認できない」に倒す
+    /// （解釈できない判定で合格にしないため）。
+    /// </summary>
+    private static VerificationVerdict ParseVerdict(string? verdict) =>
+        (verdict ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "met" or "satisfied" or "pass" or "passed" or "満たす" => VerificationVerdict.Met,
+            "notmet" or "not_met" or "unmet" or "fail" or "failed" or "満たさない" =>
+                VerificationVerdict.NotMet,
+            _ => VerificationVerdict.Unconfirmable,
+        };
+
+    /// <summary>基準文面の同一判定（空白の正規化＋完全一致または包含）。</summary>
+    private static bool CriteriaMatch(string a, string b)
+    {
+        var na = NormalizeCriterion(a);
+        var nb = NormalizeCriterion(b);
+        return na.Length > 0 && nb.Length > 0
+               && (na == nb || na.Contains(nb) || nb.Contains(na));
+    }
+
+    private static string NormalizeCriterion(string text) =>
+        string.Join(" ", text.Split(
+            new[] { ' ', '　', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries));
+
+    /// <summary>文字列リストから空白だけの要素を除いて整える。</summary>
+    private static List<string> CleanStrings(List<string>? values) =>
+        values?.Where(v => !string.IsNullOrWhiteSpace(v)).Select(v => v.Trim()).ToList()
+        ?? new List<string>();
 
     public async Task<EscalationSummaryResult> SummarizeEscalationAsync(
         ShortTermGoal goal, IReadOnlyList<CycleAttempt> attempts, CancellationToken cancellationToken)
@@ -1305,10 +1375,12 @@ public sealed class MafAgentRunner : IAgentRunner
           結果と成果物を見て、ステップ完了までの残作業から逆算して候補を決めてください。
         - すでに十分な成果物があるのに、同じような確認・収集を繰り返す候補は出さないでください。
         - ロードマップが現実とズレていると判断した場合は、短期ゴール提案に roadmapRevision
-          （改訂案）を含めてください。未完了ステップの完了条件の具体化、ステップの分割・追加、
+          （改訂案）を含めてください。未着手ステップの完了条件の具体化、ステップの分割・追加、
           未着手ステップの順序変更は軽微な改訂として理由とともに自動適用されます。完了済み
           ステップの変更や長期ゴールの完了条件の変更は自動適用されず上司役の確認に回るため、
           該当する場合は kind（ChangeCompletedStep / ChangeGoalCriteria）で正直に申告してください。
+          進行中ステップの完了条件の変更（RefineCriteria）も、作業の途中で物差しを変えないため
+          自動適用されず確認に回ります。
 
         依頼は【依頼種別: ...】で始まります。種別ごとに次の形式で応答してください。
         いずれも指定形式以外の説明文やコードフェンスは付けないでください（報告への受領を除く）。
@@ -1317,17 +1389,22 @@ public sealed class MafAgentRunner : IAgentRunner
         応答はJSONオブジェクトのみ:
         {"goalCompletionCriteria":["...", "..."],"steps":[{"title":"...","completionCriteria":["...", "..."]}]}
         steps は3〜7件にしてください。各ステップは数件の短期ゴールで完了できる大きさにし、
-        title は成果物や状態の変化が分かる名前にしてください。完了条件は成果物や記録から
-        後から確認できる形で具体的に書き、「確認する」「検討する」のような判定できない条件は
-        書かないでください。
+        title は成果物や状態の変化が分かる名前にしてください。完了条件は、各条件について
+        「対象（何を）／範囲・上限（どこまでか。必要な場合のみ）／確認方法（どの成果物・証拠で
+        確認するか）」が分かる形で具体的に書き、「確認する」「検討する」のような判定できない
+        条件は書かないでください。範囲や上限を後段の判定に委ねず、必要な場合は条件の側で
+        定めてください。
 
         【依頼種別: 短期ゴール提案】
         応答はJSONオブジェクトのみ:
         {"proposals":[{"title":"...","rationale":"...","expectedArtifact":"...","criteria":["...", "..."],"budgetSteps":10,"skillName":null,"roadmapStepId":null}],"roadmapRevision":null,"longTermGoalChangeProposal":null,"proposedGoalTitle":null,"proposedGoalDescription":null}
         候補は2〜3件。すべて「現在のステップ（最も手前の未完了ステップ）」を前進させるものにし、
         roadmapStepId にそのステップの id を含めてください。
-        criteria（検証基準）は、成果物や記録（ファイルの有無・内容、件数、ログなど）から後から
-        確認できる形で具体的に書いてください。確認のしようがない基準は書かないでください。
+        criteria（検証基準）は、各基準について「対象（何を）／範囲・上限（どこまでか。必要な
+        場合のみ）／確認方法（どの成果物・証拠で確認するか）」が分かる形で書いてください。
+        確認方法が成果物や記録（ファイルの有無・内容、件数、ログなど）から後から確認できない
+        基準は書かないでください。範囲や上限を検証担当の判断に委ねず、必要な場合は基準の側で
+        定めてください（検証担当は基準に無い範囲・上限を作りません）。
         タスクに合うスキルが利用可能なスキル一覧にある場合は、必ず skillName にそのスキル名を
         指定してください（例: 文書の抽出・要約には doc-summary）。
         粒度について: 短期ゴールはステップを前進させる「成果物の単位」で立ててください。
@@ -1420,8 +1497,10 @@ public sealed class MafAgentRunner : IAgentRunner
         あなたは自律エージェントの計画担当です。長期ゴールに向けて、次に取り組むべき短期ゴールを提案します。
         応答はJSON配列のみを返してください。説明文やコードフェンスは付けないでください。
         形式: [{"title":"...","rationale":"...","expectedArtifact":"...","criteria":["...", "..."],"budgetSteps":10,"skillName":null,"roadmapStepId":null}]
-        criteria（検証基準）は、成果物や記録（ファイルの有無・内容、件数、ログなど）から後から確認できる形で、
-        具体的に書いてください。確認のしようがない基準は書かないでください。
+        criteria（検証基準）は、各基準について「対象（何を）／範囲・上限（どこまでか。必要な場合のみ）／
+        確認方法（どの成果物・証拠で確認するか）」が分かる形で書いてください。確認方法が成果物や記録
+        （ファイルの有無・内容、件数、ログなど）から確認できない基準は書かないでください。
+        範囲や上限を検証担当の判断に委ねず、必要な場合は基準の側で定めてください。
         タスクに合うスキルが利用可能なスキル一覧にある場合は、必ず skillName にそのスキル名を指定してください
         （例: 文書の抽出・要約には doc-summary）。スキルを指定しないと、そのスキル専用のCLIツールが実行時に使えません。
         粒度について: 短期ゴールは、ロードマップのステップを前進させる「成果物の単位」で立ててください。
@@ -1437,8 +1516,11 @@ public sealed class MafAgentRunner : IAgentRunner
         steps は3〜7件にしてください。多すぎる分解は進捗を細切れにするため避けてください。
         各ステップは、数件の短期ゴールで完了できる大きさにし、title は成果物や状態の変化が分かる名前にしてください。
         completionCriteria（各ステップの完了条件と goalCompletionCriteria: 長期ゴールの完了条件）は、
-        成果物や記録（ファイルの有無・内容、件数、ログなど）から後から確認できる形で具体的に書いてください。
-        「確認する」「検討する」のような、完了したかどうか判定できない条件は書かないでください。
+        各条件について「対象（何を）／範囲・上限（どこまでか。必要な場合のみ）／確認方法（どの成果物・
+        証拠で確認するか）」が分かる形で書いてください。確認方法が成果物や記録（ファイルの有無・内容、
+        件数、ログなど）から確認できない条件は書かないでください。「確認する」「検討する」のような、
+        完了したかどうか判定できない条件も書かないでください。範囲や上限を後段の判定に委ねず、
+        必要な場合は条件の側で定めてください。
         """;
 
     private const string RoadmapEvaluationInstructions = """
@@ -1463,16 +1545,27 @@ public sealed class MafAgentRunner : IAgentRunner
         """;
 
     private const string VerifyInstructions = """
-        あなたは自律エージェントの検証担当です。実行担当とは独立に、検証基準と証拠だけから合否を判定します。
-        判定の物差しは、提示された検証基準のみです。基準に書かれていない要求を理由に不合格にしてはいけません
-        （例: 成果物が文書であるゴールに対して、実際に処理を実行した証跡を求めること）。
-        各基準について、証拠から確認できるかを基準単位で判定してください。証拠が不足して確認できない基準が
-        ある場合は、その基準を確認できないことを理由に不合格にしてください。推測で合格にしないでください。
-        notes には、基準ごとに「確認できた／確認できない（理由）」が分かるよう判定理由を書いてください。
-        不合格の場合は、実行担当が次に何を直せばよいかも具体的に書いてください（この notes がそのまま
-        改善指示として実行担当へ渡ります）。
+        あなたは自律エージェントの検証担当です。実行担当とは独立に、提示された検証基準と証拠だけから
+        合否を判定する「判定だけの役」です。品質を向上させる提案者ではありません。
+        判定の原則:
+        - 物差しは提示された検証基準のみです。基準に書かれていない観点を合否の理由にしてはいけません。
+        - 各基準について、証拠から確認できるかを基準単位で判定してください。推測で「満たす」に
+          しないでください。証拠が不足して確認できない基準は「確認できない（unconfirmable）」としてください。
+        - 基準に対象の範囲・上限・条件が書かれている場合は、それを超えていることも基準違反
+          （「満たさない（notmet）」）として扱ってください。不足だけでなく、過剰・範囲外も違反に
+          なりえます。ただし範囲や上限が基準に書かれていない場合は、検証者が勝手に作ってはいけません。
+        - 証拠による確認は、基準が定める確認方法と対象の範囲で行ってください。基準が曖昧で解釈が
+          分かれる場合は、拡大解釈で不合格にせず、最も素直な解釈で判定し、曖昧さ自体は ambiguities に
+          判定とは分けて記録してください。
+        - 基準を満たすために不足している分は、基準の範囲内で missing に具体的に書いてください
+          （実行担当へ改善の指示として渡るのは、この missing だけです）。
+        - 基準を超える改善提案や所感は合否に使わず、opinions（参考意見）に分けて書いてください。
+          参考意見は実行担当へは渡りません。
         応答はJSONオブジェクトのみを返してください。説明文やコードフェンスは付けないでください。
-        形式: {"passed":true,"notes":"判定理由"}
+        形式: {"passed":true,"items":[{"criterion":"基準の文面","verdict":"met","evidence":"根拠とした証拠","missing":""}],"opinions":[],"ambiguities":[]}
+        verdict は met（満たす）／notmet（満たさない）／unconfirmable（確認できない）のいずれかです。
+        items は、提示された検証基準のすべてについて1件ずつ返してください。
+        passed は、全基準が met の場合にだけ true にしてください。
         """;
 
     private const string EscalationInstructions = """
@@ -1593,9 +1686,25 @@ public sealed class MafAgentRunner : IAgentRunner
         public List<string> Evidence { get; set; } = new();
     }
 
+    /// <summary>
+    /// 検証応答。構造化形式（items／opinions／ambiguities）と、旧形式（notes のみ）の
+    /// 両方を受ける。
+    /// </summary>
     private sealed class VerificationDto
     {
         public bool Passed { get; set; }
-        public string Notes { get; set; } = string.Empty;
+        public string? Notes { get; set; }
+        public List<VerificationItemDto>? Items { get; set; }
+        public List<string>? Opinions { get; set; }
+        public List<string>? Ambiguities { get; set; }
+    }
+
+    /// <summary>検証応答の基準1件分。</summary>
+    private sealed class VerificationItemDto
+    {
+        public string Criterion { get; set; } = string.Empty;
+        public string Verdict { get; set; } = string.Empty;
+        public string? Evidence { get; set; }
+        public string? Missing { get; set; }
     }
 }

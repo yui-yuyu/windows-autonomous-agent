@@ -256,22 +256,51 @@ public sealed class DummyAgentRunner : IAgentRunner
     {
         // 検証フィードバックループの決定的再現: 再現対象ゴールは初回実行の証拠だけでは
         // 「棚卸しメモが作成されている」を確認できないとして落とし、再実行後は合格にする。
+        // 構造化判定で返し、参考意見はリトライ指示へ渡らないことも再現に含める。
         if (_feedbackDemoArmed
             && goal.Title == _feedbackDemoGoalTitle
             && _executionCounts.GetValueOrDefault(goal.Id) <= 1)
         {
             _feedbackDemoArmed = false;
+            var demoItems = goal.Criteria.Select((criterion, index) => new VerificationItem
+            {
+                Criterion = criterion,
+                Verdict = index == 0
+                    ? VerificationVerdict.Unconfirmable
+                    : VerificationVerdict.Met,
+                Evidence = index == 0
+                    ? "（ダミー検証）証拠は成果物参照（dummy://no-artifact）のみ"
+                    : "（ダミー検証）提示された証拠から確認できた",
+                Missing = index == 0
+                    ? "メモのパスと内容の抜粋を証拠に加えてください。"
+                    : string.Empty,
+            }).ToList();
+            var demoOpinions = new List<string>
+            {
+                "（ダミー参考意見）メモの見出しを整理すると読みやすくなります（合否には関係しません）。",
+            };
             return Task.FromResult(new VerificationResult(
                 Passed: false,
-                Notes: "（ダミー検証）基準「棚卸しメモが作成されている」について、証拠が成果物参照のみで" +
-                       "メモ自体を確認できないため不合格。メモのパスと内容の抜粋を証拠に加えてください。",
-                Usage: TokenUsage.Zero));
+                Notes: VerificationText.ComposeNotes(demoItems, demoOpinions, null),
+                Usage: TokenUsage.Zero,
+                Items: demoItems,
+                Opinions: demoOpinions));
         }
         var passed = result.Succeeded && goal.Criteria.Count > 0;
-        var notes = passed
-            ? "（ダミー検証）証拠が提示され、検証基準が固定されていたため合格扱い。"
+        var items = goal.Criteria.Select(criterion => new VerificationItem
+        {
+            Criterion = criterion,
+            Verdict = passed ? VerificationVerdict.Met : VerificationVerdict.Unconfirmable,
+            Evidence = passed
+                ? "（ダミー検証）提示された証拠から確認できた"
+                : "（ダミー検証）証拠不足または検証基準未設定",
+            Missing = passed ? string.Empty : "基準を確認できる証拠を提示してください。",
+        }).ToList();
+        var notes = items.Count > 0
+            ? VerificationText.ComposeNotes(items, null, null)
             : "（ダミー検証）証拠不足または検証基準未設定のため不合格。";
-        return Task.FromResult(new VerificationResult(passed, notes, TokenUsage.Zero));
+        return Task.FromResult(new VerificationResult(
+            passed, notes, TokenUsage.Zero, items.Count > 0 ? items : null));
     }
 
     public Task<EscalationSummaryResult> SummarizeEscalationAsync(

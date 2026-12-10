@@ -21,6 +21,18 @@ public sealed class CycleReport
     /// <summary>自己検証の判定メモ（最終試行のもの）。旧 state.json では空。</summary>
     public string VerificationNotes { get; set; } = string.Empty;
     /// <summary>
+    /// 自己検証の基準ごとの構造化判定（最終試行のもの）。検証の見直しより前に保存された
+    /// 旧 state.json では空（その場合は VerificationNotes の自由文を表示する）。
+    /// </summary>
+    public List<VerificationItem> VerificationItems { get; set; } = new();
+    /// <summary>
+    /// 検証者の参考意見（最終試行のもの）。合否・改善リトライには使わない参考情報として
+    /// 報告に残す。
+    /// </summary>
+    public List<string> VerificationOpinions { get; set; } = new();
+    /// <summary>基準自体の曖昧さの指摘（最終試行のもの。判定とは分けて記録する）。</summary>
+    public List<string> VerificationAmbiguities { get; set; } = new();
+    /// <summary>
     /// 試行履歴（実行→検証の各試行）。検証フィードバックループで再実行した場合に複数件になる。
     /// 旧 state.json では空。
     /// </summary>

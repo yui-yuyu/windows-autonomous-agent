@@ -239,8 +239,9 @@ public sealed class GoalCycleEngine
             }
 
             // ロードマップ改訂案の処理: 軽微な改訂は理由つきで自律適用し、版と改訂記録を
-            // 更新する。自動適用の範囲を超える改訂（完了済みステップの変更、長期ゴールの
-            // 完了条件の変更など）は適用せず、長期ゴール変更提案として確認待ちへ回す。
+            // 更新する。自動適用の範囲を超える改訂（完了済みステップの変更、進行中ステップの
+            // 完了条件の変更、長期ゴールの完了条件の変更など）は適用せず、長期ゴール変更
+            // 提案として確認待ちへ回す。
             if (proposalsResult.RoadmapRevision is { Revisions.Count: > 0 } revision
                 && _state.Roadmap is { } currentRoadmap)
             {
@@ -330,6 +331,9 @@ public sealed class GoalCycleEngine
                 Steps = execution.Steps?.ToList() ?? new List<AttemptStep>(),
                 VerificationPassed = verification.Passed,
                 VerificationNotes = verification.Notes,
+                VerificationItems = verification.Items?.ToList() ?? new List<VerificationItem>(),
+                VerificationOpinions = verification.Opinions?.ToList() ?? new List<string>(),
+                VerificationAmbiguities = verification.Ambiguities?.ToList() ?? new List<string>(),
                 InputTokens = attemptUsage.InputTokens,
                 OutputTokens = attemptUsage.OutputTokens,
                 TotalTokens = attemptUsage.TotalTokens,
@@ -343,8 +347,10 @@ public sealed class GoalCycleEngine
             {
                 break;
             }
-            // 次の試行へ、不合格だった基準と理由（検証メモ）をそのまま渡す
-            verificationFeedback = verification.Notes;
+            // 次の試行へ渡すのは、不合格だった基準の「不足分」だけ。検証者の参考意見は
+            // 作業に変換されて範囲が広がる原因になるため、リトライ指示には含めない
+            // （報告には残り、上司とプランナーは見られる）。
+            verificationFeedback = verification.BuildRetryFeedback();
         }
 
         goal.ResultSummary = execution.Summary;
@@ -417,6 +423,9 @@ public sealed class GoalCycleEngine
             VerificationEvidence = goal.Evidence.ToList(),
             VerificationPassed = verification.Passed,
             VerificationNotes = verification.Notes,
+            VerificationItems = verification.Items?.ToList() ?? new List<VerificationItem>(),
+            VerificationOpinions = verification.Opinions?.ToList() ?? new List<string>(),
+            VerificationAmbiguities = verification.Ambiguities?.ToList() ?? new List<string>(),
             Attempts = attempts,
             ProgressNote = $"長期ゴール『{_state.CurrentGoal?.Title}』へ1サイクル前進（通算 {cycleNumber} サイクル）。",
             RoadmapStepId = goal.RoadmapStepId,
@@ -692,8 +701,10 @@ public sealed class GoalCycleEngine
 
     /// <summary>
     /// ロードマップ改訂案が「軽微な改訂」として自律適用できるかを分類する。
-    /// 軽微な改訂 = 未完了ステップの完了条件の具体化、未完了ステップの分割、
+    /// 軽微な改訂 = 未着手ステップの完了条件の具体化、未完了ステップの分割、
     /// ステップの追加、完了済みステップの位置を変えない範囲での順序変更。
+    /// 進行中ステップの完了条件の変更は、作業の途中で物差しを変えないため軽微には
+    /// 含めない（作業が始まった対象の物差しは途中で変えない原則）。
     /// 完了済みステップの変更、長期ゴールの完了条件の変更、参照が解決できない変更が
     /// 1件でも含まれる場合は全体を適用せず、blockedReason に理由を返す。
     /// </summary>
@@ -715,6 +726,14 @@ public sealed class GoalCycleEngine
                     if (step.Status == RoadmapStepStatus.Completed)
                     {
                         blockedReason = $"完了済みステップ『{step.Title}』の完了条件は変更できません。";
+                        return false;
+                    }
+                    if (step.Status == RoadmapStepStatus.InProgress)
+                    {
+                        // 作業が始まった対象の物差しは、作業の途中で変えない。
+                        // 進行中ステップの完了条件の変更は自動適用せず、確認待ちへ回す
+                        // （未着手ステップへの具体化は従来どおり自動適用でよい）。
+                        blockedReason = $"進行中ステップ『{step.Title}』の完了条件は、作業の途中で物差しを変えないため自動適用できません。";
                         return false;
                     }
                     if (item.CompletionCriteria is null || item.CompletionCriteria.Count == 0)

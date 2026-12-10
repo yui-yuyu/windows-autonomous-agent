@@ -22,9 +22,10 @@ public sealed record ShortTermGoalProposal(
 /// 現状把握の過程で長期ゴール自体の変更が必要と判断した場合は、変更提案も一緒に返せる
 /// （長期ゴールの変更は確認型事項であり、報告に載って上司役の承認待ちになる）。
 /// RoadmapRevision は、成果物や現状を見てロードマップ自体の見直しが必要と判断した場合の
-/// 改訂案。軽微な改訂（未完了ステップの完了条件の具体化、ステップの分割・追加、
+/// 改訂案。軽微な改訂（未着手ステップの完了条件の具体化、ステップの分割・追加、
 /// 未着手ステップの順序変更）はエンジンが理由つきで自律適用し、完了済みステップの
-/// 変更や長期ゴールの完了条件の変更を含むものは適用せず、長期ゴール変更提案として
+/// 変更、進行中ステップの完了条件の変更（作業の途中で物差しを変えないため）、
+/// 長期ゴールの完了条件の変更を含むものは適用せず、長期ゴール変更提案として
 /// 確認待ちフローへ回す（分類と適用はエンジン側の責務）。
 /// </summary>
 public sealed record ProposalsResult(
@@ -38,7 +39,7 @@ public sealed record ProposalsResult(
 /// <summary>ロードマップ改訂の変更種別。</summary>
 public enum RoadmapRevisionKind
 {
-    /// <summary>未完了ステップの完了条件を具体化する。</summary>
+    /// <summary>未完了ステップの完了条件を具体化する（進行中ステップは自動適用しない）。</summary>
     RefineCriteria,
     /// <summary>未完了ステップを複数のステップへ分割する。</summary>
     SplitStep,
@@ -91,11 +92,28 @@ public sealed record ExecutionResult(
     TokenUsage Usage,
     IReadOnlyList<AttemptStep>? Steps = null);
 
-/// <summary>自己検証の判定。実行とは別セッションで「基準と証拠だけ」から判定させる想定。</summary>
+/// <summary>
+/// 自己検証の判定。実行とは別セッションで「基準と証拠だけ」から判定させる想定。
+/// 検証者は「判定だけの役」であり、合否に使うのは基準ごとの構造化判定（Items）だけ。
+/// Opinions（基準を超える改善提案＝参考意見）と Ambiguities（基準自体の曖昧さ）は
+/// 判定とは分離して保持し、報告には残すが、改善リトライの指示には Opinions を
+/// 決して含めない。Notes は Items 等から組み立てた要約文（表示・ログ・プランナー
+/// 報告用）で、構造化が無い実装（Dummy 等）では自由文の判定メモが入る。
+/// </summary>
 public sealed record VerificationResult(
     bool Passed,
     string Notes,
-    TokenUsage Usage);
+    TokenUsage Usage,
+    IReadOnlyList<VerificationItem>? Items = null,
+    IReadOnlyList<string>? Opinions = null,
+    IReadOnlyList<string>? Ambiguities = null)
+{
+    /// <summary>
+    /// 改善リトライへ渡す指示を組み立てる。「満たさない／確認できない」項目の
+    /// 不足分だけから作り、参考意見は含めない。構造化判定が無い場合は Notes に倒す。
+    /// </summary>
+    public string BuildRetryFeedback() => VerificationText.BuildRetryFeedback(Items, Notes);
+}
 
 /// <summary>
 /// 改善リトライの上限まで行っても検証が不合格だった場合に、上司役へ出す
@@ -196,8 +214,9 @@ public interface IAgentRunner
 
     /// <summary>
     /// 短期ゴールを実行する（中位ループの内側）。
-    /// verificationFeedback が渡された場合は、前回の検証で不合格になった指摘であり、
-    /// その指摘を解消するよう改善して再実行する（検証基準自体は変わらない）。
+    /// verificationFeedback が渡された場合は、前回の検証で不合格になった基準の
+    /// 「不足分」だけから組み立てた改善指示であり（検証者の参考意見は含まない）、
+    /// その不足分を基準の範囲内で解消するよう改善して再実行する（検証基準自体は変わらない）。
     /// </summary>
     Task<ExecutionResult> ExecuteAsync(
         ShortTermGoal goal, string? verificationFeedback, CancellationToken cancellationToken);

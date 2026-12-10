@@ -140,6 +140,19 @@ public sealed record RoadmapEvaluationResult(
 public interface IAgentRunner
 {
     /// <summary>
+    /// Execute 中にツール呼び出しが1件記録されるたびに発火する（画面のライブ更新用）。
+    /// トレースを持たない実装では発火しなくてよい。発火は任意であり、購読側の例外で
+    /// 実行を止めないよう、実装側は安全に発火すること。
+    /// </summary>
+    event Action<AttemptStep>? StepRecorded;
+
+    /// <summary>
+    /// API 呼び出しが1回終わるたびに、その呼び出しのトークン使用量で発火する
+    /// （画面のライブ更新用）。API を呼ばない実装では発火しなくてよい。
+    /// </summary>
+    event Action<TokenUsage>? ApiCallCompleted;
+
+    /// <summary>
     /// 長期ゴールをステップ列へ分解したロードマップと、長期ゴールの完了条件を作る。
     /// 長期ゴールが有効でロードマップが無い（または陳腐化した）場合にエンジンが呼ぶ。
     /// </summary>

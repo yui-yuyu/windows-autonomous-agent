@@ -23,6 +23,13 @@ public sealed class StepRecorder
     private readonly List<AttemptStep> _steps = new();
     private bool _overflowNoted;
 
+    /// <summary>
+    /// ステップが1件記録されるたびに呼ばれる任意のコールバック（画面のライブ更新用）。
+    /// 上限到達を示す注記ステップでは呼ばれない。購読側の例外は飲み込み、
+    /// ツール呼び出し本体を止めることはない。
+    /// </summary>
+    public Action<AttemptStep>? StepRecorded { get; set; }
+
     /// <summary>記録済みステップのスナップショット。</summary>
     public IReadOnlyList<AttemptStep> Steps
     {
@@ -72,6 +79,7 @@ public sealed class StepRecorder
         string toolName, string argumentsSummary, string resultSummary,
         bool succeeded, DateTimeOffset startedAt, TimeSpan duration)
     {
+        AttemptStep step;
         lock (_gate)
         {
             if (_steps.Count >= MaxStepsPerAttempt)
@@ -92,7 +100,7 @@ public sealed class StepRecorder
                 }
                 return;
             }
-            _steps.Add(new AttemptStep
+            step = new AttemptStep
             {
                 Sequence = _steps.Count + 1,
                 ToolName = toolName,
@@ -101,7 +109,17 @@ public sealed class StepRecorder
                 Succeeded = succeeded,
                 StartedAt = startedAt,
                 DurationMilliseconds = duration.TotalMilliseconds,
-            });
+            };
+            _steps.Add(step);
+        }
+        // ライブ更新用の通知はロックの外で、購読側の例外を飲み込んで行う
+        try
+        {
+            StepRecorded?.Invoke(step);
+        }
+        catch
+        {
+            // 通知の失敗でツール呼び出しを止めない
         }
     }
 

@@ -95,6 +95,38 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     public event Action<string>? DiagnosticLog;
 
+    /// <summary>Execute 中にツール呼び出しが記録されるたびに発火する（ライブ更新用）。</summary>
+    public event Action<AttemptStep>? StepRecorded;
+
+    /// <summary>API 呼び出しが1回終わるたびに、その呼び出しの使用量で発火する（ライブ更新用）。</summary>
+    public event Action<TokenUsage>? ApiCallCompleted;
+
+    /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
+    private void RaiseStepRecorded(AttemptStep step)
+    {
+        try
+        {
+            StepRecorded?.Invoke(step);
+        }
+        catch
+        {
+            // 通知の失敗で実行を止めない
+        }
+    }
+
+    /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
+    private void RaiseApiCallCompleted(TokenUsage usage)
+    {
+        try
+        {
+            ApiCallCompleted?.Invoke(usage);
+        }
+        catch
+        {
+            // 通知の失敗で実行を止めない
+        }
+    }
+
     public MafAgentRunner(
         AgentSettings settings, PipelineTransport? transport = null, ToolSetup? toolSetup = null)
     {
@@ -221,7 +253,9 @@ public sealed class MafAgentRunner : IAgentRunner
             _settings.LogDirectory, sessionKind, name, _settings.ResolvedAzureDeploymentName);
         var session = await agent.CreateSessionAsync(cancellationToken);
         var response = await agent.RunAsync(prompt, session, cancellationToken: cancellationToken);
-        return (response.Text, ResolveUsage(response.Usage, log));
+        var usage = ResolveUsage(response.Usage, log);
+        RaiseApiCallCompleted(usage);
+        return (response.Text, usage);
     }
 
     /// <summary>
@@ -413,6 +447,7 @@ public sealed class MafAgentRunner : IAgentRunner
             var response = await _plannerAgent!.RunAsync(
                 prompt, session, cancellationToken: cancellationToken);
             var usage = ResolveUsage(response.Usage, log);
+            RaiseApiCallCompleted(usage);
             await SavePlannerSessionAsync(cancellationToken);
             return (response.Text, usage);
         }
@@ -793,6 +828,8 @@ public sealed class MafAgentRunner : IAgentRunner
         var skill = FindSkill(goal.SkillName);
         var fileTools = new FileTools(workRoot);
         var stepRecorder = new StepRecorder();
+        // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
+        stepRecorder.StepRecorded = RaiseStepRecorded;
         var includedCliToolIds = new List<string>();
         var built = ExecuteToolBuilder.Build(
             skill?.Tools ?? Array.Empty<string>(), fileTools, _toolSetup, toolNotes,

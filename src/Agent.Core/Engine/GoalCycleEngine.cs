@@ -39,11 +39,32 @@ public sealed class GoalCycleEngine
     private readonly AgentState _state;
     private readonly int _maxVerificationRetries;
 
+    // ライブ更新用の実行中コンテキスト（サイクルは同時に1つだけ走る前提）
+    private int _activeCycleNumber;
+    private int _activeAttemptNumber;
+    private string? _activeGoalTitle;
+    private TokenUsage _liveUsage = TokenUsage.Zero;
+
     public GoalCycleEngine(IAgentRunner runner, AgentState state, int maxVerificationRetries = 2)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _state = state ?? throw new ArgumentNullException(nameof(state));
         _maxVerificationRetries = Math.Max(0, maxVerificationRetries);
+
+        // ランナーからの途中経過（ステップ記録・API 呼び出し完了）を、
+        // サイクルの文脈を付けて画面向けイベントへ中継する
+        _runner.StepRecorded += step => SafeInvoke(() =>
+            StepRecorded?.Invoke(new StepRecordedInfo(
+                _activeCycleNumber, Math.Max(1, _activeAttemptNumber), _activeGoalTitle, step)));
+        _runner.ApiCallCompleted += usage =>
+        {
+            if (_activeCycleNumber <= 0)
+            {
+                return;
+            }
+            _liveUsage = _liveUsage.Add(usage).Normalized();
+            EmitTokenProgress();
+        };
     }
 
     /// <summary>検証不合格時の改善リトライ上限（回数）。実行は最大で 1＋この値 回まで行う。</summary>
@@ -64,6 +85,12 @@ public sealed class GoalCycleEngine
 
     /// <summary>フェーズ遷移や判断理由のログ（「相談しなかった理由」の記録先も兼ねる）。</summary>
     public event Action<string>? Log;
+    /// <summary>フェーズが遷移するたびに発行する（画面のライブ更新用）。</summary>
+    public event Action<PhaseChangedInfo>? PhaseChanged;
+    /// <summary>Execute 中にステップが1件記録されるたびに発行する（画面のライブ更新用）。</summary>
+    public event Action<StepRecordedInfo>? StepRecorded;
+    /// <summary>API 呼び出しが終わるたびに、見込み累計トークンで発行する（画面のライブ更新用）。</summary>
+    public event Action<TokenUsageProgressInfo>? TokenUsageUpdated;
     /// <summary>サイクル完了ごとに報告を発行する。</summary>
     public event Action<CycleReport>? ReportProduced;
     /// <summary>確認型事項で確認待ちに入ったときに発行する（通知用）。</summary>
@@ -73,6 +100,38 @@ public sealed class GoalCycleEngine
 
     public void Pause() => IsPaused = true;
     public void Resume() => IsPaused = false;
+
+    /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
+    private static void SafeInvoke(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch
+        {
+            // ライブ更新の通知失敗でサイクルを止めない
+        }
+    }
+
+    /// <summary>フェーズを遷移させ、ライブ更新イベントを発行する。</summary>
+    private void SetPhase(CyclePhase phase, int? attemptNumber = null)
+    {
+        Phase = phase;
+        SafeInvoke(() => PhaseChanged?.Invoke(new PhaseChangedInfo(
+            _activeCycleNumber, phase, attemptNumber, _activeGoalTitle)));
+    }
+
+    /// <summary>現在の見込み累計（状態の累計＋今サイクルの消費途中分）を発行する。</summary>
+    private void EmitTokenProgress()
+    {
+        var totals = new TokenUsage(
+            _state.TotalInputTokens, _state.TotalOutputTokens, _state.TotalTokens,
+            _state.TotalCachedReadTokens, _state.TotalCacheWriteTokens)
+            .Add(_liveUsage).Normalized();
+        SafeInvoke(() => TokenUsageUpdated?.Invoke(
+            new TokenUsageProgressInfo(_activeCycleNumber, totals)));
+    }
 
     /// <summary>1サイクルを実行し、サイクル報告を返す。確認待ち中は実行できない。</summary>
     public async Task<CycleReport> RunOneCycleAsync(CancellationToken cancellationToken = default)
@@ -90,8 +149,14 @@ public sealed class GoalCycleEngine
         var startedAt = DateTimeOffset.Now;
         var cycleNumber = _state.CycleCount + 1;
 
+        // ライブ更新用の文脈をこのサイクルに切り替える
+        _activeCycleNumber = cycleNumber;
+        _activeAttemptNumber = 0;
+        _activeGoalTitle = null;
+        _liveUsage = TokenUsage.Zero;
+
         // 1. 現状把握
-        Phase = CyclePhase.Assessing;
+        SetPhase(CyclePhase.Assessing);
         Log?.Invoke($"[cycle {cycleNumber}] 現状把握: 長期ゴール v{_state.CurrentGoal?.Version} " +
                     $"『{_state.CurrentGoal?.Title}』 / バックログ {_state.Backlog.Count(i => i.Status == BacklogItemStatus.Pending)} 件");
 
@@ -113,6 +178,7 @@ public sealed class GoalCycleEngine
                    ?? throw new InvalidOperationException("やり直し対象の短期ゴールが見つかりません。");
             _state.PendingRetryGoalId = null;
             goal.Status = ShortTermGoalStatus.Running;
+            _activeGoalTitle = goal.Title;
             goal.StartedAt = DateTimeOffset.Now;
             goal.CompletedAt = null;
             goal.ResultSummary = string.Empty;
@@ -124,7 +190,7 @@ public sealed class GoalCycleEngine
         else
         {
             // 2. 短期ゴール生成（候補→優先順位付け、落選はバックログへ）
-            Phase = CyclePhase.Proposing;
+            SetPhase(CyclePhase.Proposing);
             proposalsResult = await _runner.ProposeShortTermGoalsAsync(_state, cancellationToken);
             var proposals = proposalsResult.Proposals;
             if (proposals.Count == 0)
@@ -179,6 +245,7 @@ public sealed class GoalCycleEngine
                 StartedAt = DateTimeOffset.Now,
             };
             _state.ShortTermGoals.Add(goal);
+            _activeGoalTitle = goal.Title;
             MarkStepInProgress(goal);
             Log?.Invoke($"[cycle {cycleNumber}] 短期ゴール決定: 『{goal.Title}』 検証基準 {goal.Criteria.Count} 件を固定" +
                         (goal.RoadmapStepId is not null
@@ -203,10 +270,11 @@ public sealed class GoalCycleEngine
                 Log?.Invoke($"[cycle {cycleNumber}] 改善リトライ {attemptNo - 1}/{_maxVerificationRetries}: " +
                             "前回の検証指摘をフィードバックして再実行します（検証基準は固定のまま）");
             }
-            Phase = CyclePhase.Executing;
+            _activeAttemptNumber = attemptNo;
+            SetPhase(CyclePhase.Executing, attemptNo);
             execution = await _runner.ExecuteAsync(goal, verificationFeedback, cancellationToken);
 
-            Phase = CyclePhase.Verifying;
+            SetPhase(CyclePhase.Verifying, attemptNo);
             goal.Status = ShortTermGoalStatus.Verifying;
             verification = await _runner.VerifyAsync(goal, execution, cancellationToken);
 
@@ -262,7 +330,7 @@ public sealed class GoalCycleEngine
         }
 
         // 5. 振り返りと状態更新
-        Phase = CyclePhase.Updating;
+        SetPhase(CyclePhase.Updating);
         _state.CycleCount = cycleNumber;
         _state.LastUpdatedAt = DateTimeOffset.Now;
 
@@ -410,22 +478,29 @@ public sealed class GoalCycleEngine
                     $"出力 {cycleUsage.OutputTokens} / 合計 {cycleUsage.TotalTokens}" +
                     $"（累計 {_state.TotalTokens}）");
 
+        // 状態へ累計を反映したので、途中経過の見込みは確定値に一致させる
+        _liveUsage = TokenUsage.Zero;
+        EmitTokenProgress();
+
         if (escalation is not null)
         {
             // 確認待ちに入る。応答があるまで次サイクルへ進まない（状態に保存され、再起動後も維持される）
             _state.PendingAttentionCycleNumber = cycleNumber;
-            Phase = CyclePhase.WaitingForSupervisor;
+            SetPhase(CyclePhase.WaitingForSupervisor);
             Log?.Invoke($"[cycle {cycleNumber}] 確認待ち: {escalation}");
         }
         else
         {
-            Phase = CyclePhase.Completed;
+            SetPhase(CyclePhase.Completed);
         }
         ReportProduced?.Invoke(report);
         if (escalation is not null)
         {
             AttentionRequired?.Invoke(report);
         }
+        _activeCycleNumber = 0;
+        _activeAttemptNumber = 0;
+        _activeGoalTitle = null;
         return report;
     }
 
@@ -926,7 +1001,9 @@ public sealed class GoalCycleEngine
         _state.LastUpdatedAt = DateTimeOffset.Now;
         if (Phase == CyclePhase.WaitingForSupervisor)
         {
-            Phase = CyclePhase.Completed;
+            _activeCycleNumber = report.CycleNumber;
+            SetPhase(CyclePhase.Completed);
+            _activeCycleNumber = 0;
         }
         SupervisorResponded?.Invoke(report, record);
         return Task.CompletedTask;

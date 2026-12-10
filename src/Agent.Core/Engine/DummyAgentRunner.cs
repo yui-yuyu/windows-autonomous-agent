@@ -19,6 +19,25 @@ public sealed class DummyAgentRunner : IAgentRunner
     private bool _feedbackDemoArmed;
     private readonly Dictionary<string, int> _executionCounts = new();
 
+    /// <summary>Execute 中にダミーステップが記録されるたびに発火する（ライブ更新用）。</summary>
+    public event Action<AttemptStep>? StepRecorded;
+
+    /// <summary>ダミーは API を呼ばないため発火しない。</summary>
+    public event Action<TokenUsage>? ApiCallCompleted;
+
+    /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
+    private void RaiseStepRecorded(AttemptStep step)
+    {
+        try
+        {
+            StepRecorded?.Invoke(step);
+        }
+        catch
+        {
+            // 通知の失敗で実行を止めない
+        }
+    }
+
     public Task<RoadmapCreationResult> CreateRoadmapAsync(
         AgentState state, CancellationToken cancellationToken)
     {
@@ -184,6 +203,10 @@ public sealed class DummyAgentRunner : IAgentRunner
                     ("file_read", "path=inventory-memo.md", "（ダミー）既存の棚卸しメモを読みました"),
                     ("file_write", "path=inventory-memo.md, content（128 文字）: （ダミー）不足していた証拠を追記",
                         "書き込みました: inventory-memo.md（128 文字）")));
+            foreach (var step in improved.Steps!)
+            {
+                RaiseStepRecorded(step);
+            }
             return Task.FromResult(improved);
         }
         var result = new ExecutionResult(
@@ -195,6 +218,19 @@ public sealed class DummyAgentRunner : IAgentRunner
                 ("file_list", "dir=., pattern=*", "3 件: a.xlsx / b.pdf / c.docx"),
                 ("file_write", "path=inventory-memo.md, content（96 文字）: （ダミー）棚卸しメモ",
                     "書き込みました: inventory-memo.md（96 文字）")));
+        foreach (var step in result.Steps!)
+        {
+            RaiseStepRecorded(step);
+        }
+        // ダミーは API を呼ばない（使用量 0）。ライブ更新の配線確認のため完了通知だけ出す
+        try
+        {
+            ApiCallCompleted?.Invoke(TokenUsage.Zero);
+        }
+        catch
+        {
+            // 通知の失敗で実行を止めない
+        }
         return Task.FromResult(result);
     }
 

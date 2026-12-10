@@ -63,6 +63,10 @@ namespace Agent.Core.Engine;
 /// 起動時に復元する。長期ゴールの差し替え・ゴール更新ではセッションを作り直す。
 /// 継続セッションが実行時エラーで使えない場合は、その回だけ従来の単発セッションへ
 /// フォールバックして止めない（DiagnosticLog で通知する）。
+/// 推論設定: 全セッションに役割ごとの reasoning effort を適用する（既定は全役割 xhigh。
+/// AgentSettings の AGENT_REASONING_EFFORT / AGENT_REASONING_EFFORT_＜役割＞ で変更可能）。
+/// 適用は ChatOptions.RawRepresentationFactory 経由で CreateResponseOptions の
+/// ReasoningOptions を土台に設定する方式（CreateReasoningFactory 参照）。
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner
 {
@@ -133,7 +137,8 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 履歴がクライアント側に残るため、将来の文脈圧縮（CompactionProvider）の
     /// 適用対象にもなる。セッションの永続化は Phase A（Issue #11）で別途行う。
     /// </summary>
-    private AIAgent CreateAgent(string name, string instructions, IList<AITool>? tools)
+    private AIAgent CreateAgent(
+        string name, string instructions, IList<AITool>? tools, string reasoningEffort)
     {
         var options = new ChatClientAgentOptions
         {
@@ -142,11 +147,50 @@ public sealed class MafAgentRunner : IAgentRunner
             {
                 Instructions = instructions,
                 Tools = tools,
+                RawRepresentationFactory = CreateReasoningFactory(reasoningEffort),
             },
             ChatHistoryProvider = new InMemoryChatHistoryProvider(),
         };
         return CreateStoreDisabledChatClient().AsAIAgent(options);
     }
+
+    /// <summary>
+    /// 役割の推論 effort（reasoning effort）を Responses リクエストへ載せるための
+    /// RawRepresentationFactory を作る。Microsoft.Extensions.AI の ReasoningEffort 列挙には
+    /// minimal が無いため、ChatOptions.Reasoning では全段階を表現できない。代わりに
+    /// OpenAI SDK の CreateResponseOptions を土台として渡し、ReasoningOptions だけを
+    /// 設定する方式にする（入力・モデル・ツール・store=false はクライアント側が
+    /// その土台へ上書き／合成するため、既存の構成と競合しないことをワイヤー実測で確認済み）。
+    /// </summary>
+    private static Func<IChatClient, object?> CreateReasoningFactory(string canonicalEffort) =>
+        _ => CreateResponseOptionsWithReasoning(canonicalEffort);
+
+    // CreateResponseOptions / ResponseReasoningOptions / ResponseReasoningEffortLevel は
+    // OpenAI SDK 2.15 では実験的 API（OPENAI001）。署名にも現れるため、ヘルパー2つを
+    // まとめて局所抑止の範囲に入れる。
+#pragma warning disable OPENAI001
+    /// <summary>正規化済み effort 文字列から CreateResponseOptions を作る。</summary>
+    private static CreateResponseOptions CreateResponseOptionsWithReasoning(string canonicalEffort) =>
+        new()
+        {
+            ReasoningOptions = new ResponseReasoningOptions
+            {
+                ReasoningEffortLevel = ToEffortLevel(canonicalEffort),
+            },
+        };
+
+    /// <summary>正規化済み effort 文字列を OpenAI SDK の段階値へ対応付ける。未知の値は xhigh に倒す。</summary>
+    private static ResponseReasoningEffortLevel ToEffortLevel(string canonicalEffort) =>
+        canonicalEffort switch
+        {
+            "none" => ResponseReasoningEffortLevel.None,
+            "minimal" => ResponseReasoningEffortLevel.Minimal,
+            "low" => ResponseReasoningEffortLevel.Low,
+            "medium" => ResponseReasoningEffortLevel.Medium,
+            "high" => ResponseReasoningEffortLevel.High,
+            _ => ResponseReasoningEffortLevel.ExtraHigh,
+        };
+#pragma warning restore OPENAI001
 
     /// <summary>store=false 構成の IChatClient を作る（CreateAgent のコメント参照）。</summary>
     private IChatClient CreateStoreDisabledChatClient()
@@ -170,9 +214,9 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     private async Task<(string Text, TokenUsage Usage)> RunOnceAsync(
         string sessionKind, string name, string instructions, string prompt,
-        CancellationToken cancellationToken, IList<AITool>? tools = null)
+        CancellationToken cancellationToken, string reasoningEffort, IList<AITool>? tools = null)
     {
-        AIAgent agent = CreateAgent(name, instructions, tools);
+        AIAgent agent = CreateAgent(name, instructions, tools, reasoningEffort);
         using var log = SessionLog.Begin(
             _settings.LogDirectory, sessionKind, name, _settings.ResolvedAzureDeploymentName);
         var session = await agent.CreateSessionAsync(cancellationToken);
@@ -211,6 +255,8 @@ public sealed class MafAgentRunner : IAgentRunner
             {
                 Instructions = PlannerInstructions,
                 Tools = PlannerToolBuilder.Build(new FileTools(_settings.ResolvedWorkRoot)),
+                RawRepresentationFactory = CreateReasoningFactory(
+                    _settings.ResolvedReasoningEffortPlanner),
             },
             ChatHistoryProvider = new InMemoryChatHistoryProvider(),
             AIContextProviders = new AIContextProvider[] { CreateCompactionProvider(chatClient) },
@@ -462,7 +508,8 @@ public sealed class MafAgentRunner : IAgentRunner
         if (dto is null)
         {
             (text, usage) = await RunOnceAsync(
-                "roadmap", "RoadmapPlanner", RoadmapInstructions, body, cancellationToken);
+                "roadmap", "RoadmapPlanner", RoadmapInstructions, body, cancellationToken,
+                _settings.ResolvedReasoningEffortPlanner);
             dto = ParseJson<RoadmapDto>(text)
                 ?? throw new InvalidOperationException(
                     $"ロードマップの応答をJSONとして解釈できませんでした: {Truncate(text)}");
@@ -544,7 +591,8 @@ public sealed class MafAgentRunner : IAgentRunner
         if (dto is null)
         {
             (text, usage) = await RunOnceAsync(
-                "roadmap-eval", "RoadmapEvaluator", RoadmapEvaluationInstructions, body, cancellationToken);
+                "roadmap-eval", "RoadmapEvaluator", RoadmapEvaluationInstructions, body, cancellationToken,
+                _settings.ResolvedReasoningEffortPlanner);
             dto = ParseJson<RoadmapEvaluationDto>(text)
                 ?? throw new InvalidOperationException(
                     $"ロードマップ評価の応答をJSONとして解釈できませんでした: {Truncate(text)}");
@@ -634,7 +682,8 @@ public sealed class MafAgentRunner : IAgentRunner
             DiagnosticLog?.Invoke($"プランナーの継続セッションでエラーのため、短期ゴール提案は単発セッションで実行します: {ex.Message}");
         }
         var (text, usage) = await RunOnceAsync(
-            "propose", "Proposer", ProposeInstructions, body, cancellationToken);
+            "propose", "Proposer", ProposeInstructions, body, cancellationToken,
+            _settings.ResolvedReasoningEffortPlanner);
         return TryParseProposals(text, usage)
             ?? throw new InvalidOperationException(
                 $"短期ゴール候補の応答をJSONとして解釈できませんでした: {Truncate(text)}");
@@ -820,7 +869,8 @@ public sealed class MafAgentRunner : IAgentRunner
             """)}
             """;
         var (text, usage) = await RunOnceAsync(
-            "execute", "Executor", instructions, prompt, cancellationToken, tools);
+            "execute", "Executor", instructions, prompt, cancellationToken,
+            _settings.ResolvedReasoningEffortWorker, tools);
         var steps = stepRecorder.Steps;
         var dto = ParseJson<ExecutionDto>(text);
         if (dto is null)
@@ -848,7 +898,8 @@ public sealed class MafAgentRunner : IAgentRunner
             {(result.Evidence.Count == 0 ? "（証拠なし）" : string.Join("\n", result.Evidence.Select(e => $"- {e}")))}
             """;
         var (text, usage) = await RunOnceAsync(
-            "verify", "Verifier", VerifyInstructions, prompt, cancellationToken);
+            "verify", "Verifier", VerifyInstructions, prompt, cancellationToken,
+            _settings.ResolvedReasoningEffortVerify);
         var dto = ParseJson<VerificationDto>(text);
         if (dto is null)
         {
@@ -882,7 +933,8 @@ public sealed class MafAgentRunner : IAgentRunner
                 $"  - {a.AttemptNumber}回目: 実行概要「{a.ExecutionSummary}」／検証: {(a.VerificationPassed ? "合格" : "不合格")}（{a.VerificationNotes}）"))}
             """;
         var (text, usage) = await RunOnceAsync(
-            "escalation", "EscalationAdvisor", EscalationInstructions, prompt, cancellationToken);
+            "escalation", "EscalationAdvisor", EscalationInstructions, prompt, cancellationToken,
+            _settings.ResolvedReasoningEffortEscalation);
         var (remainingIssues, recommendation) = SplitEscalationText(text);
         return new EscalationSummaryResult(remainingIssues, recommendation, usage);
     }

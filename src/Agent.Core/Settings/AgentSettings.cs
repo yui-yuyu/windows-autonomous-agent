@@ -264,6 +264,84 @@ public sealed class AgentSettings
         }
     }
 
+    /// <summary>推論 effort（reasoning effort）の安全な既定値。Namiki の決定で基本は xhigh。</summary>
+    public const string DefaultReasoningEffort = "xhigh";
+
+    /// <summary>全体の推論 effort（直接指定する場合のみ）。正規化済みの値で保持しなくてよい。</summary>
+    public string? ReasoningEffort { get; set; }
+
+    /// <summary>プランナー役割（提案・ロードマップ生成・評価・結果報告）の推論 effort（直接指定する場合のみ）。</summary>
+    public string? ReasoningEffortPlanner { get; set; }
+
+    /// <summary>ワーカー役割（短期ゴールの実行）の推論 effort（直接指定する場合のみ）。</summary>
+    public string? ReasoningEffortWorker { get; set; }
+
+    /// <summary>検証役割（自己検証）の推論 effort（直接指定する場合のみ）。</summary>
+    public string? ReasoningEffortVerify { get; set; }
+
+    /// <summary>エスカレーション役割（推奨案生成）の推論 effort（直接指定する場合のみ）。</summary>
+    public string? ReasoningEffortEscalation { get; set; }
+
+    /// <summary>
+    /// 実際に使う全体の推論 effort。環境変数／.env の AGENT_REASONING_EFFORT があれば
+    /// そちらを優先し、解釈できない値は安全な既定（xhigh）に倒す。返却値は正規化済みの
+    /// 小文字表記（none / minimal / low / medium / high / xhigh のいずれか）。
+    /// </summary>
+    public string ResolvedReasoningEffort =>
+        NormalizeReasoningEffort(GetConfiguredValue("AGENT_REASONING_EFFORT") ?? ReasoningEffort)
+        ?? DefaultReasoningEffort;
+
+    /// <summary>プランナー役割の推論 effort。役割別指定が無ければ全体指定に従う。</summary>
+    public string ResolvedReasoningEffortPlanner =>
+        ResolveRoleReasoningEffort(
+            GetConfiguredValue("AGENT_REASONING_EFFORT_PLANNER") ?? ReasoningEffortPlanner);
+
+    /// <summary>ワーカー役割の推論 effort。役割別指定が無ければ全体指定に従う。</summary>
+    public string ResolvedReasoningEffortWorker =>
+        ResolveRoleReasoningEffort(
+            GetConfiguredValue("AGENT_REASONING_EFFORT_WORKER") ?? ReasoningEffortWorker);
+
+    /// <summary>検証役割の推論 effort。役割別指定が無ければ全体指定に従う。</summary>
+    public string ResolvedReasoningEffortVerify =>
+        ResolveRoleReasoningEffort(
+            GetConfiguredValue("AGENT_REASONING_EFFORT_VERIFY") ?? ReasoningEffortVerify);
+
+    /// <summary>エスカレーション役割の推論 effort。役割別指定が無ければ全体指定に従う。</summary>
+    public string ResolvedReasoningEffortEscalation =>
+        ResolveRoleReasoningEffort(
+            GetConfiguredValue("AGENT_REASONING_EFFORT_ESCALATION") ?? ReasoningEffortEscalation);
+
+    /// <summary>役割別 effort を解決する。役割別指定が解釈できなければ全体の解決値に従う。</summary>
+    private string ResolveRoleReasoningEffort(string? roleValue) =>
+        NormalizeReasoningEffort(roleValue) ?? ResolvedReasoningEffort;
+
+    /// <summary>
+    /// 推論 effort の表記を正規化する。extra-high / extra_high / x-high 等の表記ゆれは
+    /// xhigh に寄せる。解釈できない値（null・空・未知の語）は null を返し、
+    /// 呼び出し側でフォールバックさせる。
+    /// </summary>
+    private static string? NormalizeReasoningEffort(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+        var key = value.Trim().ToLowerInvariant()
+            .Replace("-", string.Empty)
+            .Replace("_", string.Empty)
+            .Replace(" ", string.Empty);
+        return key switch
+        {
+            "none" => "none",
+            "minimal" => "minimal",
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "xhigh" or "extrahigh" => "xhigh",
+            _ => null,
+        };
+    }
+
     /// <summary>ログオン時の自動起動（設定で選択）。</summary>
     public bool AutoStartOnLogon { get; set; }
 }

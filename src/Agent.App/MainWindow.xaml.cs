@@ -94,6 +94,7 @@ public partial class MainWindow : System.Windows.Window
     private static void CopyStateInto(AgentState target, AgentState source)
     {
         target.CurrentGoal = source.CurrentGoal;
+        target.Roadmap = source.Roadmap;
         target.ShortTermGoals.Clear();
         target.ShortTermGoals.AddRange(source.ShortTermGoals);
         target.Backlog.Clear();
@@ -212,6 +213,22 @@ public partial class MainWindow : System.Windows.Window
         lines.Add("");
         lines.Add("■ 長期ゴールへの進捗");
         lines.Add(report.ProgressNote);
+        if (report.RoadmapStepTitle is not null)
+        {
+            lines.Add($"紐づくロードマップステップ: {report.RoadmapStepTitle}");
+        }
+        if (report.RoadmapNote is not null)
+        {
+            lines.Add("");
+            lines.Add("■ ロードマップ");
+            lines.Add(report.RoadmapNote);
+        }
+        if (report.LongTermGoalAchieved)
+        {
+            lines.Add("");
+            lines.Add("■ 長期ゴール達成");
+            lines.Add("全ステップが完了し、長期ゴールの完了条件を満たしたため達成と判定しました。連続実行は停止します。");
+        }
         lines.Add("");
         lines.Add("■ 次の短期ゴール案");
         lines.Add(report.NextProposal);
@@ -288,37 +305,55 @@ public partial class MainWindow : System.Windows.Window
 
     /// <summary>
     /// ゴールツリーを現在の状態から組み直す。
-    /// 階層: 長期ゴール → 短期ゴール → サイクル（報告）→ 試行 → ステップ（ツール呼び出し）。
+    /// 階層: 長期ゴール → ロードマップ（ステップのチェックリスト）／短期ゴール
+    /// → サイクル（報告）→ 試行 → ステップ（ツール呼び出し）。
     /// 各ノードの Tag に詳細テキストを持たせ、選択時に右ペインへ出す。
     /// </summary>
     private void RefreshGoalTree()
     {
         GoalTree.Items.Clear();
         var goal = _state.CurrentGoal;
+        var roadmap = _state.Roadmap;
+        var rootTagLines = goal is null
+            ? new List<string> { "長期ゴールがまだ設定されていません。" }
+            : new List<string>
+            {
+                $"タイトル: {goal.Title}",
+                $"説明: {goal.Description}",
+                $"版: v{goal.Version}／状態: {goal.Status}",
+                $"作成: {goal.CreatedAt:yyyy/MM/dd HH:mm}／更新: {goal.UpdatedAt:yyyy/MM/dd HH:mm}",
+                $"完了サイクル数: {_state.CycleCount}",
+            };
+        if (goal is not null && goal.CompletionCriteria.Count > 0)
+        {
+            rootTagLines.Add("完了条件（達成の定義）:");
+            rootTagLines.AddRange(goal.CompletionCriteria.Select(c => $"- {c}"));
+        }
+        if (roadmap is not null)
+        {
+            rootTagLines.Add($"ロードマップ: ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了");
+        }
         var root = new System.Windows.Controls.TreeViewItem
         {
             Header = goal is null
                 ? "長期ゴール: （未設定）"
                 : $"長期ゴール: {goal.Title}（v{goal.Version}／{goal.Status}）",
-            Tag = goal is null
-                ? "長期ゴールがまだ設定されていません。"
-                : string.Join(Environment.NewLine, new[]
-                {
-                    $"タイトル: {goal.Title}",
-                    $"説明: {goal.Description}",
-                    $"版: v{goal.Version}／状態: {goal.Status}",
-                    $"作成: {goal.CreatedAt:yyyy/MM/dd HH:mm}／更新: {goal.UpdatedAt:yyyy/MM/dd HH:mm}",
-                    $"完了サイクル数: {_state.CycleCount}",
-                }),
+            Tag = string.Join(Environment.NewLine, rootTagLines),
             IsExpanded = true,
         };
         GoalTree.Items.Add(root);
+
+        // ロードマップは長期ゴールの直下にチェックリストとしてぶら下げる
+        if (roadmap is not null)
+        {
+            root.Items.Add(BuildRoadmapNode(roadmap));
+        }
 
         // 報告を短期ゴールへ対応付ける（Id 一致が基本。旧データはタイトルでフォールバック）
         var attached = new HashSet<int>();
         foreach (var shortGoal in _state.ShortTermGoals)
         {
-            var goalNode = BuildShortTermGoalNode(shortGoal);
+            var goalNode = BuildShortTermGoalNode(shortGoal, roadmap);
             root.Items.Add(goalNode);
             foreach (var report in _state.Reports.Where(r =>
                          r.ShortTermGoalId == shortGoal.Id
@@ -341,8 +376,71 @@ public partial class MainWindow : System.Windows.Window
         }
     }
 
-    private static System.Windows.Controls.TreeViewItem BuildShortTermGoalNode(ShortTermGoal goal)
+    /// <summary>ロードマップ全体のノード。配下にステップをチェックリスト形式で並べる。</summary>
+    private static System.Windows.Controls.TreeViewItem BuildRoadmapNode(Roadmap roadmap)
     {
+        var lines = new List<string>
+        {
+            $"ロードマップ v{roadmap.Version}（ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了）",
+            $"作成: {roadmap.CreatedAt:yyyy/MM/dd HH:mm}／更新: {roadmap.UpdatedAt:yyyy/MM/dd HH:mm}",
+        };
+        if (roadmap.CurrentStep is { } current)
+        {
+            lines.Add($"現在のステップ: ステップ{current.Order}『{current.Title}』");
+        }
+        else if (roadmap.AllStepsCompleted)
+        {
+            lines.Add("全ステップが完了しています。");
+        }
+        var node = new System.Windows.Controls.TreeViewItem
+        {
+            Header = $"ロードマップ（{roadmap.CompletedCount}/{roadmap.Steps.Count} 完了）",
+            Tag = string.Join(Environment.NewLine, lines),
+            IsExpanded = true,
+        };
+        foreach (var step in roadmap.Steps.OrderBy(s => s.Order))
+        {
+            node.Items.Add(BuildRoadmapStepNode(step));
+        }
+        return node;
+    }
+
+    /// <summary>ロードマップのステップ1件のノード。状態が一目で分かる見出しにする。</summary>
+    private static System.Windows.Controls.TreeViewItem BuildRoadmapStepNode(RoadmapStep step)
+    {
+        var mark = step.Status switch
+        {
+            RoadmapStepStatus.Completed => "✓ 完了",
+            RoadmapStepStatus.InProgress => "▶ 進行中",
+            _ => "□ 未着手",
+        };
+        var lines = new List<string>
+        {
+            $"ステップ{step.Order}: {step.Title}",
+            $"状態: {step.Status}",
+            "完了条件:",
+        };
+        lines.AddRange(step.CompletionCriteria.Select(c => $"- {c}"));
+        if (step.EvaluatedAt is not null)
+        {
+            lines.Add($"最終評価: {step.EvaluatedAt:yyyy/MM/dd HH:mm}");
+        }
+        if (!string.IsNullOrWhiteSpace(step.EvaluationNote))
+        {
+            lines.Add($"評価根拠: {step.EvaluationNote}");
+        }
+        return new System.Windows.Controls.TreeViewItem
+        {
+            Header = $"[{mark}] ステップ{step.Order}: {step.Title}",
+            Tag = string.Join(Environment.NewLine, lines),
+        };
+    }
+
+    private static System.Windows.Controls.TreeViewItem BuildShortTermGoalNode(ShortTermGoal goal, Roadmap? roadmap)
+    {
+        var linkedStep = goal.RoadmapStepId is not null && roadmap is not null
+            ? roadmap.Steps.FirstOrDefault(s => s.Id == goal.RoadmapStepId)
+            : null;
         var lines = new List<string>
         {
             $"タイトル: {goal.Title}",
@@ -350,6 +448,9 @@ public partial class MainWindow : System.Windows.Window
             $"狙い: {goal.Rationale}",
             $"期待する成果物: {goal.ExpectedArtifact}",
             $"使うスキル: {goal.SkillName ?? "（指定なし）"}",
+            linkedStep is not null
+                ? $"紐づくロードマップステップ: ステップ{linkedStep.Order}『{linkedStep.Title}』（{linkedStep.Status}）"
+                : "紐づくロードマップステップ: （なし）",
             "検証基準（実行前に固定）:",
         };
         lines.AddRange(goal.Criteria.Select(c => $"- {c}"));
@@ -359,24 +460,38 @@ public partial class MainWindow : System.Windows.Window
         }
         return new System.Windows.Controls.TreeViewItem
         {
-            Header = $"短期ゴール: {goal.Title}（{goal.Status}）",
+            Header = $"短期ゴール: {goal.Title}（{goal.Status}）" +
+                     (linkedStep is not null ? $" - ステップ{linkedStep.Order}: {linkedStep.Title}" : string.Empty),
             Tag = string.Join(Environment.NewLine, lines),
         };
     }
 
     private static System.Windows.Controls.TreeViewItem BuildReportNode(CycleReport report)
     {
+        var tagLines = new List<string>
+        {
+            $"サイクル #{report.CycleNumber}（{report.StartedAt:yyyy/MM/dd HH:mm:ss} 〜 {report.FinishedAt:HH:mm:ss}）",
+            $"結果: {report.Outcome}／自己検証: {(report.VerificationPassed ? "合格" : "不合格")}",
+            $"完了内容: {report.CompletedSummary}",
+            $"検証メモ: {report.VerificationNotes}",
+            $"試行回数: {report.Attempts.Count}",
+        };
+        if (report.RoadmapStepTitle is not null)
+        {
+            tagLines.Add($"紐づくロードマップステップ: {report.RoadmapStepTitle}");
+        }
+        if (report.RoadmapNote is not null)
+        {
+            tagLines.Add($"ロードマップ: {report.RoadmapNote}");
+        }
+        if (report.LongTermGoalAchieved)
+        {
+            tagLines.Add("このサイクルで長期ゴールを達成しました。");
+        }
         var node = new System.Windows.Controls.TreeViewItem
         {
             Header = $"サイクル #{report.CycleNumber}（{report.Outcome}／検証 {(report.VerificationPassed ? "合格" : "不合格")}）",
-            Tag = string.Join(Environment.NewLine, new[]
-            {
-                $"サイクル #{report.CycleNumber}（{report.StartedAt:yyyy/MM/dd HH:mm:ss} 〜 {report.FinishedAt:HH:mm:ss}）",
-                $"結果: {report.Outcome}／自己検証: {(report.VerificationPassed ? "合格" : "不合格")}",
-                $"完了内容: {report.CompletedSummary}",
-                $"検証メモ: {report.VerificationNotes}",
-                $"試行回数: {report.Attempts.Count}",
-            }),
+            Tag = string.Join(Environment.NewLine, tagLines),
         };
         foreach (var attempt in report.Attempts)
         {

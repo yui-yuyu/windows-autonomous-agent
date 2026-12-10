@@ -247,9 +247,11 @@ public partial class MainWindow : System.Windows.Window
             report.CompletedSummary,
             "",
             "■ 自己検証",
-            string.IsNullOrWhiteSpace(report.VerificationNotes) ? "（メモなし）" : report.VerificationNotes,
-            "証拠:",
         };
+        lines.AddRange(FormatVerificationLines(
+            report.VerificationItems, report.VerificationOpinions,
+            report.VerificationAmbiguities, report.VerificationNotes));
+        lines.Add("証拠:");
         lines.AddRange(report.VerificationEvidence.Select(e => $"- {e}"));
         if (report.Attempts.Count > 1)
         {
@@ -257,7 +259,10 @@ public partial class MainWindow : System.Windows.Window
             lines.Add($"■ 試行履歴（改善リトライ {report.Attempts.Count - 1} 回）");
             foreach (var attempt in report.Attempts)
             {
-                lines.Add($"- {attempt.AttemptNumber}回目: {(attempt.VerificationPassed ? "合格" : "不合格")} - {attempt.VerificationNotes}");
+                lines.Add($"- {attempt.AttemptNumber}回目: {(attempt.VerificationPassed ? "合格" : "不合格")}");
+                lines.AddRange(FormatVerificationLines(
+                    attempt.VerificationItems, attempt.VerificationOpinions,
+                    attempt.VerificationAmbiguities, attempt.VerificationNotes, "  "));
                 lines.AddRange(attempt.Steps.Select(s => $"  {FormatStepLine(s)}"));
             }
         }
@@ -353,6 +358,51 @@ public partial class MainWindow : System.Windows.Window
     };
 
     /// <summary>報告詳細向けのステップ1行表示。</summary>
+    /// <summary>
+    /// 検証結果を基準単位で読める形に整形する。構造化判定がある場合は、基準ごとの
+    /// 判定・根拠・不足分を並べ、参考意見と基準の曖昧さは「判定には使わない」ことを
+    /// 明記して分けて出す。構造化が無い旧報告は、従来どおり自由文のメモを出す。
+    /// </summary>
+    private static List<string> FormatVerificationLines(
+        IReadOnlyList<VerificationItem> items,
+        IReadOnlyList<string> opinions,
+        IReadOnlyList<string> ambiguities,
+        string notes,
+        string indent = "")
+    {
+        var lines = new List<string>();
+        if (items.Count > 0)
+        {
+            foreach (var item in items)
+            {
+                var line = $"{indent}- 基準「{item.Criterion}」: {VerificationText.VerdictLabel(item.Verdict)}";
+                if (!string.IsNullOrWhiteSpace(item.Evidence))
+                {
+                    line += $"（根拠: {item.Evidence}）";
+                }
+                if (item.Verdict != VerificationVerdict.Met
+                    && !string.IsNullOrWhiteSpace(item.Missing))
+                {
+                    line += $" 不足分: {item.Missing}";
+                }
+                lines.Add(line);
+            }
+            if (ambiguities.Count > 0)
+            {
+                lines.Add($"{indent}【基準の曖昧さ（判定には不使用）】");
+                lines.AddRange(ambiguities.Select(a => $"{indent}- {a}"));
+            }
+            if (opinions.Count > 0)
+            {
+                lines.Add($"{indent}【参考意見（合否・改善リトライには不使用）】");
+                lines.AddRange(opinions.Select(o => $"{indent}- {o}"));
+            }
+            return lines;
+        }
+        lines.Add(string.IsNullOrWhiteSpace(notes) ? $"{indent}（メモなし）" : notes);
+        return lines;
+    }
+
     private static string FormatStepLine(AttemptStep step) =>
         $"- {step.Sequence}. {step.ToolName}（{(step.Succeeded ? "成功" : "失敗")}）{step.ArgumentsSummary} → {step.ResultSummary}";
 
@@ -586,6 +636,13 @@ public partial class MainWindow : System.Windows.Window
             $"検証メモ: {report.VerificationNotes}",
             $"試行回数: {report.Attempts.Count}",
         };
+        if (report.VerificationItems.Count > 0)
+        {
+            tagLines.Add("検証（基準ごと）:");
+            tagLines.AddRange(FormatVerificationLines(
+                report.VerificationItems, report.VerificationOpinions,
+                report.VerificationAmbiguities, string.Empty));
+        }
         if (report.RoadmapStepTitle is not null)
         {
             tagLines.Add($"紐づくロードマップステップ: {report.RoadmapStepTitle}");
@@ -617,8 +674,15 @@ public partial class MainWindow : System.Windows.Window
             $"試行 {attempt.AttemptNumber}（{(attempt.VerificationPassed ? "合格" : "不合格")}）",
             $"実行概要: {attempt.ExecutionSummary}",
             $"検証メモ: {attempt.VerificationNotes}",
-            "証拠:",
         };
+        if (attempt.VerificationItems.Count > 0)
+        {
+            lines.Add("検証（基準ごと）:");
+            lines.AddRange(FormatVerificationLines(
+                attempt.VerificationItems, attempt.VerificationOpinions,
+                attempt.VerificationAmbiguities, string.Empty));
+        }
+        lines.Add("証拠:");
         lines.AddRange(attempt.Evidence.Select(e => $"- {e}"));
         lines.Add($"ステップ数: {attempt.Steps.Count}");
         lines.Add($"トークン: 入力 {attempt.InputTokens:N0} / 出力 {attempt.OutputTokens:N0} / 合計 {attempt.TotalTokens:N0}");

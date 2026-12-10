@@ -74,15 +74,40 @@ public sealed class DummyAgentRunner : IAgentRunner
                 Succeeded: true,
                 Summary: $"（ダミー実行・改善版）検証の指摘を踏まえて『{goal.Title}』を改善し、証跡を補って再実行しました。",
                 Evidence: new[] { "dummy://no-artifact", "dummy://inventory-memo", "dummy://open-issues-list" },
-                Usage: TokenUsage.Zero);
+                Usage: TokenUsage.Zero,
+                Steps: DummySteps(
+                    ("file_read", "path=inventory-memo.md", "（ダミー）既存の棚卸しメモを読みました"),
+                    ("file_write", "path=inventory-memo.md, content（128 文字）: （ダミー）不足していた証拠を追記",
+                        "書き込みました: inventory-memo.md（128 文字）")));
             return Task.FromResult(improved);
         }
         var result = new ExecutionResult(
             Succeeded: true,
             Summary: $"（ダミー実行）短期ゴール『{goal.Title}』を実行した体で完了扱いにしました。",
             Evidence: new[] { "dummy://no-artifact" },
-            Usage: TokenUsage.Zero);
+            Usage: TokenUsage.Zero,
+            Steps: DummySteps(
+                ("file_list", "dir=., pattern=*", "3 件: a.xlsx / b.pdf / c.docx"),
+                ("file_write", "path=inventory-memo.md, content（96 文字）: （ダミー）棚卸しメモ",
+                    "書き込みました: inventory-memo.md（96 文字）")));
         return Task.FromResult(result);
+    }
+
+    /// <summary>ツリー表示を Azure 無しで試せるよう、決まったダミーステップを組み立てる。</summary>
+    private static IReadOnlyList<AttemptStep> DummySteps(
+        params (string Tool, string Args, string Result)[] items)
+    {
+        var startedAt = DateTimeOffset.Now;
+        return items.Select((item, index) => new AttemptStep
+        {
+            Sequence = index + 1,
+            ToolName = item.Tool,
+            ArgumentsSummary = item.Args,
+            ResultSummary = item.Result,
+            Succeeded = true,
+            StartedAt = startedAt.AddSeconds(index),
+            DurationMilliseconds = 12 + index * 7,
+        }).ToList();
     }
 
     public Task<VerificationResult> VerifyAsync(

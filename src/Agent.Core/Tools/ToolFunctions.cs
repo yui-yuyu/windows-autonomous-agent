@@ -15,10 +15,12 @@ public sealed class FileToolFunctions
     private const int MaxReadChars = 20000;
 
     private readonly FileTools _files;
+    private readonly StepRecorder? _recorder;
 
-    public FileToolFunctions(FileTools files)
+    public FileToolFunctions(FileTools files, StepRecorder? recorder = null)
     {
         _files = files ?? throw new ArgumentNullException(nameof(files));
+        _recorder = recorder;
     }
 
     [Description("作業ルート内のファイル一覧（相対パス）を返す。")]
@@ -26,10 +28,18 @@ public sealed class FileToolFunctions
         [Description("対象ディレクトリ（作業ルートからの相対パス。既定はルート直下）")] string relativeDirectory = ".",
         [Description("検索パターン（例: *.pdf、*.xlsx）")] string searchPattern = "*")
     {
-        var files = _files.ListFiles(relativeDirectory, searchPattern);
-        return files.Count == 0
-            ? "（該当ファイルなし）"
-            : $"{files.Count} 件:\n" + string.Join("\n", files);
+        string Core()
+        {
+            var files = _files.ListFiles(relativeDirectory, searchPattern);
+            return files.Count == 0
+                ? "（該当ファイルなし）"
+                : $"{files.Count} 件:\n" + string.Join("\n", files);
+        }
+        return _recorder is null
+            ? Core()
+            : _recorder.Record("file_list",
+                StepRecorder.Summarize($"dir={relativeDirectory}, pattern={searchPattern}"),
+                Core, result => result);
     }
 
     [Description("作業ルート内のテキストファイルを読む。行範囲を指定すると部分読み込みになる。")]
@@ -38,10 +48,21 @@ public sealed class FileToolFunctions
         [Description("読み始めの行番号（1始まり。任意）")] int? startLine = null,
         [Description("読む行数（任意）")] int? lineCount = null)
     {
-        var text = await _files.ReadTextAsync(relativePath, startLine, lineCount);
-        return text.Length <= MaxReadChars
-            ? text
-            : text[..MaxReadChars] + $"\n…（長いため先頭 {MaxReadChars} 文字で切りました。続きは startLine を指定して読んでください）";
+        async Task<string> Core()
+        {
+            var text = await _files.ReadTextAsync(relativePath, startLine, lineCount);
+            return text.Length <= MaxReadChars
+                ? text
+                : text[..MaxReadChars] + $"\n…（長いため先頭 {MaxReadChars} 文字で切りました。続きは startLine を指定して読んでください）";
+        }
+        var range = startLine is null && lineCount is null
+            ? string.Empty
+            : $", startLine={startLine}, lineCount={lineCount}";
+        return _recorder is null
+            ? await Core()
+            : await _recorder.RecordAsync("file_read",
+                StepRecorder.Summarize($"path={relativePath}{range}"),
+                Core, result => result);
     }
 
     [Description("作業ルート内にテキストファイルを書き出す（フォルダは自動作成、上書き可）。")]
@@ -49,8 +70,16 @@ public sealed class FileToolFunctions
         [Description("ファイルの相対パス")] string relativePath,
         [Description("書き込む内容")] string content)
     {
-        await _files.WriteTextAsync(relativePath, content);
-        return $"書き込みました: {relativePath}（{content.Length} 文字）";
+        async Task<string> Core()
+        {
+            await _files.WriteTextAsync(relativePath, content);
+            return $"書き込みました: {relativePath}（{content.Length} 文字）";
+        }
+        return _recorder is null
+            ? await Core()
+            : await _recorder.RecordAsync("file_write",
+                StepRecorder.Summarize($"path={relativePath}, content（{content.Length} 文字）: {content}"),
+                Core, result => result);
     }
 
     [Description("ファイル内を正規表現で置換する。replacement では $1 などのグループ参照が使える。")]
@@ -59,8 +88,16 @@ public sealed class FileToolFunctions
         [Description("正規表現パターン")] string pattern,
         [Description("置換文字列（$1 等のグループ参照可）")] string replacement)
     {
-        var count = await _files.ReplaceRegexAsync(relativePath, pattern, replacement);
-        return $"{count} 件を置換しました: {relativePath}";
+        async Task<string> Core()
+        {
+            var count = await _files.ReplaceRegexAsync(relativePath, pattern, replacement);
+            return $"{count} 件を置換しました: {relativePath}";
+        }
+        return _recorder is null
+            ? await Core()
+            : await _recorder.RecordAsync("file_replace_regex",
+                StepRecorder.Summarize($"path={relativePath}, pattern={pattern}, replacement={replacement}"),
+                Core, result => result);
     }
 }
 
@@ -75,28 +112,43 @@ public sealed class CliToolFunction
 
     private readonly CliToolRunner _runner;
     private readonly string _toolId;
+    private readonly StepRecorder? _recorder;
+    private readonly string _traceName;
 
-    public CliToolFunction(CliToolRunner runner, string toolId)
+    public CliToolFunction(CliToolRunner runner, string toolId, StepRecorder? recorder = null, string? traceName = null)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _toolId = toolId;
+        _recorder = recorder;
+        _traceName = traceName ?? $"tool_{toolId}";
     }
 
     [Description("登録済みCLIツールを引数配列で実行し、終了コードと出力を返す。")]
     public async Task<string> RunAsync(
         [Description("引数の配列（並び順と形式はツールの使い方に従う）")] string[] arguments)
     {
-        var result = await _runner.RunAsync(_toolId, arguments);
-        var status = result.TimedOut
-            ? "タイムアウトしました"
-            : $"終了コード {result.ExitCode}";
-        return $"""
-            ツール '{_toolId}': {status}（所要 {result.Duration.TotalSeconds:0.0} 秒）
-            --- stdout ---
-            {Truncate(result.StandardOutput)}
-            --- stderr ---
-            {Truncate(result.StandardError)}
-            """;
+        var succeeded = true;
+        async Task<string> Core()
+        {
+            var result = await _runner.RunAsync(_toolId, arguments);
+            // ランナーは例外にしないが、タイムアウトと終了コード≠0 はステップとして失敗扱いにする
+            succeeded = !result.TimedOut && result.ExitCode == 0;
+            var status = result.TimedOut
+                ? "タイムアウトしました"
+                : $"終了コード {result.ExitCode}";
+            return $"""
+                ツール '{_toolId}': {status}（所要 {result.Duration.TotalSeconds:0.0} 秒）
+                --- stdout ---
+                {Truncate(result.StandardOutput)}
+                --- stderr ---
+                {Truncate(result.StandardError)}
+                """;
+        }
+        return _recorder is null
+            ? await Core()
+            : await _recorder.RecordAsync(_traceName,
+                StepRecorder.Summarize($"args: {string.Join(" ", arguments)}"),
+                Core, result => result, _ => succeeded);
     }
 
     private static string Truncate(string text) =>
@@ -123,19 +175,21 @@ public static class ExecuteToolBuilder
     /// includedCliToolIds を渡すと、実際にセッションへ渡した CLI ツールの id を
     /// そこへ集める（呼び出し側がツール基準スキルを引くために使う）。
     /// CLI の作業ディレクトリは fileTools の作業ルートになる。
+    /// stepRecorder を渡すと、全ホストの呼び出しがトレースとして記録される。
     /// </summary>
     public static IList<AITool> Build(
         IReadOnlyCollection<string> allowedToolIds,
         FileTools fileTools,
         ToolSetup? toolSetup,
         ICollection<string> notes,
-        ICollection<string>? includedCliToolIds = null)
+        ICollection<string>? includedCliToolIds = null,
+        StepRecorder? stepRecorder = null)
     {
         var tools = new List<AITool>();
         var allowed = new HashSet<string>(allowedToolIds, StringComparer.OrdinalIgnoreCase);
 
         // ファイル基本ツールは常備装備: 常に渡す
-        var fileHost = new FileToolFunctions(fileTools);
+        var fileHost = new FileToolFunctions(fileTools, stepRecorder);
         tools.Add(Create(fileHost, nameof(FileToolFunctions.ListFiles), "file_list",
             "作業ルート内のファイル一覧を返す。棚卸しに使う。"));
         tools.Add(Create(fileHost, nameof(FileToolFunctions.ReadTextAsync), "file_read",
@@ -159,7 +213,9 @@ public static class ExecuteToolBuilder
                 continue;
             }
             // CLI の作業ディレクトリは作業ルート（相対パスは作業ルート基準で解決される）
-            var host = new CliToolFunction(toolSetup.CreateRunner(fileTools.WorkRoot), def.Id);
+            var functionName = $"tool_{SanitizeFunctionName(def.Id)}";
+            var host = new CliToolFunction(
+                toolSetup.CreateRunner(fileTools.WorkRoot), def.Id, stepRecorder, functionName);
             var description = string.IsNullOrWhiteSpace(def.Description)
                 ? $"CLIツール '{def.DisplayName}' を実行する。"
                 : def.Description;
@@ -167,7 +223,7 @@ public static class ExecuteToolBuilder
             {
                 description += $" 第1引数は次のいずれか: {string.Join(", ", def.AllowedArguments)}。";
             }
-            tools.Add(Create(host, nameof(CliToolFunction.RunAsync), $"tool_{SanitizeFunctionName(def.Id)}", description));
+            tools.Add(Create(host, nameof(CliToolFunction.RunAsync), functionName, description));
             includedCliToolIds?.Add(def.Id);
         }
         return tools;

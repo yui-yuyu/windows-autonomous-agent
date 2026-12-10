@@ -17,6 +17,11 @@ public sealed class CycleAttempt
     public bool VerificationPassed { get; set; }
     /// <summary>この試行の検証の判定メモ（不合格時は次の試行へのフィードバックになる）。</summary>
     public string VerificationNotes { get; set; } = string.Empty;
+    /// <summary>
+    /// この試行の Execute 中に起きたツール呼び出しのトレース（ワーカーの動き）。
+    /// 旧 state.json や、トレース未対応の実行では空になる。
+    /// </summary>
+    public List<AttemptStep> Steps { get; set; } = new();
 
     /// <summary>この試行で消費したトークン（入力）。Execute／Verify の合計。</summary>
     public long InputTokens { get; set; }

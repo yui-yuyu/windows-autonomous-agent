@@ -169,6 +169,7 @@ public sealed class GoalCycleEngine
                 AttemptNumber = attemptNo,
                 ExecutionSummary = execution.Summary,
                 Evidence = execution.Evidence.ToList(),
+                Steps = execution.Steps?.ToList() ?? new List<AttemptStep>(),
                 VerificationPassed = verification.Passed,
                 VerificationNotes = verification.Notes,
                 InputTokens = attemptUsage.InputTokens,

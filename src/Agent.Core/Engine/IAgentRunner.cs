@@ -23,12 +23,17 @@ public sealed record ProposalsResult(
     string? ProposedGoalTitle = null,
     string? ProposedGoalDescription = null);
 
-/// <summary>実行結果。生出力は文脈に入れず、要約と証拠参照だけを返す前提。</summary>
+/// <summary>
+/// 実行結果。生出力は文脈に入れず、要約と証拠参照だけを返す前提。
+/// Steps は Execute 中のツール呼び出しトレース（ワーカーの動き）で、エンジンが
+/// 試行記録（CycleAttempt）へ移して保存する。トレースを持たない実装では null。
+/// </summary>
 public sealed record ExecutionResult(
     bool Succeeded,
     string Summary,
     IReadOnlyList<string> Evidence,
-    TokenUsage Usage);
+    TokenUsage Usage,
+    IReadOnlyList<AttemptStep>? Steps = null);
 
 /// <summary>自己検証の判定。実行とは別セッションで「基準と証拠だけ」から判定させる想定。</summary>
 public sealed record VerificationResult(

@@ -36,6 +36,9 @@ namespace Agent.Core.Engine;
 /// CLI は作業ルートを作業ディレクトリとして実行する（相対パスは作業ルート基準）。
 /// ツールごとの使い方（ツール基準スキル: skills/tools/＜id＞/SKILL.md）があれば、
 /// 実際に渡したツールの分だけ本文を指示へ追加する。
+/// Execute 中のツール呼び出しは StepRecorder でトレースし（ツール名・引数と結果の
+/// 要約・成否・時刻・所要時間）、ExecutionResult.Steps 経由で試行記録に残す。
+/// ワーカーの動きの見える化と、将来の逸脱検知の土台になる。
 /// Propose / Verify にはツールを渡さない（Verify は基準と証拠だけで判定させる）。
 /// 検証フィードバックループ: Verify が不合格の場合、エンジンが検証メモ（notes）を
 /// 次の Execute のプロンプトへ「前回の検証で不合格になった指摘」として渡し、改善して
@@ -247,12 +250,14 @@ public sealed class MafAgentRunner : IAgentRunner
 
         // ファイル基本ツールは常備装備として、スキル有無にかかわらず常に渡す。
         // CLI ツールはスキルが宣言したものだけを渡す（検証NGは渡さず注意書きを残す）。
+        // ツール呼び出しは StepRecorder でトレースし、実行結果に載せて試行記録へ残す。
         var skill = FindSkill(goal.SkillName);
         var fileTools = new FileTools(workRoot);
+        var stepRecorder = new StepRecorder();
         var includedCliToolIds = new List<string>();
         var built = ExecuteToolBuilder.Build(
             skill?.Tools ?? Array.Empty<string>(), fileTools, _toolSetup, toolNotes,
-            includedCliToolIds);
+            includedCliToolIds, stepRecorder);
         tools = built.Count > 0 ? built : null;
         if (tools is not null)
         {
@@ -326,6 +331,7 @@ public sealed class MafAgentRunner : IAgentRunner
             """;
         var (text, usage) = await RunOnceAsync(
             "execute", "Executor", instructions, prompt, cancellationToken, tools);
+        var steps = stepRecorder.Steps;
         var dto = ParseJson<ExecutionDto>(text);
         if (dto is null)
         {
@@ -334,9 +340,10 @@ public sealed class MafAgentRunner : IAgentRunner
                 Succeeded: false,
                 Summary: $"実行結果の応答をJSONとして解釈できませんでした: {Truncate(text)}",
                 Evidence: Array.Empty<string>(),
-                Usage: usage);
+                Usage: usage,
+                Steps: steps);
         }
-        return new ExecutionResult(dto.Succeeded, dto.Summary, dto.Evidence, usage);
+        return new ExecutionResult(dto.Succeeded, dto.Summary, dto.Evidence, usage, steps);
     }
 
     public async Task<VerificationResult> VerifyAsync(

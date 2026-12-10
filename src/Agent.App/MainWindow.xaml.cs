@@ -31,6 +31,7 @@ public partial class MainWindow : System.Windows.Window
     private int? _liveAttemptNumber;
     private string? _liveGoalTitle;
     private int _liveStepCount;
+    private string? _liveCompactionNote;
     private DateTimeOffset? _liveCycleStartedAt;
     private bool _liveCycleActive;
     private System.Windows.Controls.TreeViewItem? _liveReportNode;
@@ -77,6 +78,7 @@ public partial class MainWindow : System.Windows.Window
         _engine.PhaseChanged += info => Dispatcher.BeginInvoke(() => OnPhaseChanged(info));
         _engine.StepRecorded += info => Dispatcher.BeginInvoke(() => OnLiveStepRecorded(info));
         _engine.TokenUsageUpdated += info => Dispatcher.BeginInvoke(() => OnTokenUsageProgress(info));
+        _engine.CompactionRecorded += info => Dispatcher.BeginInvoke(() => OnCompactionRecorded(info));
         // 経過時間の定期更新（イベントが無い間も固まって見えないようにする）
         _elapsedTimer = new System.Windows.Threading.DispatcherTimer
         {
@@ -343,6 +345,18 @@ public partial class MainWindow : System.Windows.Window
             lines.AddRange(cycleInterventions.Select(i =>
                 $"- [{InterventionKindLabel(i.Kind)}] {i.Detail}（{i.OccurredAt:yyyy/MM/dd HH:mm:ss}）"));
         }
+        // このサイクルで起きた文脈圧縮（全役割）。ワーカー分は試行のステップ列にも
+        // マーカーとして出るが、ここでは規模感つきでまとめて見せる
+        var cycleCompactions = _state.CompactionEvents
+            .Where(e => e.CycleNumber == report.CycleNumber)
+            .OrderBy(e => e.OccurredAt)
+            .ToList();
+        if (cycleCompactions.Count > 0)
+        {
+            lines.Add("");
+            lines.Add("■ 文脈圧縮");
+            lines.AddRange(cycleCompactions.Select(e => $"- {FormatCompactionLine(e)}"));
+        }
         return string.Join(Environment.NewLine, lines);
     }
 
@@ -404,7 +418,9 @@ public partial class MainWindow : System.Windows.Window
     }
 
     private static string FormatStepLine(AttemptStep step) =>
-        $"- {step.Sequence}. {step.ToolName}（{(step.Succeeded ? "成功" : "失敗")}）{step.ArgumentsSummary} → {step.ResultSummary}";
+        CompactionMarker.IsMarker(step)
+            ? $"- 文脈圧縮: {step.ResultSummary}"
+            : $"- {step.Sequence}. {step.ToolName}（{(step.Succeeded ? "成功" : "失敗")}）{step.ArgumentsSummary} → {step.ResultSummary}";
 
     private static string SupervisorResponseLabel(SupervisorResponseKind kind) => kind switch
     {
@@ -488,6 +504,12 @@ public partial class MainWindow : System.Windows.Window
             root.Items.Add(BuildInterventionsNode(_state.Interventions));
         }
 
+        // 文脈圧縮の発生履歴も直下にぶら下げる（役割・サイクル・規模感）
+        if (_state.CompactionEvents.Count > 0)
+        {
+            root.Items.Add(BuildCompactionsNode(_state.CompactionEvents));
+        }
+
         // 報告を短期ゴールへ対応付ける（Id 一致が基本。旧データはタイトルでフォールバック）
         var attached = new HashSet<int>();
         foreach (var shortGoal in _state.ShortTermGoals)
@@ -565,6 +587,46 @@ public partial class MainWindow : System.Windows.Window
         return node;
     }
 
+    /// <summary>文脈圧縮の発生履歴のノード。新しい順に、役割と規模感つきで並べる。</summary>
+    private System.Windows.Controls.TreeViewItem BuildCompactionsNode(
+        IReadOnlyList<CompactionEvent> compactionEvents)
+    {
+        var node = new System.Windows.Controls.TreeViewItem
+        {
+            Header = $"文脈圧縮（{compactionEvents.Count} 件）",
+            Tag = "継続セッション（プランナー／ワーカー／窓口）の文脈が長くなったときに起きる" +
+                  "要約圧縮の発生履歴です。要約生成の入力トークン数が圧縮前の履歴量の目安、" +
+                  "圧縮後の入力が圧縮後の規模感の目安になります。",
+        };
+        foreach (var compactionEvent in compactionEvents.OrderByDescending(e => e.OccurredAt))
+        {
+            node.Items.Add(new System.Windows.Controls.TreeViewItem
+            {
+                Header = FormatCompactionLine(compactionEvent),
+                Tag = $"{compactionEvent.OccurredAt:yyyy/MM/dd HH:mm:ss}／役割: {GoalCycleEngine.CompactionRoleLabel(compactionEvent.Role)}\n" +
+                      (compactionEvent.CycleNumber > 0
+                          ? $"サイクル #{compactionEvent.CycleNumber}" +
+                            (compactionEvent.AttemptNumber is { } a ? $"／試行 {a}" : string.Empty) + "\n"
+                          : string.Empty) +
+                      CompactionMarker.BuildSummary(
+                          compactionEvent.SummaryInputTokens,
+                          compactionEvent.PostCompactionInputTokens),
+            });
+        }
+        return node;
+    }
+
+    /// <summary>文脈圧縮1件の1行表示（ツリー見出し・報告詳細で共用）。</summary>
+    private static string FormatCompactionLine(CompactionEvent compactionEvent)
+    {
+        var cycle = compactionEvent.CycleNumber > 0 ? $"サイクル #{compactionEvent.CycleNumber}／" : string.Empty;
+        var attempt = compactionEvent.AttemptNumber is { } a ? $"試行 {a}／" : string.Empty;
+        return $"文脈圧縮（{GoalCycleEngine.CompactionRoleLabel(compactionEvent.Role)}）" +
+               $"{compactionEvent.OccurredAt:HH:mm:ss}／{cycle}{attempt}" +
+               CompactionMarker.BuildSummary(
+                   compactionEvent.SummaryInputTokens, compactionEvent.PostCompactionInputTokens);
+    }
+
     /// <summary>ロードマップのステップ1件のノード。状態が一目で分かる見出しにする。</summary>
     private static System.Windows.Controls.TreeViewItem BuildRoadmapStepNode(RoadmapStep step)
     {
@@ -626,7 +688,7 @@ public partial class MainWindow : System.Windows.Window
         };
     }
 
-    private static System.Windows.Controls.TreeViewItem BuildReportNode(CycleReport report)
+    private System.Windows.Controls.TreeViewItem BuildReportNode(CycleReport report)
     {
         var tagLines = new List<string>
         {
@@ -664,6 +726,22 @@ public partial class MainWindow : System.Windows.Window
         {
             node.Items.Add(BuildAttemptNode(attempt));
         }
+        // このサイクルで起きた文脈圧縮（プランナー／窓口分）の行をぶら下げる。
+        // ワーカー分は試行のステップ列の先頭にマーカーとして出るため、ここには出さない
+        foreach (var compactionEvent in _state.CompactionEvents
+                     .Where(e => e.CycleNumber == report.CycleNumber
+                                 && e.Role != CompactionRole.Worker)
+                     .OrderBy(e => e.OccurredAt))
+        {
+            node.Items.Add(new System.Windows.Controls.TreeViewItem
+            {
+                Header = FormatCompactionLine(compactionEvent),
+                Tag = $"{compactionEvent.OccurredAt:yyyy/MM/dd HH:mm:ss}\n" +
+                      CompactionMarker.BuildSummary(
+                          compactionEvent.SummaryInputTokens,
+                          compactionEvent.PostCompactionInputTokens),
+            });
+        }
         return node;
     }
 
@@ -700,6 +778,20 @@ public partial class MainWindow : System.Windows.Window
 
     private static System.Windows.Controls.TreeViewItem BuildStepNode(AttemptStep step)
     {
+        if (CompactionMarker.IsMarker(step))
+        {
+            // 文脈圧縮のマーカー行: 連番や成否ではなく、圧縮の発生と規模感を見せる
+            return new System.Windows.Controls.TreeViewItem
+            {
+                Header = $"文脈圧縮: {step.ResultSummary}",
+                Tag = string.Join(Environment.NewLine, new[]
+                {
+                    "文脈圧縮（要約圧縮）がこの試行の呼び出し冒頭で発生しました。",
+                    $"時刻: {step.StartedAt:yyyy/MM/dd HH:mm:ss}",
+                    step.ResultSummary,
+                }),
+            };
+        }
         var header = $"{step.Sequence}. {step.ToolName}（{(step.Succeeded ? "成功" : "失敗")}）{step.ArgumentsSummary}";
         return new System.Windows.Controls.TreeViewItem
         {
@@ -939,6 +1031,7 @@ public partial class MainWindow : System.Windows.Window
             _liveCycleStartedAt = DateTimeOffset.Now;
             _liveCycleActive = true;
             _liveStepCount = 0;
+            _liveCompactionNote = null;
             _liveAttemptNumber = null;
             _liveGoalTitle = null;
             _liveReportNode = null;
@@ -1075,8 +1168,29 @@ public partial class MainWindow : System.Windows.Window
             : "--:--";
         var attempt = _liveAttemptNumber is { } n ? $" / 試行 {n} 回目" : string.Empty;
         var steps = _liveStepCount > 0 ? $" / ステップ {_liveStepCount} 件" : string.Empty;
+        var compaction = _liveCompactionNote is not null ? $" / {_liveCompactionNote}" : string.Empty;
         LiveStatusText.Text =
-            $"実行状況: {stateLabel} サイクル #{_liveCycleNumber} / フェーズ: {PhaseDisplayName(_livePhase.Value)}{attempt}{steps} / 経過 {elapsed}";
+            $"実行状況: {stateLabel} サイクル #{_liveCycleNumber} / フェーズ: {PhaseDisplayName(_livePhase.Value)}{attempt}{steps} / 経過 {elapsed}{compaction}";
+    }
+
+    /// <summary>
+    /// 文脈圧縮が検出されたら、実行状況の行へ即座に反映する。ワーカーの場合は
+    /// ステップ列へのマーカーが StepRecorded 経由で別途届く。確定した記録は
+    /// 状態（CompactionEvents）に残り、サイクル完了後のツリー再構築で
+    /// サイクルノード配下とルートの圧縮ノードに表示される。
+    /// </summary>
+    private void OnCompactionRecorded(CompactionEvent compactionEvent)
+    {
+        _liveCompactionNote =
+            $"文脈圧縮（{GoalCycleEngine.CompactionRoleLabel(compactionEvent.Role)}）{compactionEvent.OccurredAt:HH:mm:ss}";
+        if (_livePhase is not null)
+        {
+            UpdateLiveStatusText();
+        }
+        else
+        {
+            LiveStatusText.Text = $"実行状況: - / {_liveCompactionNote}";
+        }
     }
 
     private static string PhaseDisplayName(CyclePhase phase) => phase switch

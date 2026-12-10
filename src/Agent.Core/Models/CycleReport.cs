@@ -10,18 +10,28 @@ public sealed class CycleReport
     public DateTimeOffset StartedAt { get; set; }
     public DateTimeOffset FinishedAt { get; set; }
     public string ShortTermGoalTitle { get; set; } = string.Empty;
+    /// <summary>対象の短期ゴールの Id（やり直し時に同じゴールを引くため）。旧 state.json では null。</summary>
+    public string? ShortTermGoalId { get; set; }
     public ShortTermGoalStatus Outcome { get; set; }
     /// <summary>完了内容。</summary>
     public string CompletedSummary { get; set; } = string.Empty;
     /// <summary>自己検証の証拠。</summary>
     public List<string> VerificationEvidence { get; set; } = new();
     public bool VerificationPassed { get; set; }
+    /// <summary>自己検証の判定メモ。旧 state.json では空。</summary>
+    public string VerificationNotes { get; set; } = string.Empty;
     /// <summary>長期ゴールへの進捗メモ。</summary>
     public string ProgressNote { get; set; } = string.Empty;
     /// <summary>次の短期ゴール案。</summary>
     public string NextProposal { get; set; } = string.Empty;
     /// <summary>長期ゴールの変更提案（根拠付き）。なければ null。</summary>
     public string? LongTermGoalChangeProposal { get; set; }
+    /// <summary>変更提案が採用された場合の新しい長期ゴールのタイトル。なければ null。</summary>
+    public string? ProposedGoalTitle { get; set; }
+    /// <summary>変更提案が採用された場合の新しい長期ゴールの説明。なければ null。</summary>
+    public string? ProposedGoalDescription { get; set; }
+    /// <summary>上司役の応答履歴（確認型事項への回答）。</summary>
+    public List<SupervisorResponseRecord> SupervisorResponses { get; set; } = new();
     /// <summary>上司役の確認が必要な理由（確認型事項）。なければ null＝報告のみで進行可。</summary>
     public string? EscalationReason { get; set; }
     /// <summary>自己完結で閉じた場合に「相談しなかった理由」を1行残す。</summary>

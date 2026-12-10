@@ -20,6 +20,13 @@ public sealed class AgentState
     public long TotalCachedReadTokens { get; set; }
     /// <summary>累計のうちキャッシュへ書かれたトークン（入力の内訳）。旧 state.json では 0。</summary>
     public long TotalCacheWriteTokens { get; set; }
+    /// <summary>
+    /// 確認待ち中の報告のサイクル番号。null でなければ上司役の応答待ちで停止中。
+    /// 状態ファイルに保存されるため、再起動後も確認待ちが維持される。旧 state.json では null。
+    /// </summary>
+    public int? PendingAttentionCycleNumber { get; set; }
+    /// <summary>やり直し指定された短期ゴールの Id。次サイクルで同じゴールを再実行する。旧 state.json では null。</summary>
+    public string? PendingRetryGoalId { get; set; }
     /// <summary>前回の検証結果や教訓などの自由メモ。</summary>
     public List<string> Lessons { get; set; } = new();
     public DateTimeOffset LastUpdatedAt { get; set; } = DateTimeOffset.Now;

@@ -106,6 +106,8 @@ public partial class MainWindow : System.Windows.Window
         target.TotalTokens = source.TotalTokens;
         target.TotalCachedReadTokens = source.TotalCachedReadTokens;
         target.TotalCacheWriteTokens = source.TotalCacheWriteTokens;
+        target.PendingAttentionCycleNumber = source.PendingAttentionCycleNumber;
+        target.PendingRetryGoalId = source.PendingRetryGoalId;
         target.Lessons.Clear();
         target.Lessons.AddRange(source.Lessons);
         target.LastUpdatedAt = source.LastUpdatedAt;
@@ -121,20 +123,47 @@ public partial class MainWindow : System.Windows.Window
         ReportsList.Items.Clear();
         foreach (var report in _state.Reports)
         {
-            ReportsList.Items.Insert(0, FormatReportLine(report));
+            ReportsList.Items.Insert(0, new ReportListItem(report, () => FormatReportLine(report)));
         }
         UpdateTokenUsageDisplay();
+        UpdateTrayText();
 
-        StatusText.Text = _stateCorrupted
-            ? "状態: 状態ファイルが壊れていたため、新規状態で起動しました"
-            : _stateRestored
-                ? $"状態: 前回の状態を復元しました（完了サイクル {_state.CycleCount} 件、最終更新 {_state.LastUpdatedAt:yyyy/MM/dd HH:mm}）／ ランナー: {_runnerName}"
-                : $"状態: 停止中 ／ ランナー: {_runnerName}";
+        if (_engine.IsAwaitingSupervisorResponse && _engine.PendingAttentionReport is { } pending)
+        {
+            // 確認待ちのまま再起動した場合も、確認待ち状態を引き継いで表示する
+            StatusText.Text = $"状態: 確認待ち - {pending.EscalationReason}";
+            SelectReport(pending);
+        }
+        else
+        {
+            StatusText.Text = _stateCorrupted
+                ? "状態: 状態ファイルが壊れていたため、新規状態で起動しました"
+                : _stateRestored
+                    ? $"状態: 前回の状態を復元しました（完了サイクル {_state.CycleCount} 件、最終更新 {_state.LastUpdatedAt:yyyy/MM/dd HH:mm}）／ ランナー: {_runnerName}"
+                    : $"状態: 停止中 ／ ランナー: {_runnerName}";
+        }
     }
 
-    private static string FormatReportLine(CycleReport report)
+    /// <summary>報告リストの1行分。表示文字列は都度組み立てる（確認待ち→対応済みの変化を反映するため）。</summary>
+    private sealed class ReportListItem
     {
-        var mark = report.NeedsSupervisorAttention ? "【確認待ち】" : "【報告】";
+        private readonly Func<string> _display;
+        public ReportListItem(CycleReport report, Func<string> display)
+        {
+            Report = report;
+            _display = display;
+        }
+        public CycleReport Report { get; }
+        public override string ToString() => _display();
+    }
+
+    private string FormatReportLine(CycleReport report)
+    {
+        var mark = report.CycleNumber == _state.PendingAttentionCycleNumber
+            ? "【確認待ち】"
+            : report.SupervisorResponses.Count > 0
+                ? "【対応済み】"
+                : report.NeedsSupervisorAttention ? "【確認待ち】" : "【報告】";
         var cache = report.CachedReadTokens > 0 || report.CacheWriteTokens > 0
             ? $"（読 {report.CachedReadTokens:N0}／書 {report.CacheWriteTokens:N0}）"
             : string.Empty;
@@ -143,6 +172,162 @@ public partial class MainWindow : System.Windows.Window
             : string.Empty;
         return $"#{report.CycleNumber} {mark} {report.ShortTermGoalTitle} - {report.CompletedSummary}{tokens}";
     }
+
+    /// <summary>選択した報告の詳細テキスト（完了内容・検証と証拠・進捗・次案・変更提案・応答履歴）。</summary>
+    private static string FormatReportDetail(CycleReport report)
+    {
+        var lines = new List<string>
+        {
+            $"サイクル #{report.CycleNumber}（{report.StartedAt:yyyy/MM/dd HH:mm:ss} 〜 {report.FinishedAt:HH:mm:ss}）",
+            $"結果: {report.Outcome} / 自己検証: {(report.VerificationPassed ? "合格" : "不合格")}",
+            "",
+            "■ 短期ゴール",
+            report.ShortTermGoalTitle,
+            "",
+            "■ 完了内容",
+            report.CompletedSummary,
+            "",
+            "■ 自己検証",
+            string.IsNullOrWhiteSpace(report.VerificationNotes) ? "（メモなし）" : report.VerificationNotes,
+            "証拠:",
+        };
+        lines.AddRange(report.VerificationEvidence.Select(e => $"- {e}"));
+        lines.Add("");
+        lines.Add("■ 長期ゴールへの進捗");
+        lines.Add(report.ProgressNote);
+        lines.Add("");
+        lines.Add("■ 次の短期ゴール案");
+        lines.Add(report.NextProposal);
+        if (report.LongTermGoalChangeProposal is not null)
+        {
+            lines.Add("");
+            lines.Add("■ 長期ゴール変更提案");
+            lines.Add(report.LongTermGoalChangeProposal);
+            if (!string.IsNullOrWhiteSpace(report.ProposedGoalTitle))
+            {
+                lines.Add($"新しいタイトル案: {report.ProposedGoalTitle}");
+            }
+        }
+        if (report.EscalationReason is not null)
+        {
+            lines.Add("");
+            lines.Add("■ 確認事項");
+            lines.Add(report.EscalationReason);
+        }
+        if (report.NoEscalationReason is not null)
+        {
+            lines.Add("");
+            lines.Add("■ 相談しなかった理由");
+            lines.Add(report.NoEscalationReason);
+        }
+        lines.Add("");
+        lines.Add("■ トークン");
+        lines.Add($"入力 {report.InputTokens:N0}（読 {report.CachedReadTokens:N0}／書 {report.CacheWriteTokens:N0}）" +
+                  $" / 出力 {report.OutputTokens:N0} / 合計 {report.TotalTokens:N0}");
+        if (report.SupervisorResponses.Count > 0)
+        {
+            lines.Add("");
+            lines.Add("■ 上司役の応答履歴");
+            lines.AddRange(report.SupervisorResponses.Select(r =>
+                $"- {SupervisorResponseLabel(r.Kind)}（{r.RespondedAt:yyyy/MM/dd HH:mm}、{r.RespondedBy}）" +
+                (string.IsNullOrWhiteSpace(r.Note) ? string.Empty : $": {r.Note}")));
+        }
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    private static string SupervisorResponseLabel(SupervisorResponseKind kind) => kind switch
+    {
+        SupervisorResponseKind.Approve => "承認",
+        SupervisorResponseKind.Redirect => "方向修正",
+        SupervisorResponseKind.Retry => "やり直し",
+        SupervisorResponseKind.UpdateGoal => "ゴール更新",
+        _ => kind.ToString(),
+    };
+
+    /// <summary>トレイアイコンのツールチップに確認待ちを反映する（63文字制限に収める）。</summary>
+    private void UpdateTrayText()
+    {
+        _trayIcon.Text = _engine.IsAwaitingSupervisorResponse
+            ? "Windows Autonomous Agent（確認待ち）"
+            : "Windows Autonomous Agent";
+    }
+
+    private void SelectReport(CycleReport report)
+    {
+        foreach (var item in ReportsList.Items.OfType<ReportListItem>())
+        {
+            if (item.Report.CycleNumber == report.CycleNumber)
+            {
+                ReportsList.SelectedItem = item;
+                ReportsList.ScrollIntoView(item);
+                return;
+            }
+        }
+    }
+
+    private void ReportsList_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        var report = (ReportsList.SelectedItem as ReportListItem)?.Report;
+        DetailText.Text = report is null
+            ? "報告を選択すると詳細が表示されます。"
+            : FormatReportDetail(report);
+        UpdateResponseButtons(report);
+    }
+
+    /// <summary>応答ボタンは「確認待ち中の報告を選択している」ときだけ有効にする。</summary>
+    private void UpdateResponseButtons(CycleReport? report)
+    {
+        var isPending = report is not null
+                        && report.CycleNumber == _state.PendingAttentionCycleNumber;
+        ApproveButton.IsEnabled = isPending;
+        RedirectButton.IsEnabled = isPending;
+        RetryButton.IsEnabled = isPending;
+        UpdateGoalButton.IsEnabled = isPending
+                                     && (report!.LongTermGoalChangeProposal is not null
+                                         || report.ProposedGoalTitle is not null);
+    }
+
+    private async Task RespondAsync(SupervisorResponseKind kind)
+    {
+        var report = (ReportsList.SelectedItem as ReportListItem)?.Report;
+        if (report is null || report.CycleNumber != _state.PendingAttentionCycleNumber)
+        {
+            return;
+        }
+        try
+        {
+            await _engine.RespondToSupervisorAsync(kind, ResponseNoteBox.Text);
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"状態: 応答を処理できませんでした - {ex.Message}";
+            return;
+        }
+        ResponseNoteBox.Text = string.Empty;
+        if (_state.CurrentGoal is not null)
+        {
+            GoalTitleBox.Text = _state.CurrentGoal.Title;
+        }
+        ReportsList.Items.Refresh();
+        DetailText.Text = FormatReportDetail(report);
+        UpdateResponseButtons(report);
+        UpdateTrayText();
+        StatusText.Text = $"状態: サイクル {report.CycleNumber} へ「{SupervisorResponseLabel(kind)}」と応答しました";
+        // 応答も状態として保存する（確認待ち解除と応答履歴を永続化）
+        await SaveStateAsync();
+    }
+
+    private async void ApproveButton_Click(object sender, System.Windows.RoutedEventArgs e)
+        => await RespondAsync(SupervisorResponseKind.Approve);
+
+    private async void RedirectButton_Click(object sender, System.Windows.RoutedEventArgs e)
+        => await RespondAsync(SupervisorResponseKind.Redirect);
+
+    private async void RetryButton_Click(object sender, System.Windows.RoutedEventArgs e)
+        => await RespondAsync(SupervisorResponseKind.Retry);
+
+    private async void UpdateGoalButton_Click(object sender, System.Windows.RoutedEventArgs e)
+        => await RespondAsync(SupervisorResponseKind.UpdateGoal);
 
     /// <summary>ツール台帳の検証結果をステータス付近に小さく表示する。</summary>
     private void RefreshToolsStatus()
@@ -231,8 +416,11 @@ public partial class MainWindow : System.Windows.Window
     {
         Dispatcher.Invoke(() =>
         {
-            ReportsList.Items.Insert(0, FormatReportLine(report));
+            var item = new ReportListItem(report, () => FormatReportLine(report));
+            ReportsList.Items.Insert(0, item);
+            ReportsList.SelectedItem = item;
             UpdateTokenUsageDisplay();
+            UpdateTrayText();
             StatusText.Text = report.NeedsSupervisorAttention
                 ? $"状態: 確認待ち - {report.EscalationReason}"
                 : $"状態: サイクル {report.CycleNumber} 完了";

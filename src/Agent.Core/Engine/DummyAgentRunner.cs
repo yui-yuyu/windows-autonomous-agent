@@ -28,6 +28,21 @@ public sealed class DummyAgentRunner : IAgentRunner
                 SkillName: "doc-summary"),
         };
         // ダミーは API を呼ばないためトークン消費は 0
+        // 決定的ルール: 3の倍数のサイクルでは長期ゴール変更提案を出し、確認型報告（確認待ち）を再現する。
+        // それ以外のサイクルは通常報告として止まらず流れる。
+        var nextCycle = state.CycleCount + 1;
+        if (nextCycle % 3 == 0 && state.CurrentGoal is not null)
+        {
+            var currentTitle = state.CurrentGoal.Title;
+            return Task.FromResult(new ProposalsResult(
+                proposals,
+                TokenUsage.Zero,
+                LongTermGoalChangeProposal:
+                    $"（ダミー提案）サイクル {nextCycle} の現状把握で、対象に月次サマリーの作成を加えると" +
+                    "長期ゴールの価値が上がると判断しました。長期ゴールの対象範囲の拡張を提案します。",
+                ProposedGoalTitle: $"{currentTitle}＋月次サマリーの作成",
+                ProposedGoalDescription: "（ダミー提案による新版の説明）対象範囲に月次サマリーの作成を追加する。"));
+        }
         return Task.FromResult(new ProposalsResult(proposals, TokenUsage.Zero));
     }
 

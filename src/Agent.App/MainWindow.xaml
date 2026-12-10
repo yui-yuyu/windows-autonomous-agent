@@ -29,8 +29,9 @@
         <TextBlock Grid.Row="4" x:Name="ToolsStatusText" Margin="0,0,0,8"
                    FontSize="11" Foreground="Gray" Text="ツール: 検証中…" />
 
-        <GroupBox Grid.Row="5" Header="サイクル報告">
-            <Grid>
+        <TabControl Grid.Row="5">
+            <TabItem Header="サイクル報告">
+            <Grid Margin="4">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="330" />
                     <ColumnDefinition Width="*" />
@@ -68,6 +69,30 @@
                     </StackPanel>
                 </Grid>
             </Grid>
-        </GroupBox>
+            </TabItem>
+
+            <TabItem Header="ゴールツリー">
+                <Grid Margin="4">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="430" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <TreeView Grid.Column="0" x:Name="GoalTree" Margin="0,0,8,0"
+                              SelectedItemChanged="GoalTree_SelectedItemChanged" />
+
+                    <Grid Grid.Column="1">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <TextBlock Grid.Row="0" Text="ノード詳細" FontWeight="Bold" Margin="0,0,0,4" />
+                        <TextBox Grid.Row="1" x:Name="TreeDetailText" IsReadOnly="True"
+                                 TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                 Text="ツリーでノードを選択すると詳細が表示されます。" />
+                    </Grid>
+                </Grid>
+            </TabItem>
+        </TabControl>
     </Grid>
 </Window>

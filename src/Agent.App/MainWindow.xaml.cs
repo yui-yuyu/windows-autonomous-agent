@@ -125,6 +125,7 @@ public partial class MainWindow : System.Windows.Window
         {
             ReportsList.Items.Insert(0, new ReportListItem(report, () => FormatReportLine(report)));
         }
+        RefreshGoalTree();
         UpdateTokenUsageDisplay();
         UpdateTrayText();
 
@@ -196,8 +197,17 @@ public partial class MainWindow : System.Windows.Window
         {
             lines.Add("");
             lines.Add($"■ 試行履歴（改善リトライ {report.Attempts.Count - 1} 回）");
-            lines.AddRange(report.Attempts.Select(a =>
-                $"- {a.AttemptNumber}回目: {(a.VerificationPassed ? "合格" : "不合格")} - {a.VerificationNotes}"));
+            foreach (var attempt in report.Attempts)
+            {
+                lines.Add($"- {attempt.AttemptNumber}回目: {(attempt.VerificationPassed ? "合格" : "不合格")} - {attempt.VerificationNotes}");
+                lines.AddRange(attempt.Steps.Select(s => $"  {FormatStepLine(s)}"));
+            }
+        }
+        else if (report.Attempts.Count == 1 && report.Attempts[0].Steps.Count > 0)
+        {
+            lines.Add("");
+            lines.Add("■ 実行ステップ（ワーカーの動き）");
+            lines.AddRange(report.Attempts[0].Steps.Select(FormatStepLine));
         }
         lines.Add("");
         lines.Add("■ 長期ゴールへの進捗");
@@ -242,6 +252,10 @@ public partial class MainWindow : System.Windows.Window
         return string.Join(Environment.NewLine, lines);
     }
 
+    /// <summary>報告詳細向けのステップ1行表示。</summary>
+    private static string FormatStepLine(AttemptStep step) =>
+        $"- {step.Sequence}. {step.ToolName}（{(step.Succeeded ? "成功" : "失敗")}）{step.ArgumentsSummary} → {step.ResultSummary}";
+
     private static string SupervisorResponseLabel(SupervisorResponseKind kind) => kind switch
     {
         SupervisorResponseKind.Approve => "承認",
@@ -270,6 +284,152 @@ public partial class MainWindow : System.Windows.Window
                 return;
             }
         }
+    }
+
+    /// <summary>
+    /// ゴールツリーを現在の状態から組み直す。
+    /// 階層: 長期ゴール → 短期ゴール → サイクル（報告）→ 試行 → ステップ（ツール呼び出し）。
+    /// 各ノードの Tag に詳細テキストを持たせ、選択時に右ペインへ出す。
+    /// </summary>
+    private void RefreshGoalTree()
+    {
+        GoalTree.Items.Clear();
+        var goal = _state.CurrentGoal;
+        var root = new System.Windows.Controls.TreeViewItem
+        {
+            Header = goal is null
+                ? "長期ゴール: （未設定）"
+                : $"長期ゴール: {goal.Title}（v{goal.Version}／{goal.Status}）",
+            Tag = goal is null
+                ? "長期ゴールがまだ設定されていません。"
+                : string.Join(Environment.NewLine, new[]
+                {
+                    $"タイトル: {goal.Title}",
+                    $"説明: {goal.Description}",
+                    $"版: v{goal.Version}／状態: {goal.Status}",
+                    $"作成: {goal.CreatedAt:yyyy/MM/dd HH:mm}／更新: {goal.UpdatedAt:yyyy/MM/dd HH:mm}",
+                    $"完了サイクル数: {_state.CycleCount}",
+                }),
+            IsExpanded = true,
+        };
+        GoalTree.Items.Add(root);
+
+        // 報告を短期ゴールへ対応付ける（Id 一致が基本。旧データはタイトルでフォールバック）
+        var attached = new HashSet<int>();
+        foreach (var shortGoal in _state.ShortTermGoals)
+        {
+            var goalNode = BuildShortTermGoalNode(shortGoal);
+            root.Items.Add(goalNode);
+            foreach (var report in _state.Reports.Where(r =>
+                         r.ShortTermGoalId == shortGoal.Id
+                         || (r.ShortTermGoalId is null && r.ShortTermGoalTitle == shortGoal.Title)))
+            {
+                attached.Add(report.CycleNumber);
+                goalNode.Items.Add(BuildReportNode(report));
+            }
+        }
+        // 対応する短期ゴールが状態に無い報告（旧データ等）も落とさずに見せる
+        foreach (var report in _state.Reports.Where(r => !attached.Contains(r.CycleNumber)))
+        {
+            var orphanNode = new System.Windows.Controls.TreeViewItem
+            {
+                Header = $"短期ゴール: {report.ShortTermGoalTitle}（記録なし）",
+                Tag = "この報告に対応する短期ゴールの記録が状態に残っていません（旧データ）。",
+            };
+            orphanNode.Items.Add(BuildReportNode(report));
+            root.Items.Add(orphanNode);
+        }
+    }
+
+    private static System.Windows.Controls.TreeViewItem BuildShortTermGoalNode(ShortTermGoal goal)
+    {
+        var lines = new List<string>
+        {
+            $"タイトル: {goal.Title}",
+            $"状態: {goal.Status}",
+            $"狙い: {goal.Rationale}",
+            $"期待する成果物: {goal.ExpectedArtifact}",
+            $"使うスキル: {goal.SkillName ?? "（指定なし）"}",
+            "検証基準（実行前に固定）:",
+        };
+        lines.AddRange(goal.Criteria.Select(c => $"- {c}"));
+        if (!string.IsNullOrWhiteSpace(goal.ResultSummary))
+        {
+            lines.Add($"実行結果: {goal.ResultSummary}");
+        }
+        return new System.Windows.Controls.TreeViewItem
+        {
+            Header = $"短期ゴール: {goal.Title}（{goal.Status}）",
+            Tag = string.Join(Environment.NewLine, lines),
+        };
+    }
+
+    private static System.Windows.Controls.TreeViewItem BuildReportNode(CycleReport report)
+    {
+        var node = new System.Windows.Controls.TreeViewItem
+        {
+            Header = $"サイクル #{report.CycleNumber}（{report.Outcome}／検証 {(report.VerificationPassed ? "合格" : "不合格")}）",
+            Tag = string.Join(Environment.NewLine, new[]
+            {
+                $"サイクル #{report.CycleNumber}（{report.StartedAt:yyyy/MM/dd HH:mm:ss} 〜 {report.FinishedAt:HH:mm:ss}）",
+                $"結果: {report.Outcome}／自己検証: {(report.VerificationPassed ? "合格" : "不合格")}",
+                $"完了内容: {report.CompletedSummary}",
+                $"検証メモ: {report.VerificationNotes}",
+                $"試行回数: {report.Attempts.Count}",
+            }),
+        };
+        foreach (var attempt in report.Attempts)
+        {
+            node.Items.Add(BuildAttemptNode(attempt));
+        }
+        return node;
+    }
+
+    private static System.Windows.Controls.TreeViewItem BuildAttemptNode(CycleAttempt attempt)
+    {
+        var lines = new List<string>
+        {
+            $"試行 {attempt.AttemptNumber}（{(attempt.VerificationPassed ? "合格" : "不合格")}）",
+            $"実行概要: {attempt.ExecutionSummary}",
+            $"検証メモ: {attempt.VerificationNotes}",
+            "証拠:",
+        };
+        lines.AddRange(attempt.Evidence.Select(e => $"- {e}"));
+        lines.Add($"ステップ数: {attempt.Steps.Count}");
+        lines.Add($"トークン: 入力 {attempt.InputTokens:N0} / 出力 {attempt.OutputTokens:N0} / 合計 {attempt.TotalTokens:N0}");
+        var node = new System.Windows.Controls.TreeViewItem
+        {
+            Header = $"試行 {attempt.AttemptNumber}（{(attempt.VerificationPassed ? "合格" : "不合格")}／ステップ {attempt.Steps.Count} 件）",
+            Tag = string.Join(Environment.NewLine, lines),
+        };
+        foreach (var step in attempt.Steps)
+        {
+            node.Items.Add(BuildStepNode(step));
+        }
+        return node;
+    }
+
+    private static System.Windows.Controls.TreeViewItem BuildStepNode(AttemptStep step)
+    {
+        var header = $"{step.Sequence}. {step.ToolName}（{(step.Succeeded ? "成功" : "失敗")}）{step.ArgumentsSummary}";
+        return new System.Windows.Controls.TreeViewItem
+        {
+            Header = header.Length <= 90 ? header : header[..90] + "…",
+            Tag = string.Join(Environment.NewLine, new[]
+            {
+                $"ツール: {step.ToolName}（{(step.Succeeded ? "成功" : "失敗")}）",
+                $"時刻: {step.StartedAt:yyyy/MM/dd HH:mm:ss}／所要: {step.DurationMilliseconds:0} ms",
+                $"引数: {step.ArgumentsSummary}",
+                $"結果: {step.ResultSummary}",
+            }),
+        };
+    }
+
+    private void GoalTree_SelectedItemChanged(
+        object sender, System.Windows.RoutedPropertyChangedEventArgs<object> e)
+    {
+        TreeDetailText.Text = (GoalTree.SelectedItem as System.Windows.Controls.TreeViewItem)?.Tag as string
+                              ?? "ツリーでノードを選択すると詳細が表示されます。";
     }
 
     private void ReportsList_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
@@ -317,6 +477,7 @@ public partial class MainWindow : System.Windows.Window
         }
         ReportsList.Items.Refresh();
         DetailText.Text = FormatReportDetail(report);
+        RefreshGoalTree();
         UpdateResponseButtons(report);
         UpdateTrayText();
         StatusText.Text = $"状態: サイクル {report.CycleNumber} へ「{SupervisorResponseLabel(kind)}」と応答しました";
@@ -426,6 +587,7 @@ public partial class MainWindow : System.Windows.Window
             var item = new ReportListItem(report, () => FormatReportLine(report));
             ReportsList.Items.Insert(0, item);
             ReportsList.SelectedItem = item;
+            RefreshGoalTree();
             UpdateTokenUsageDisplay();
             UpdateTrayText();
             StatusText.Text = report.NeedsSupervisorAttention

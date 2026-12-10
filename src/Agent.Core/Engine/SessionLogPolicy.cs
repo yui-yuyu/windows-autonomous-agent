@@ -18,6 +18,9 @@ internal sealed class SessionLogPolicy : PipelinePolicy
 {
     private const int MaxBodyChars = 200_000;
 
+    /// <summary>これを超えるボディは JSON パース自体を諦め、文字列のまま切り詰める（病的な巨大ペイロード対策）。</summary>
+    private const int MaxParseChars = 4_000_000;
+
     private static readonly HashSet<string> SecretHeaders = new(StringComparer.OrdinalIgnoreCase)
     {
         "api-key",
@@ -154,27 +157,41 @@ internal sealed class SessionLogPolicy : PipelinePolicy
         return result;
     }
 
-    /// <summary>ボディをログ用に変換する。JSON として解釈できれば構造のまま、できなければ文字列で残す。</summary>
+    /// <summary>
+    /// ボディをログ用に変換する。JSON として解釈できれば構造のまま、できなければ文字列で残す。
+    /// JsonElement はパース元の raw テキスト（\uXXXX エスケープ済み）をそのまま書き戻して
+    /// しまうため、プレーンなオブジェクトグラフへ変換し、書き出し時に日本語がそのまま
+    /// 残る形にする。上限を超えるボディは、読みやすい形へ再シリアライズしてから
+    /// 切り詰めて文字列で残す。
+    /// </summary>
     private static object? ToLogBody(string? body)
     {
         if (string.IsNullOrEmpty(body))
         {
             return null;
         }
-        if (body.Length > MaxBodyChars)
+        if (body.Length > MaxParseChars)
         {
-            return body[..MaxBodyChars] + "…(truncated)";
+            return Truncate(body);
         }
         try
         {
             using var document = JsonDocument.Parse(body);
-            return document.RootElement.Clone();
+            var plain = JsonFormatting.ToPlainObject(document.RootElement);
+            if (body.Length <= MaxBodyChars)
+            {
+                return plain;
+            }
+            var readable = JsonSerializer.Serialize(plain, JsonFormatting.ReadableOptions);
+            return Truncate(readable);
         }
         catch (JsonException)
         {
-            return body;
+            return body.Length > MaxBodyChars ? Truncate(body) : body;
         }
     }
+
+    private static string Truncate(string text) => text[..MaxBodyChars] + "…(truncated)";
 
     /// <summary>レスポンスボディの usage（Responses API 形式）を取り出す。無ければ null。</summary>
     private static TokenUsage? ExtractUsage(string? responseBody)

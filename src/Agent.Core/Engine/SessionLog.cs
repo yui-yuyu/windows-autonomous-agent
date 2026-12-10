@@ -31,11 +31,8 @@ internal sealed class SessionLog : IDisposable
 {
     private static readonly AsyncLocal<SessionLog?> CurrentScope = new();
 
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        // 日本語ボディをそのまま読めるよう、Unicode エスケープを避ける
-        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-    };
+    // 日本語ボディをそのまま読めるよう、Unicode エスケープを避ける（共通オプション）
+    private static readonly JsonSerializerOptions JsonOptions = JsonFormatting.ReadableOptions;
 
     private readonly SessionLog? _previous;
     private readonly StreamWriter _writer;

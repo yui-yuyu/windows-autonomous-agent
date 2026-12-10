@@ -11,6 +11,8 @@ public sealed class AgentStateStore
     {
         WriteIndented = true,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        // 日本語を \uXXXX にエスケープせず、そのまま読める形で書く
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         Converters = { new JsonStringEnumConverter() },
     };
 

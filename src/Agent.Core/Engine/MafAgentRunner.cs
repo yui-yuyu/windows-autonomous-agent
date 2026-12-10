@@ -451,7 +451,7 @@ public sealed class MafAgentRunner : IAgentRunner
                 ["goalId"] = _plannerGoalId ?? string.Empty,
                 ["goalVersion"] = _plannerGoalVersion,
                 ["savedAt"] = DateTimeOffset.Now.ToString("o"),
-                ["session"] = JsonNode.Parse(sessionJson.GetRawText()),
+                ["session"] = JsonFormatting.ToFreshNode(sessionJson),
             };
             var dir = Path.GetDirectoryName(_settings.PlannerSessionFilePath);
             if (!string.IsNullOrEmpty(dir))
@@ -459,7 +459,8 @@ public sealed class MafAgentRunner : IAgentRunner
                 Directory.CreateDirectory(dir);
             }
             await File.WriteAllTextAsync(
-                _settings.PlannerSessionFilePath, wrapper.ToJsonString(), cancellationToken);
+                _settings.PlannerSessionFilePath,
+                wrapper.ToJsonString(JsonFormatting.ReadableOptions), cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -626,7 +627,7 @@ public sealed class MafAgentRunner : IAgentRunner
                 ["goalId"] = _frontGoalId ?? string.Empty,
                 ["goalVersion"] = _frontGoalVersion,
                 ["savedAt"] = DateTimeOffset.Now.ToString("o"),
-                ["session"] = JsonNode.Parse(sessionJson.GetRawText()),
+                ["session"] = JsonFormatting.ToFreshNode(sessionJson),
             };
             var dir = Path.GetDirectoryName(_settings.FrontSessionFilePath);
             if (!string.IsNullOrEmpty(dir))
@@ -634,7 +635,8 @@ public sealed class MafAgentRunner : IAgentRunner
                 Directory.CreateDirectory(dir);
             }
             await File.WriteAllTextAsync(
-                _settings.FrontSessionFilePath, wrapper.ToJsonString(), cancellationToken);
+                _settings.FrontSessionFilePath,
+                wrapper.ToJsonString(JsonFormatting.ReadableOptions), cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

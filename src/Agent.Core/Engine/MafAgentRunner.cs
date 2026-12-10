@@ -28,9 +28,11 @@ namespace Agent.Core.Engine;
 /// トークン使用量は AgentResponse.Usage を優先し、取れない場合はセッションログ側で
 /// レスポンスボディから拾った usage の合計にフォールバックする。キャッシュ内訳
 /// （リード／ライト）も同様に追跡し、UsageDetails で欠けた項目はボディ側で補う。
-/// ツール接続（Issue #6）: Execute セッションに限り、短期ゴールが指定したスキルの
-/// 本文を指示に含め、スキルが宣言したツールのうち検証OKなものだけを AIFunction として
-/// 渡す。Propose / Verify にはツールを渡さない（Verify は基準と証拠だけで判定させる）。
+/// ツール接続（Issue #6）: Execute セッションに限りツールを渡す。ファイル基本ツールは
+/// 常備装備としてスキル有無にかかわらず常に渡し、CLI ツールはスキルが宣言したものの
+/// うち検証OKなものだけを AIFunction として渡す（スキルの役割は CLI の絞り込み）。
+/// スキル本文はスキルが見つかった場合のみ指示に含める。
+/// Propose / Verify にはツールを渡さない（Verify は基準と証拠だけで判定させる）。
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner
 {
@@ -206,9 +208,33 @@ public sealed class MafAgentRunner : IAgentRunner
         IList<AITool>? tools = null;
         var toolNotes = new List<string>();
 
-        // スキルが指定されていれば、そのスキル本文（手順）を指示に含め、
-        // スキルが宣言したツールだけをセッションへ渡す（段階的開示の2段目）。
+        // ファイル基本ツールは常備装備として、スキル有無にかかわらず常に渡す。
+        // CLI ツールはスキルが宣言したものだけを渡す（検証NGは渡さず注意書きを残す）。
         var skill = FindSkill(goal.SkillName);
+        var fileTools = new FileTools(workRoot);
+        var built = ExecuteToolBuilder.Build(
+            skill?.Tools ?? Array.Empty<string>(), fileTools, _toolSetup, toolNotes);
+        tools = built.Count > 0 ? built : null;
+        if (tools is not null)
+        {
+            var hasCliTools = built.OfType<AIFunction>()
+                .Any(f => f.Name.StartsWith("tool_", StringComparison.Ordinal));
+            instructions += hasCliTools
+                ? """
+
+                    このセッションでは提供されたツール（ファイル操作／登録済みCLIツール）を使って実際に作業してください。
+                    ツールのパスは作業ルート配下の相対パスで指定します。抽出結果などの中間成果物はファイルに書き出し、
+                    文脈には要約と参照だけを残してください。作業が終わったら、最後に結果を所定のJSON形式で返してください。
+                    """
+                : """
+
+                    このセッションでは提供されたファイル操作ツールを使って実際に作業してください。
+                    ツールのパスは作業ルート配下の相対パスで指定します。成果物はファイルに書き出し、
+                    文脈には要約と参照だけを残してください。作業が終わったら、最後に結果を所定のJSON形式で返してください。
+                    """;
+        }
+
+        // スキルが指定されていれば、そのスキル本文（手順）を指示に含める（段階的開示の2段目）。
         if (skill is not null)
         {
             var body = await SkillLoader.LoadBodyOnlyAsync(skill, cancellationToken);
@@ -218,22 +244,10 @@ public sealed class MafAgentRunner : IAgentRunner
                 以下のスキル手順に従って作業してください。
                 {body}
                 """;
-            var fileTools = new FileTools(workRoot);
-            var built = ExecuteToolBuilder.Build(skill.Tools, fileTools, _toolSetup, toolNotes);
-            tools = built.Count > 0 ? built : null;
-            if (tools is not null)
-            {
-                instructions += """
-
-                    このセッションでは提供されたツール（ファイル操作／登録済みCLIツール）を使って実際に作業してください。
-                    ツールのパスは作業ルート配下の相対パスで指定します。抽出結果などの中間成果物はファイルに書き出し、
-                    文脈には要約と参照だけを残してください。作業が終わったら、最後に結果を所定のJSON形式で返してください。
-                    """;
-            }
         }
         else if (!string.IsNullOrWhiteSpace(goal.SkillName))
         {
-            toolNotes.Add($"指定スキル '{goal.SkillName}' が見つかりませんでした。ツール無しで実行します。");
+            toolNotes.Add($"指定スキル '{goal.SkillName}' が見つかりませんでした。ファイルツールのみで実行します。");
         }
 
         var prompt = $"""

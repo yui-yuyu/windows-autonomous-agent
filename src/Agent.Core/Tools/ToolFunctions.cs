@@ -106,17 +106,20 @@ public sealed class CliToolFunction
 }
 
 /// <summary>
-/// Execute セッションへ渡すツール一式を、スキルの許可リストと検証結果から組み立てる。
+/// Execute セッションへ渡すツール一式を組み立てる。
+/// ファイル基本ツールはスキルの付属品ではなく常備装備として、スキルの有無や
+/// 許可リストにかかわらず常に渡す。CLI ツールはスキルが宣言したものだけを渡し、
 /// 許可外のツール、検証NG（未配置・エラー）のツールはセッションに渡さない。
 /// </summary>
 public static class ExecuteToolBuilder
 {
-    /// <summary>ファイル基本ツールを指す予約id。</summary>
+    /// <summary>ファイル基本ツールを指す予約id（許可リストに含まれていても CLI としては扱わない）。</summary>
     public const string FileToolId = "file";
 
     /// <summary>
-    /// ツールを組み立てる。使えなかった許可ツールは notes に理由を残す
-    /// （呼び出し側がプロンプトへ注意書きとして載せる）。
+    /// ツールを組み立てる。allowedToolIds は CLI ツールの許可リストとして使う
+    /// （通常はスキルが宣言したツール一覧）。使えなかった許可 CLI ツールは
+    /// notes に理由を残す（呼び出し側がプロンプトへ注意書きとして載せる）。
     /// </summary>
     public static IList<AITool> Build(
         IReadOnlyCollection<string> allowedToolIds,
@@ -127,18 +130,16 @@ public static class ExecuteToolBuilder
         var tools = new List<AITool>();
         var allowed = new HashSet<string>(allowedToolIds, StringComparer.OrdinalIgnoreCase);
 
-        if (allowed.Contains(FileToolId))
-        {
-            var host = new FileToolFunctions(fileTools);
-            tools.Add(Create(host, nameof(FileToolFunctions.ListFiles), "file_list",
-                "作業ルート内のファイル一覧を返す。棚卸しに使う。"));
-            tools.Add(Create(host, nameof(FileToolFunctions.ReadTextAsync), "file_read",
-                "作業ルート内のテキストファイルを読む（行範囲の部分読み込み可）。"));
-            tools.Add(Create(host, nameof(FileToolFunctions.WriteTextAsync), "file_write",
-                "作業ルート内にテキストファイルを書き出す。抽出結果やレポートの保存に使う。"));
-            tools.Add(Create(host, nameof(FileToolFunctions.ReplaceRegexAsync), "file_replace_regex",
-                "ファイル内を正規表現で置換する。"));
-        }
+        // ファイル基本ツールは常備装備: 常に渡す
+        var fileHost = new FileToolFunctions(fileTools);
+        tools.Add(Create(fileHost, nameof(FileToolFunctions.ListFiles), "file_list",
+            "作業ルート内のファイル一覧を返す。棚卸しに使う。"));
+        tools.Add(Create(fileHost, nameof(FileToolFunctions.ReadTextAsync), "file_read",
+            "作業ルート内のテキストファイルを読む（行範囲の部分読み込み可）。"));
+        tools.Add(Create(fileHost, nameof(FileToolFunctions.WriteTextAsync), "file_write",
+            "作業ルート内にテキストファイルを書き出す。抽出結果やレポートの保存に使う。"));
+        tools.Add(Create(fileHost, nameof(FileToolFunctions.ReplaceRegexAsync), "file_replace_regex",
+            "ファイル内を正規表現で置換する。"));
 
         foreach (var id in allowed.Where(id => !id.Equals(FileToolId, StringComparison.OrdinalIgnoreCase)))
         {

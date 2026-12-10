@@ -17,7 +17,7 @@ tools: [file, xleak, pdftotext, pandoc]
 
 | 形式 | 抽出方法 |
 |------|----------|
-| .xlsx / .xls | xleak を `--export` モードで使い、CSV/JSON へ書き出してから読む |
+| .xlsx / .xls / .xlsm / .xlsb / .ods | xleak で `--export` し、標準出力で返る結果を受け取る（呼び出し形式の詳細はツールスキル参照） |
 | .pdf | pdftotext でテキストファイルへ書き出してから読む |
 | .docx / .pptx | pandoc で Markdown へ変換してから読む |
 | .txt / .csv / .md | 抽出ツール不要。ファイル読みで直接読む |

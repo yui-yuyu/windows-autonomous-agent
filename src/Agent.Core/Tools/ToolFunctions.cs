@@ -84,7 +84,7 @@ public sealed class CliToolFunction
 
     [Description("登録済みCLIツールを引数配列で実行し、終了コードと出力を返す。")]
     public async Task<string> RunAsync(
-        [Description("引数の配列。第1引数は許可されたサブコマンド／スイッチであること")] string[] arguments)
+        [Description("引数の配列（並び順と形式はツールの使い方に従う）")] string[] arguments)
     {
         var result = await _runner.RunAsync(_toolId, arguments);
         var status = result.TimedOut
@@ -120,12 +120,16 @@ public static class ExecuteToolBuilder
     /// ツールを組み立てる。allowedToolIds は CLI ツールの許可リストとして使う
     /// （通常はスキルが宣言したツール一覧）。使えなかった許可 CLI ツールは
     /// notes に理由を残す（呼び出し側がプロンプトへ注意書きとして載せる）。
+    /// includedCliToolIds を渡すと、実際にセッションへ渡した CLI ツールの id を
+    /// そこへ集める（呼び出し側がツール基準スキルを引くために使う）。
+    /// CLI の作業ディレクトリは fileTools の作業ルートになる。
     /// </summary>
     public static IList<AITool> Build(
         IReadOnlyCollection<string> allowedToolIds,
         FileTools fileTools,
         ToolSetup? toolSetup,
-        ICollection<string> notes)
+        ICollection<string> notes,
+        ICollection<string>? includedCliToolIds = null)
     {
         var tools = new List<AITool>();
         var allowed = new HashSet<string>(allowedToolIds, StringComparer.OrdinalIgnoreCase);
@@ -164,6 +168,7 @@ public static class ExecuteToolBuilder
                 description += $" 第1引数は次のいずれか: {string.Join(", ", def.AllowedArguments)}。";
             }
             tools.Add(Create(host, nameof(CliToolFunction.RunAsync), $"tool_{SanitizeFunctionName(def.Id)}", description));
+            includedCliToolIds?.Add(def.Id);
         }
         return tools;
     }

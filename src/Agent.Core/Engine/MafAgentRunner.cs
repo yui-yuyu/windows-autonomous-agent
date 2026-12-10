@@ -33,6 +33,9 @@ namespace Agent.Core.Engine;
 /// 常備装備としてスキル有無にかかわらず常に渡し、CLI ツールはスキルが宣言したものの
 /// うち検証OKなものだけを AIFunction として渡す（スキルの役割は CLI の絞り込み）。
 /// スキル本文はスキルが見つかった場合のみ指示に含める。
+/// CLI は作業ルートを作業ディレクトリとして実行する（相対パスは作業ルート基準）。
+/// ツールごとの使い方（ツール基準スキル: skills/tools/＜id＞/SKILL.md）があれば、
+/// 実際に渡したツールの分だけ本文を指示へ追加する。
 /// Propose / Verify にはツールを渡さない（Verify は基準と証拠だけで判定させる）。
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner
@@ -240,8 +243,10 @@ public sealed class MafAgentRunner : IAgentRunner
         // CLI ツールはスキルが宣言したものだけを渡す（検証NGは渡さず注意書きを残す）。
         var skill = FindSkill(goal.SkillName);
         var fileTools = new FileTools(workRoot);
+        var includedCliToolIds = new List<string>();
         var built = ExecuteToolBuilder.Build(
-            skill?.Tools ?? Array.Empty<string>(), fileTools, _toolSetup, toolNotes);
+            skill?.Tools ?? Array.Empty<string>(), fileTools, _toolSetup, toolNotes,
+            includedCliToolIds);
         tools = built.Count > 0 ? built : null;
         if (tools is not null)
         {
@@ -277,6 +282,22 @@ public sealed class MafAgentRunner : IAgentRunner
         else if (!string.IsNullOrWhiteSpace(goal.SkillName))
         {
             toolNotes.Add($"指定スキル '{goal.SkillName}' が見つかりませんでした。ファイルツールのみで実行します。");
+        }
+
+        // ツール基準スキル: 実際に渡されたCLIツールについてだけ、そのツールの
+        // 使い方（ツールスキル本文）を指示へ追加する（許可外・未配置の分は載らない）。
+        foreach (var toolId in includedCliToolIds)
+        {
+            var toolSkillBody = await ToolSkillLoader.LoadBodyOnlyAsync(
+                _settings.ResolvedSkillsRoot, toolId, cancellationToken);
+            if (toolSkillBody is not null)
+            {
+                instructions += $"""
+
+                    ## ツールスキル: {toolId}
+                    {toolSkillBody}
+                    """;
+            }
         }
 
         var prompt = $"""

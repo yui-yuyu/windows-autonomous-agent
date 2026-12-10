@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 
 namespace Agent.Core.Tools;
 
@@ -48,19 +49,7 @@ public sealed class CliToolRunner
             }
         }
 
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = def.Path,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-        };
-        if (_workingDirectory is not null)
-        {
-            // 相対パスはこのフォルダ基準で解決される（アプリの CWD は継承しない）
-            startInfo.WorkingDirectory = _workingDirectory;
-        }
+        var startInfo = CreateStartInfo(def.Path, _workingDirectory);
         foreach (var arg in arguments)
         {
             startInfo.ArgumentList.Add(arg);
@@ -97,6 +86,32 @@ public sealed class CliToolRunner
             StandardError: stderr,
             TimedOut: timedOut,
             Duration: stopwatch.Elapsed);
+    }
+
+    /// <summary>
+    /// 子プロセスの起動情報を作る。標準出力／標準エラーは UTF-8 で読むことを明示する。
+    /// 未指定だと Windows ではコンソールのコードページ（日本語環境では CP932）で
+    /// 解釈され、UTF-8 を出すツール（xleak 等の Rust 製ツール）の日本語が文字化けする。
+    /// 引数は ArgumentList 経由で Unicode のまま渡るため、日本語ファイル名は化けない。
+    /// </summary>
+    internal static ProcessStartInfo CreateStartInfo(string fileName, string? workingDirectory)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = fileName,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        if (workingDirectory is not null)
+        {
+            // 相対パスはこのフォルダ基準で解決される（アプリの CWD は継承しない）
+            startInfo.WorkingDirectory = workingDirectory;
+        }
+        return startInfo;
     }
 
     private static async Task<string> SafeReadAsync(Task<string> task)

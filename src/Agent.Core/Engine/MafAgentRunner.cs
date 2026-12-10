@@ -15,8 +15,9 @@ namespace Agent.Core.Engine;
 
 /// <summary>
 /// Microsoft Agent Framework（MAF）による IAgentRunner 実装（Issue #4）。
-/// Azure OpenAI の Responses クライアントを AsAIAgent でエージェント化して使う
+/// Azure OpenAI の Responses クライアントをエージェント化して使う
 /// （GPT-6 Luna ではツールコールが Responses API 前提のため、Chat Completions は使わない）。
+/// 履歴管理は store=false のクライアント側方式に統一する（CreateAgent 参照）。
 /// Propose / Execute / Verify は毎回新しいセッションで実行し、状態を共有しない
 /// （特に Verify は実行セッションと分離し、検証基準と証拠だけで判定させる）。
 /// 認証は API キー（環境変数／.env の AZURE_OPENAI_API_KEY）があれば ApiKeyCredential、
@@ -79,6 +80,41 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     /// <summary>
+    /// store=false（クライアント側履歴管理）構成のエージェントを作る。
+    /// 履歴をサーバー側に任せないという Namiki の決定により、Propose / Execute /
+    /// Verify の全セッションでこの生成方法に統一する（2026-12-10）。
+    /// AsIChatClientWithStoredOutputDisabled がリクエストへ "store":false と
+    /// reasoning の暗号化コンテンツ同梱を付け、履歴は InMemoryChatHistoryProvider が
+    /// セッション内に保持して毎ターン再送する（previous_response_id は使わない）。
+    /// 履歴がクライアント側に残るため、将来の文脈圧縮（CompactionProvider）の
+    /// 適用対象にもなる。セッションの永続化は Phase A（Issue #11）で別途行う。
+    /// </summary>
+    private AIAgent CreateAgent(string name, string instructions, IList<AITool>? tools)
+    {
+        // GetResponsesClient（OPENAI001）と AsIChatClientWithStoredOutputDisabled
+        // （MAAI001）はどちらも実験的 API。Azure.AI.OpenAI 2.1.0 に Responses 専用
+        // クライアントは無く、store=false 化にはこの経路が公式パターンになる。
+#pragma warning disable OPENAI001, MAAI001
+        var chatClient = _client.Value
+            .GetResponsesClient()
+            .AsIChatClientWithStoredOutputDisabled(
+                _settings.ResolvedAzureDeploymentName,
+                includeReasoningEncryptedContent: true);
+#pragma warning restore OPENAI001, MAAI001
+        var options = new ChatClientAgentOptions
+        {
+            Name = name,
+            ChatOptions = new ChatOptions
+            {
+                Instructions = instructions,
+                Tools = tools,
+            },
+            ChatHistoryProvider = new InMemoryChatHistoryProvider(),
+        };
+        return chatClient.AsAIAgent(options);
+    }
+
+    /// <summary>
     /// 役割ごとのエージェントを作り、新規セッションで1回だけ実行して
     /// 応答テキストとトークン使用量を返す。実行中はセッションログを開く。
     /// tools が指定された場合、そのセッションにだけそのツール群を渡す（Execute 専用）。
@@ -87,15 +123,7 @@ public sealed class MafAgentRunner : IAgentRunner
         string sessionKind, string name, string instructions, string prompt,
         CancellationToken cancellationToken, IList<AITool>? tools = null)
     {
-        // GetResponsesClient は OpenAI SDK 2.15.0 では実験的 API（OPENAI001）。
-        // Azure.AI.OpenAI 2.1.0 に Responses 専用クライアントは無く、これが唯一の経路。
-#pragma warning disable OPENAI001
-        AIAgent agent = _client.Value
-            .GetResponsesClient()
-            .AsAIAgent(
-                model: _settings.ResolvedAzureDeploymentName,
-                instructions: instructions, name: name, tools: tools);
-#pragma warning restore OPENAI001
+        AIAgent agent = CreateAgent(name, instructions, tools);
         using var log = SessionLog.Begin(
             _settings.LogDirectory, sessionKind, name, _settings.ResolvedAzureDeploymentName);
         var session = await agent.CreateSessionAsync(cancellationToken);

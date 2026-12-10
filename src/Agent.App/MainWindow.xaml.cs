@@ -15,7 +15,9 @@ public partial class MainWindow : System.Windows.Window
     private readonly AgentState _state = new();
     private readonly ToolSetup _toolSetup;
     private readonly GoalCycleEngine _engine;
+    private readonly FrontDeskService _frontDesk;
     private readonly string _runnerName;
+    private bool _chatSending;
     private readonly System.Windows.Forms.NotifyIcon _trayIcon;
     private CancellationTokenSource? _runCts;
     private bool _exitRequested;
@@ -54,6 +56,20 @@ public partial class MainWindow : System.Windows.Window
         }
         _runnerName = runner is MafAgentRunner ? "MAF（Azure OpenAI）" : "ダミー";
         _engine = new GoalCycleEngine(runner, _state, _settings.ResolvedMaxVerificationRetries);
+        // 窓口の枠組みツール（Phase C）: 状態への作用はブリッジ経由でエンジン／
+        // 状態ストアを通す。ランナーへ作用先として設定し、窓口セッションの
+        // 関数ツール（MAF）／ダミーのツール相当経路から使えるようにする
+        var frontActions = new FrontDeskActionBridge(_engine, runner);
+        if (runner is MafAgentRunner maf)
+        {
+            maf.FrontDeskActions = frontActions;
+        }
+        else if (runner is DummyAgentRunner dummy)
+        {
+            dummy.FrontDeskActions = frontActions;
+        }
+        // 窓口チャット（Phase C）: 会話の仲介役。状態変更はエンジン経由に統一される
+        _frontDesk = new FrontDeskService(runner, _engine);
         _engine.ReportProduced += OnReportProduced;
         _engine.Log += message => Dispatcher.Invoke(
             () => StatusText.Text = $"状態: {message}");
@@ -145,6 +161,12 @@ public partial class MainWindow : System.Windows.Window
         target.PendingRetryGoalId = source.PendingRetryGoalId;
         target.Lessons.Clear();
         target.Lessons.AddRange(source.Lessons);
+        target.ChatHistory.Clear();
+        target.ChatHistory.AddRange(source.ChatHistory);
+        target.SupervisorInstructions.Clear();
+        target.SupervisorInstructions.AddRange(source.SupervisorInstructions);
+        target.Interventions.Clear();
+        target.Interventions.AddRange(source.Interventions);
         target.LastUpdatedAt = source.LastUpdatedAt;
     }
 
@@ -161,6 +183,7 @@ public partial class MainWindow : System.Windows.Window
             ReportsList.Items.Insert(0, new ReportListItem(report, () => FormatReportLine(report)));
         }
         RefreshGoalTree();
+        RefreshChatList();
         UpdateTokenUsageDisplay();
         UpdateTrayText();
 
@@ -209,8 +232,8 @@ public partial class MainWindow : System.Windows.Window
         return $"#{report.CycleNumber} {mark} {report.ShortTermGoalTitle} - {report.CompletedSummary}{tokens}";
     }
 
-    /// <summary>選択した報告の詳細テキスト（完了内容・検証と証拠・進捗・次案・変更提案・応答履歴）。</summary>
-    private static string FormatReportDetail(CycleReport report)
+    /// <summary>選択した報告の詳細テキスト（完了内容・検証と証拠・進捗・次案・変更提案・応答履歴・上司の介入）。</summary>
+    private string FormatReportDetail(CycleReport report)
     {
         var lines = new List<string>
         {
@@ -300,8 +323,34 @@ public partial class MainWindow : System.Windows.Window
                 $"- {SupervisorResponseLabel(r.Kind)}（{r.RespondedAt:yyyy/MM/dd HH:mm}、{r.RespondedBy}）" +
                 (string.IsNullOrWhiteSpace(r.Note) ? string.Empty : $": {r.Note}")));
         }
+        // このサイクルの時間帯に記録された介入と、報告自体に残された介入記録
+        var cycleInterventions = _state.Interventions
+            .Where(i => i.OccurredAt >= report.StartedAt && i.OccurredAt <= report.FinishedAt)
+            .ToList();
+        if (report.InterventionNote is not null || cycleInterventions.Count > 0)
+        {
+            lines.Add("");
+            lines.Add("■ 上司の介入");
+            if (report.InterventionNote is not null)
+            {
+                lines.Add(report.InterventionNote);
+            }
+            lines.AddRange(cycleInterventions.Select(i =>
+                $"- [{InterventionKindLabel(i.Kind)}] {i.Detail}（{i.OccurredAt:yyyy/MM/dd HH:mm:ss}）"));
+        }
         return string.Join(Environment.NewLine, lines);
     }
+
+    /// <summary>介入履歴の種別ラベル（表示用）。</summary>
+    private static string InterventionKindLabel(SupervisorInterventionKind kind) => kind switch
+    {
+        SupervisorInterventionKind.Directive => "指示",
+        SupervisorInterventionKind.Cancel => "中止",
+        SupervisorInterventionKind.Pause => "一時停止",
+        SupervisorInterventionKind.Resume => "再開",
+        SupervisorInterventionKind.AttentionResponse => "確認応答",
+        _ => kind.ToString(),
+    };
 
     /// <summary>報告詳細向けのステップ1行表示。</summary>
     private static string FormatStepLine(AttemptStep step) =>
@@ -383,6 +432,12 @@ public partial class MainWindow : System.Windows.Window
             root.Items.Add(BuildRoadmapNode(roadmap));
         }
 
+        // 上司の介入履歴（窓口のツール呼び出し）も直下にぶら下げる
+        if (_state.Interventions.Count > 0)
+        {
+            root.Items.Add(BuildInterventionsNode(_state.Interventions));
+        }
+
         // 報告を短期ゴールへ対応付ける（Id 一致が基本。旧データはタイトルでフォールバック）
         var attached = new HashSet<int>();
         foreach (var shortGoal in _state.ShortTermGoals)
@@ -435,6 +490,27 @@ public partial class MainWindow : System.Windows.Window
         foreach (var step in roadmap.Steps.OrderBy(s => s.Order))
         {
             node.Items.Add(BuildRoadmapStepNode(step));
+        }
+        return node;
+    }
+
+    /// <summary>上司の介入履歴のノード。窓口のツール呼び出しが新しい順に並ぶ。</summary>
+    private System.Windows.Controls.TreeViewItem BuildInterventionsNode(
+        IReadOnlyList<SupervisorIntervention> interventions)
+    {
+        var node = new System.Windows.Controls.TreeViewItem
+        {
+            Header = $"上司の介入（{interventions.Count} 件）",
+            Tag = "窓口チャット経由の上司の介入履歴です。指示の差し込み・中止・一時停止/再開・確認応答が、" +
+                  "ツール呼び出しのたびに状態へ記録されます。",
+        };
+        foreach (var intervention in interventions.OrderByDescending(i => i.OccurredAt))
+        {
+            node.Items.Add(new System.Windows.Controls.TreeViewItem
+            {
+                Header = $"[{InterventionKindLabel(intervention.Kind)}] {intervention.Detail}",
+                Tag = $"{intervention.OccurredAt:yyyy/MM/dd HH:mm:ss}／種別: {intervention.Kind}\n{intervention.Detail}",
+            });
         }
         return node;
     }
@@ -631,6 +707,101 @@ public partial class MainWindow : System.Windows.Window
         UpdateTrayText();
         StatusText.Text = $"状態: サイクル {report.CycleNumber} へ「{SupervisorResponseLabel(kind)}」と応答しました";
         // 応答も状態として保存する（確認待ち解除と応答履歴を永続化）
+        await SaveStateAsync();
+    }
+
+    /// <summary>
+    /// 上司役の応答が適用された後の共通の再表示（ボタン応答・チャット応答で共用）。
+    /// ゴール欄・報告リスト・ツリー・トレイ・応答ボタンの有効状態を現在状態へ揃える。
+    /// </summary>
+    private void RefreshAfterSupervisorResponse()
+    {
+        if (_state.CurrentGoal is not null)
+        {
+            GoalTitleBox.Text = _state.CurrentGoal.Title;
+        }
+        ReportsList.Items.Refresh();
+        RefreshGoalTree();
+        UpdateTrayText();
+        var selected = (ReportsList.SelectedItem as ReportListItem)?.Report;
+        if (selected is not null)
+        {
+            DetailText.Text = FormatReportDetail(selected);
+        }
+        UpdateResponseButtons(selected);
+    }
+
+    // ===== 窓口チャット（Phase C） =====
+
+    /// <summary>状態の会話履歴をチャット欄へ表示し直し、末尾へスクロールする。</summary>
+    private void RefreshChatList()
+    {
+        ChatList.Items.Clear();
+        foreach (var message in _state.ChatHistory)
+        {
+            var speaker = message.Role == ChatRole.Supervisor ? "上司役" : "窓口";
+            ChatList.Items.Add($"[{message.SentAt:HH:mm}] {speaker}: {message.Text}");
+        }
+        if (ChatList.Items.Count > 0)
+        {
+            ChatList.ScrollIntoView(ChatList.Items[^1]);
+        }
+    }
+
+    private async void ChatSendButton_Click(object sender, System.Windows.RoutedEventArgs e)
+        => await SendChatAsync();
+
+    private void ChatInputBox_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == System.Windows.Input.Key.Enter
+            && !System.Windows.Input.Keyboard.Modifiers.HasFlag(System.Windows.Input.ModifierKeys.Shift))
+        {
+            e.Handled = true;
+            _ = SendChatAsync();
+        }
+    }
+
+    /// <summary>
+    /// 窓口へ1ターン送信する。応答待ちの間は入力を無効化して二重送信を防ぐ。
+    /// 確認応答がチャット経由で適用された場合は、ボタン応答と同じ後処理を行う。
+    /// 会話履歴と状態変更を保存するため、ターン終了後に状態を保存する。
+    /// </summary>
+    private async Task SendChatAsync()
+    {
+        var text = ChatInputBox.Text.Trim();
+        if (text.Length == 0 || _chatSending)
+        {
+            return;
+        }
+        _chatSending = true;
+        ChatSendButton.IsEnabled = false;
+        ChatInputBox.IsEnabled = false;
+        ChatInputBox.Text = string.Empty;
+        try
+        {
+            var result = await _frontDesk.SendAsync(text);
+            RefreshChatList();
+            RefreshGoalTree();
+            UpdateTokenUsageDisplay();
+            if (result.AppliedResponse is { } kind && result.RespondedReport is { } responded)
+            {
+                RefreshAfterSupervisorResponse();
+                StatusText.Text = $"状態: チャットから サイクル {responded.CycleNumber} へ" +
+                                  $"「{SupervisorResponseLabel(kind)}」と応答しました";
+            }
+        }
+        catch (Exception ex)
+        {
+            RefreshChatList();
+            StatusText.Text = $"状態: 窓口への送信に失敗しました - {ex.Message}";
+        }
+        finally
+        {
+            _chatSending = false;
+            ChatSendButton.IsEnabled = true;
+            ChatInputBox.IsEnabled = true;
+            ChatInputBox.Focus();
+        }
         await SaveStateAsync();
     }
 

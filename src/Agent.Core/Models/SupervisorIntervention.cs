@@ -1,0 +1,29 @@
+namespace Agent.Core.Models;
+
+/// <summary>上司の介入の種類（窓口エージェントのツール呼び出しに対応）。</summary>
+public enum SupervisorInterventionKind
+{
+    /// <summary>上司指示の差し込み（inject_directive）。</summary>
+    Directive,
+    /// <summary>実行中の活動の中止（cancel_current_activity）。</summary>
+    Cancel,
+    /// <summary>フレームワークの一時停止（pause_framework）。</summary>
+    Pause,
+    /// <summary>フレームワークの再開（resume_framework）。</summary>
+    Resume,
+    /// <summary>確認待ちへの応答（respond_attention）。</summary>
+    AttentionResponse,
+}
+
+/// <summary>
+/// 上司の介入履歴（§13 の原則：窓口のツール呼び出しはすべて状態に介入履歴として残す）。
+/// 報告・ゴールツリーで「上司の介入」として見えるようにするための記録で、
+/// 窓口セッションを初期化しても失われない。
+/// </summary>
+public sealed class SupervisorIntervention
+{
+    public SupervisorInterventionKind Kind { get; set; }
+    /// <summary>介入の内容（指示文、応答の種類とメモ、中止理由、適用結果など）。</summary>
+    public string Detail { get; set; } = string.Empty;
+    public DateTimeOffset OccurredAt { get; set; } = DateTimeOffset.Now;
+}

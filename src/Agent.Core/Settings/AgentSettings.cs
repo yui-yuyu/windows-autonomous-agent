@@ -181,6 +181,16 @@ public sealed class AgentSettings
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "WindowsAutonomousAgent", "sessions", "planner-session.json");
 
+    /// <summary>
+    /// 窓口エージェントの継続セッション（シリアライズ済み JSON）の保存先。
+    /// 既定は %AppData%/WindowsAutonomousAgent/sessions/front-session.json。
+    /// プランナーとは別セッション・別ファイルで持ち、再起動後も会話文脈を復元する
+    /// （Phase C / Issue #13）。
+    /// </summary>
+    public string FrontSessionFilePath { get; set; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "WindowsAutonomousAgent", "sessions", "front-session.json");
+
     /// <summary>プランナー文脈圧縮トリガーの安全な既定値（推定トークン数）。</summary>
     public const int DefaultPlannerCompactionTriggerTokens = 200000;
 
@@ -282,6 +292,9 @@ public sealed class AgentSettings
     /// <summary>エスカレーション役割（推奨案生成）の推論 effort（直接指定する場合のみ）。</summary>
     public string? ReasoningEffortEscalation { get; set; }
 
+    /// <summary>窓口役割（上司役との会話）の推論 effort（直接指定する場合のみ）。</summary>
+    public string? ReasoningEffortFront { get; set; }
+
     /// <summary>
     /// 実際に使う全体の推論 effort。環境変数／.env の AGENT_REASONING_EFFORT があれば
     /// そちらを優先し、解釈できない値は安全な既定（xhigh）に倒す。返却値は正規化済みの
@@ -310,6 +323,11 @@ public sealed class AgentSettings
     public string ResolvedReasoningEffortEscalation =>
         ResolveRoleReasoningEffort(
             GetConfiguredValue("AGENT_REASONING_EFFORT_ESCALATION") ?? ReasoningEffortEscalation);
+
+    /// <summary>窓口役割の推論 effort。役割別指定が無ければ全体指定に従う。</summary>
+    public string ResolvedReasoningEffortFront =>
+        ResolveRoleReasoningEffort(
+            GetConfiguredValue("AGENT_REASONING_EFFORT_FRONT") ?? ReasoningEffortFront);
 
     /// <summary>役割別 effort を解決する。役割別指定が解釈できなければ全体の解決値に従う。</summary>
     private string ResolveRoleReasoningEffort(string? roleValue) =>

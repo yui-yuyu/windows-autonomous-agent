@@ -67,6 +67,15 @@ namespace Agent.Core.Engine;
 /// AgentSettings の AGENT_REASONING_EFFORT / AGENT_REASONING_EFFORT_＜役割＞ で変更可能）。
 /// 適用は ChatOptions.RawRepresentationFactory 経由で CreateResponseOptions の
 /// ReasoningOptions を土台に設定する方式（CreateReasoningFactory 参照）。
+/// 窓口（Phase C / Issue #13）: 上司役との会話専任の継続セッションを、プランナーとは
+/// 別に持つ（store=false＋CompactionProvider、AgentSettings.FrontSessionFilePath へ
+/// 永続化し、ゴールへの紐づけと復元・フォールバックの流儀はプランナーに揃える）。
+/// 毎ターン状態スナップショットを根拠として渡す。状態への作用は、FrontDeskActions
+/// （IFrontDeskActions ブリッジ）が設定されている場合に限り、枠組みへの関数ツール
+/// （get_status／inject_directive／cancel_current_activity／pause_framework／
+/// resume_framework／respond_attention）として窓口へ渡し、作用はすべてブリッジ経由で
+/// エンジン／状態ストアを通り、介入履歴に残る。上司指示はブリッジが
+/// ReportSupervisorInstructionAsync でプランナーへも投入する。
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner
 {
@@ -88,6 +97,22 @@ public sealed class MafAgentRunner : IAgentRunner
     private AgentSession? _plannerSession;
     private string? _plannerGoalId;
     private int _plannerGoalVersion;
+
+    // 窓口の継続セッション（Phase C）。プランナーとは別セッション・別ファイルで持ち、
+    // 同じく長期ゴール（Id と版）に紐づける。チャットはサイクル実行中にも呼ばれるため、
+    // プランナーとは別のセマフォで直列化する。
+    private readonly SemaphoreSlim _frontLock = new(1, 1);
+    private AIAgent? _frontAgent;
+    private AgentSession? _frontSession;
+    private string? _frontGoalId;
+    private int _frontGoalVersion;
+
+    /// <summary>
+    /// 窓口の関数ツールの作用先（枠組みへのブリッジ）。アプリ側がエンジン生成後に
+    /// 設定する。設定されている場合だけ窓口セッションへツール一式を渡す。
+    /// 未設定の場合は会話のみ（作用系ツールなし）で動作する。
+    /// </summary>
+    public IFrontDeskActions? FrontDeskActions { get; set; }
 
     /// <summary>
     /// プランナーの継続セッションに関する診断通知（復元失敗、フォールバック等）。
@@ -293,18 +318,23 @@ public sealed class MafAgentRunner : IAgentRunner
                     _settings.ResolvedReasoningEffortPlanner),
             },
             ChatHistoryProvider = new InMemoryChatHistoryProvider(),
-            AIContextProviders = new AIContextProvider[] { CreateCompactionProvider(chatClient) },
+            AIContextProviders = new AIContextProvider[]
+            {
+                CreateCompactionProvider(chatClient, PlannerSummarizationPrompt),
+            },
         };
         return chatClient.AsAIAgent(options);
     }
 
     /// <summary>
     /// 文脈圧縮プロバイダを作る。要約戦略を主とし、トリガーはトークン数ベース
-    /// （AgentSettings の ResolvedPlannerCompactionTriggerTokens / TargetTokens）。
-    /// 要約生成にも同じ store=false クライアントを使う。実験的 API のため MAAI001 を抑止する。
+    /// （AgentSettings の ResolvedPlannerCompactionTriggerTokens / TargetTokens。
+    /// プランナーと窓口で共用する）。要約生成にも同じ store=false クライアントを使う。
+    /// 実験的 API のため MAAI001 を抑止する。
     /// </summary>
 #pragma warning disable MAAI001
-    private CompactionProvider CreateCompactionProvider(IChatClient chatClient)
+    private CompactionProvider CreateCompactionProvider(
+        IChatClient chatClient, string summarizationPrompt)
     {
         var triggerTokens = Math.Max(10, _settings.ResolvedPlannerCompactionTriggerTokens);
         var targetTokens = Math.Clamp(_settings.ResolvedPlannerCompactionTargetTokens, 5, triggerTokens - 1);
@@ -312,7 +342,7 @@ public sealed class MafAgentRunner : IAgentRunner
             chatClient,
             CompactionTriggers.TokensExceed(triggerTokens),
             minimumPreservedGroups: 10,
-            summarizationPrompt: PlannerSummarizationPrompt,
+            summarizationPrompt: summarizationPrompt,
             target: CompactionTriggers.TokensBelow(targetTokens));
         return new CompactionProvider(strategy);
     }
@@ -455,6 +485,229 @@ public sealed class MafAgentRunner : IAgentRunner
         {
             _plannerLock.Release();
         }
+    }
+
+    // ===== 窓口の継続セッション（Phase C / Issue #13） =====
+
+    /// <summary>
+    /// 窓口用エージェントを作る。store=false 構成＋CompactionProvider（要約圧縮）付き。
+    /// 状態に作用する操作は、FrontDeskActions が設定されている場合に限り、
+    /// 枠組みへの関数ツール（get_status／inject_directive／cancel_current_activity／
+    /// pause_framework／resume_framework／respond_attention）として渡す。
+    /// 作用はすべてブリッジ経由でエンジン／状態ストアを通る。
+    /// 人格と作法は FrontInstructions が定義する。
+    /// </summary>
+    private AIAgent CreateFrontAgent()
+    {
+        var chatClient = CreateStoreDisabledChatClient();
+        var options = new ChatClientAgentOptions
+        {
+            Name = "FrontDesk",
+            ChatOptions = new ChatOptions
+            {
+                Instructions = FrontInstructions,
+                Tools = FrontDeskActions is null
+                    ? null
+                    : FrontDeskToolBuilder.Build(FrontDeskActions),
+                RawRepresentationFactory = CreateReasoningFactory(
+                    _settings.ResolvedReasoningEffortFront),
+            },
+            ChatHistoryProvider = new InMemoryChatHistoryProvider(),
+            AIContextProviders = new AIContextProvider[]
+            {
+                CreateCompactionProvider(chatClient, FrontSummarizationPrompt),
+            },
+        };
+        return chatClient.AsAIAgent(options);
+    }
+
+    /// <summary>
+    /// 現在の長期ゴール（Id と版）に紐づく窓口セッションを用意する。
+    /// プランナーと同じ流儀：メモリ上にあればそれを使い、無ければ保存ファイルから
+    /// 復元し、紐づけが変わっている／復元できない場合は新規セッションを作る。
+    /// </summary>
+    private async Task<AgentSession> EnsureFrontSessionAsync(
+        AgentState state, CancellationToken cancellationToken)
+    {
+        var goalId = state.CurrentGoal?.Id ?? string.Empty;
+        var goalVersion = state.CurrentGoal?.Version ?? 0;
+        if (_frontSession is not null && _frontAgent is not null
+            && _frontGoalId == goalId && _frontGoalVersion == goalVersion)
+        {
+            return _frontSession;
+        }
+        // 長期ゴールが差し替わった／ゴール更新された場合は文脈を作り直す
+        _frontAgent = CreateFrontAgent();
+        _frontGoalId = goalId;
+        _frontGoalVersion = goalVersion;
+        _frontSession = await TryRestoreFrontSessionAsync(goalId, goalVersion, cancellationToken)
+                        ?? await _frontAgent.CreateSessionAsync(cancellationToken);
+        return _frontSession;
+    }
+
+    /// <summary>
+    /// 保存ファイルから窓口セッションを復元する。ファイルが無い、紐づけが違う、
+    /// 壊れている場合は null を返し、呼び出し側が新規セッションで続行する（落とさない）。
+    /// 会話の正本は状態ストアの会話履歴にあるため、復元できなくても業務は継続できる。
+    /// </summary>
+    private async Task<AgentSession?> TryRestoreFrontSessionAsync(
+        string goalId, int goalVersion, CancellationToken cancellationToken)
+    {
+        var path = _settings.FrontSessionFilePath;
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+            var text = await File.ReadAllTextAsync(path, cancellationToken);
+            var wrapper = JsonNode.Parse(text) as JsonObject;
+            var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
+            var savedGoalVersion = wrapper?["goalVersion"]?.GetValue<int>() ?? -1;
+            if (savedGoalId != goalId || savedGoalVersion != goalVersion)
+            {
+                // 別のゴールの文脈は引き継がない
+                return null;
+            }
+            if (wrapper?["session"] is not JsonNode sessionNode)
+            {
+                return null;
+            }
+            var sessionJson = JsonDocument.Parse(sessionNode.ToJsonString()).RootElement;
+            return await _frontAgent!.DeserializeSessionAsync(
+                sessionJson, null, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            DiagnosticLog?.Invoke(
+                $"窓口セッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 窓口セッションをシリアライズしてファイルへ保存する（ゴールへの紐づけ付き）。
+    /// 保存に失敗しても処理は止めず、診断として通知する（文脈はプロセス内では継続する）。
+    /// </summary>
+    private async Task SaveFrontSessionAsync(CancellationToken cancellationToken)
+    {
+        if (_frontAgent is null || _frontSession is null)
+        {
+            return;
+        }
+        try
+        {
+            var sessionJson = await _frontAgent.SerializeSessionAsync(
+                _frontSession, null, cancellationToken);
+            var wrapper = new JsonObject
+            {
+                ["goalId"] = _frontGoalId ?? string.Empty,
+                ["goalVersion"] = _frontGoalVersion,
+                ["savedAt"] = DateTimeOffset.Now.ToString("o"),
+                ["session"] = JsonNode.Parse(sessionJson.GetRawText()),
+            };
+            var dir = Path.GetDirectoryName(_settings.FrontSessionFilePath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            await File.WriteAllTextAsync(
+                _settings.FrontSessionFilePath, wrapper.ToJsonString(), cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            DiagnosticLog?.Invoke(
+                $"窓口セッションの保存に失敗しました（文脈はこのプロセス内でのみ継続します）: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 継続セッションを無効化する。保存ファイルは最後に成功した状態のまま残るため、
+    /// 次回はそこから復元して再開できる。
+    /// </summary>
+    private void InvalidateFrontSession()
+    {
+        _frontAgent = null;
+        _frontSession = null;
+        _frontGoalId = null;
+        _frontGoalVersion = 0;
+    }
+
+    /// <summary>
+    /// 窓口の継続セッションで1ターン実行し、応答テキストとトークン使用量を返す。
+    /// 実行後はセッションを保存する。セッションログの種別は front-chat とする。
+    /// </summary>
+    private async Task<(string Text, TokenUsage Usage)> RunFrontAsync(
+        string prompt, AgentState state, CancellationToken cancellationToken)
+    {
+        await _frontLock.WaitAsync(cancellationToken);
+        try
+        {
+            var session = await EnsureFrontSessionAsync(state, cancellationToken);
+            using var log = SessionLog.Begin(
+                _settings.LogDirectory, "front-chat", "FrontDesk",
+                _settings.ResolvedAzureDeploymentName);
+            var response = await _frontAgent!.RunAsync(
+                prompt, session, cancellationToken: cancellationToken);
+            var usage = ResolveUsage(response.Usage, log);
+            RaiseApiCallCompleted(usage);
+            await SaveFrontSessionAsync(cancellationToken);
+            return (response.Text, usage);
+        }
+        finally
+        {
+            _frontLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// 窓口エージェントと1ターン会話する。状態スナップショットと上司役の発話を
+    /// プロンプトとして渡す。状態への作用は窓口セッションの関数ツール経由で
+    /// 行われるため、ここで返すのは返答文だけになる。
+    /// 継続セッションが使えない場合は単発セッションへフォールバックして止めない。
+    /// </summary>
+    public async Task<FrontDeskReply> ChatWithFrontDeskAsync(
+        AgentState state, string userMessage, CyclePhase currentPhase,
+        CancellationToken cancellationToken)
+    {
+        var prompt = $"""
+            【現在の状態】
+            {FrontStatusSnapshot.Build(state, currentPhase)}
+
+            【上司役の発話】
+            {userMessage}
+            """;
+        try
+        {
+            var (text, usage) = await RunFrontAsync(prompt, state, cancellationToken);
+            return ParseFrontReply(text, usage);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            InvalidateFrontSession();
+            DiagnosticLog?.Invoke(
+                $"窓口の継続セッションでエラーのため、この回は単発セッションで応答します: {ex.Message}");
+            var (text, usage) = await RunOnceAsync(
+                "front-chat", "FrontDesk", FrontInstructions, prompt, cancellationToken,
+                _settings.ResolvedReasoningEffortFront);
+            return ParseFrontReply(text, usage);
+        }
+    }
+
+    /// <summary>
+    /// 窓口の応答を返答文として整える。作用系はツール呼び出しで処理されるため、
+    /// ここではテキストをそのまま使う。旧形式の JSON（reply フィールド持ち）が
+    /// 返ってきた場合だけ、その reply を取り出して互換を保つ。
+    /// </summary>
+    private static FrontDeskReply ParseFrontReply(string text, TokenUsage usage)
+    {
+        var trimmed = (text ?? string.Empty).Trim();
+        var dto = ParseJson<FrontReplyDto>(trimmed);
+        if (dto is not null && !string.IsNullOrWhiteSpace(dto.Reply))
+        {
+            return new FrontDeskReply(dto.Reply.Trim(), usage);
+        }
+        return new FrontDeskReply(trimmed, usage);
     }
 
     /// <summary>
@@ -671,6 +924,11 @@ public sealed class MafAgentRunner : IAgentRunner
             ? "（まだサイクルなし）"
             : $"サイクル #{lastReport.CycleNumber}: 短期ゴール『{lastReport.ShortTermGoalTitle}』" +
               $"（結果: {lastReport.Outcome}／検証: {(lastReport.VerificationPassed ? "合格" : "不合格")}）";
+        // 上司役の指示（窓口チャット経由で状態に記録されたもの）は提案の判断材料にする
+        var supervisorInstructionsSection = state.SupervisorInstructions.Count == 0
+            ? "（なし）"
+            : string.Join("\n", state.SupervisorInstructions.TakeLast(5).Select(i =>
+                $"- {i.Text}（{i.RecordedAt:yyyy/MM/dd HH:mm}）"));
         var body = $"""
             現在の状態:
             - 長期ゴール: 『{state.CurrentGoal?.Title}』（v{state.CurrentGoal?.Version}）
@@ -685,6 +943,8 @@ public sealed class MafAgentRunner : IAgentRunner
             {(backlog.Count == 0 ? "（なし）" : string.Join("\n", backlog))}
             - 教訓メモ:
             {(state.Lessons.Count == 0 ? "（なし）" : string.Join("\n", state.Lessons.Select(l => $"- {l}")))}
+            - 上司役からの指示（直近。提案ではこれを優先すること）:
+            {supervisorInstructionsSection}
             - 利用可能なスキル:
             {skillCatalog}
 
@@ -810,6 +1070,34 @@ public sealed class MafAgentRunner : IAgentRunner
             InvalidatePlannerSession();
             DiagnosticLog?.Invoke(
                 $"サイクル結果のプランナーへの報告に失敗したため、この回の文脈蓄積はスキップします: {ex.Message}");
+            return TokenUsage.Zero;
+        }
+    }
+
+    public async Task<TokenUsage> ReportSupervisorInstructionAsync(
+        AgentState state, SupervisorInstruction instruction, CancellationToken cancellationToken)
+    {
+        // 上司役の指示をプランナーへ投入し、以後の提案・評価の文脈に蓄積させる
+        // （サイクル結果報告と同じ流儀）。指示の正本は状態ストア側にあり、
+        // 投入に失敗してもサイクルやチャットは止めない。
+        var prompt = $"""
+            【上司指示】
+            上司役から次の指示がありました。今後の提案・評価ではこの指示を優先してください。
+            - 指示: {instruction.Text}
+            - 受け取り経路: {instruction.Source}（{instruction.RecordedAt:yyyy/MM/dd HH:mm}）
+            この伝達は記録のみです。返答は短い受領のみで構いません。
+            """;
+        try
+        {
+            var (_, usage) = await RunPlannerAsync(
+                "supervisor-instruction", prompt, state, cancellationToken);
+            return usage;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            InvalidatePlannerSession();
+            DiagnosticLog?.Invoke(
+                $"上司指示のプランナーへの投入に失敗したため、この回の文脈蓄積はスキップします: {ex.Message}");
             return TokenUsage.Zero;
         }
     }
@@ -1062,6 +1350,61 @@ public sealed class MafAgentRunner : IAgentRunner
         【報告: サイクル結果】
         これは次の判断材料として文脈に蓄積するための報告です。JSONは返さず、短く受領だけを
         返してください。成果物の実物確認が必要なら、このターンで file_read を使って構いません。
+
+        【上司指示】
+        上司役からの指示の伝達です。JSONは返さず、短く受領だけを返してください。
+        指示の内容は以降の提案・評価に優先して反映してください（指示の正本は状態ストア側に
+        記録されています）。
+        """;
+
+    /// <summary>
+    /// 窓口（継続セッション）の指示。人格（上司役との会話専任・窓口に徹する）と、
+    /// 枠組みツールの使い方を定義する。状態への作用はすべてツール呼び出し経由で、
+    /// 作用はブリッジがエンジン／状態ストアを通して適用し、介入履歴に残る。
+    /// </summary>
+    private const string FrontInstructions = """
+        あなたは自律エージェントの「窓口」担当です。上司役（Namiki）との会話の窓口として、
+        現在の状況を分かりやすく伝え、上司役の指示や判断を受け取る役割です。
+        あなた自身は計画を立てたり作業を実行したりしません。内部には計画担当（プランナー）、
+        実行担当（ワーカー）、検証担当がいます。あなたはその窓口に徹し、内部の役割分担を
+        説明に使って構いません。
+
+        応答の作法:
+        - 結論から、平易な言葉で、長くなりすぎないように答えてください。専門用語はかみ砕いてください。
+        - 毎ターン渡される【現在の状態】スナップショットを根拠に答えてください。スナップショットに
+          無いことは推測で断定せず、分からないと伝えてください。
+        - 進捗、次にやること、止まっている理由、トークン消費など状態に関する質問には、
+          スナップショットの事実や数値を使って具体的に答えてください。
+        - 返答はプレーンテキストで返してください（JSONにしないでください）。
+
+        枠組みへの作用は、必ずツール呼び出しで行ってください。あなたが直接状態を
+        書き換えることはできません。使えるツールは次のとおりです。
+        - get_status: 最新の状態スナップショットを取り直す（読み取り専用）。
+        - inject_directive: 上司役が作業の進め方について指示を出した場合（例: 「Excel の
+          要約を優先して」「◯◯は後回しでよい」）に、その指示を要約して差し込む。
+          指示は状態ストアへ記録され、プランナーが後の提案で参照する。
+        - cancel_current_activity: 上司役が今の作業の中止を求めた場合に、実行中の
+          サイクル／短期ゴールを中止する。中止理由を引数に渡すこと。
+        - pause_framework／resume_framework: 上司役が一時停止／再開を求めた場合に使う。
+        - respond_attention: 【現在の状態】に確認待ちがある場合に、上司役の発話がその
+          確認への応答（承認／方向修正／やり直し／ゴール更新）と明確に解釈できるときだけ
+          呼ぶ。action は approve／redirect／retry／update_goal。方向修正の場合は
+          note に修正内容を入れること。少しでも曖昧な場合はツールを呼ばず、返答文で
+          「承認／方向修正／やり直し／ゴール更新のどれで応答しますか」と聞き返してください。
+          update_goal は、確認事項に長期ゴールの変更提案が含まれている場合にだけ使えます。
+
+        ツールを呼んだ場合は、ツール結果を踏まえて、上司役へ何をしたかを返答文で
+        宣言してください（例: 「指示を記録しました」「中止を開始しました」）。
+        ツール結果が「適用されなかった」趣旨の場合は、その理由をそのまま伝えてください。
+        """;
+
+    /// <summary>窓口の文脈圧縮（要約戦略）で使う要約プロンプト。決定事項の正本は状態ストア側にある前提で、会話の継続に必要な意図と経緯を残す。</summary>
+    private const string FrontSummarizationPrompt = """
+        これまでの窓口エージェントと上司役の会話履歴を、今後の会話に必要な情報が失われないよう
+        要約してください。上司役の指示・決定・好み、未解決の質問や確認事項、窓口が約束した
+        申し送りは具体的に残してください。決定事項や指示の正本は状態ストア側に記録されている
+        ため、ここでは会話の流れと上司役の意図が分かる形で、事実関係を保って簡潔にまとめて
+        ください。冗長な逐語の再掲は避けてください。
         """;
 
     /// <summary>文脈圧縮（要約戦略）で使う要約プロンプト。計画判断に必要な事実を落とさないよう指示する。</summary>
@@ -1232,6 +1575,15 @@ public sealed class MafAgentRunner : IAgentRunner
         public string StepId { get; set; } = string.Empty;
         public string Status { get; set; } = string.Empty;
         public string Rationale { get; set; } = string.Empty;
+    }
+
+    /// <summary>窓口の応答（返答文＋確認応答の解釈＋上司指示の要約）。</summary>
+    private sealed class FrontReplyDto
+    {
+        public string Reply { get; set; } = string.Empty;
+        public string? ResponseAction { get; set; }
+        public string? ResponseNote { get; set; }
+        public string? Instruction { get; set; }
     }
 
     private sealed class ExecutionDto

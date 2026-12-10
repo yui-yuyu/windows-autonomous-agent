@@ -285,4 +285,167 @@ public sealed class DummyAgentRunner : IAgentRunner
             Usage: TokenUsage.Zero);
         return Task.FromResult(result);
     }
+
+    /// <summary>
+    /// 窓口の関数ツールの作用先（枠組みへのブリッジ）。アプリ側がエンジン生成後に
+    /// 設定する。設定されている場合、ダミー窓口の作用系は本物の窓口と同じく
+    /// ブリッジ（ツール相当）経由でエンジンへ作用する。未設定の場合は解釈結果を
+    /// FrontDeskReply の予備フィールドで返すフォールバックになる。
+    /// </summary>
+    public IFrontDeskActions? FrontDeskActions { get; set; }
+
+    /// <summary>
+    /// 窓口チャット（Phase C）のダミー応答。Azure 未設定でもチャット欄を試せるよう、
+    /// 状態に基づく定型文で現況を答える。確認応答の解釈は決定的なキーワード判定で行う
+    /// （確認待ちがある場合のみ）: 「やり直し／もう一度」→ Retry、「ゴール更新」を含む
+    /// → UpdateGoal、「方向修正」で始まる → Redirect（残りをメモにする）、
+    /// 「承認」を含む／「そのまま進めて」→ Approve。どれにも当たらなければ応答としては
+    /// 解釈しない（曖昧な発話ではエンジンへ渡らない）。
+    /// 指示の記録は「指示:／指示：」で始まるか「優先して」を含む発話を対象にする。
+    /// ブリッジが設定されている場合は、中止（「中止／止めて」）・一時停止・再開も
+    /// ブリッジ経由で作用させる。
+    /// </summary>
+    public async Task<FrontDeskReply> ChatWithFrontDeskAsync(
+        AgentState state, string userMessage, CyclePhase currentPhase,
+        CancellationToken cancellationToken)
+    {
+        var text = userMessage.Trim();
+        var pending = state.PendingAttentionCycleNumber is { } cycle
+            ? state.Reports.FirstOrDefault(r => r.CycleNumber == cycle)
+            : null;
+
+        SupervisorResponseKind? action = null;
+        string? note = null;
+        if (pending is not null)
+        {
+            if (text.Contains("やり直し") || text.Contains("もう一度"))
+            {
+                action = SupervisorResponseKind.Retry;
+            }
+            else if (text.Contains("ゴール更新") || text.Contains("ゴールを更新"))
+            {
+                action = SupervisorResponseKind.UpdateGoal;
+            }
+            else if (text.StartsWith("方向修正"))
+            {
+                action = SupervisorResponseKind.Redirect;
+                note = text["方向修正".Length..].Trim(' ', '　', ':', '：');
+            }
+            else if (text.Contains("承認") || text.Contains("そのまま進めて")
+                     || text.Equals("OK", StringComparison.OrdinalIgnoreCase))
+            {
+                action = SupervisorResponseKind.Approve;
+            }
+        }
+
+        string? instruction = null;
+        if (action is null
+            && (text.StartsWith("指示:") || text.StartsWith("指示：") || text.Contains("優先して")))
+        {
+            instruction = text;
+        }
+
+        // ブリッジがある場合は、作用系を本物の窓口と同じ経路（ツール相当）で適用する
+        if (FrontDeskActions is { } bridge)
+        {
+            string? toolResult = null;
+            if (action is { } kind)
+            {
+                var actionKey = kind switch
+                {
+                    SupervisorResponseKind.Approve => "approve",
+                    SupervisorResponseKind.Redirect => "redirect",
+                    SupervisorResponseKind.Retry => "retry",
+                    SupervisorResponseKind.UpdateGoal => "update_goal",
+                    _ => "approve",
+                };
+                toolResult = await bridge.RespondAttentionAsync(actionKey, note, cancellationToken);
+            }
+            else if (instruction is not null)
+            {
+                toolResult = await bridge.InjectDirectiveAsync(instruction, cancellationToken);
+            }
+            else if (text.Contains("中止") || text.Contains("止めて"))
+            {
+                toolResult = await bridge.CancelCurrentActivityAsync(
+                    "上司指示による中止（窓口チャット）", cancellationToken);
+            }
+            else if (text.Contains("一時停止"))
+            {
+                toolResult = await bridge.PauseFrameworkAsync(cancellationToken);
+            }
+            else if (text.Contains("再開"))
+            {
+                toolResult = await bridge.ResumeFrameworkAsync(cancellationToken);
+            }
+
+            if (toolResult is not null)
+            {
+                // 応答を適用した直後は確認待ちが解けているため、サマリー側の確認待ち表示は落とす
+                var summary = BuildDummyFrontReply(
+                    state, currentPhase, action is not null ? null : pending, null, null);
+                return new FrontDeskReply($"（ダミー窓口）{toolResult}\n{summary}", TokenUsage.Zero);
+            }
+            return new FrontDeskReply(
+                BuildDummyFrontReply(state, currentPhase, pending, null, null), TokenUsage.Zero);
+        }
+
+        var reply = BuildDummyFrontReply(state, currentPhase, pending, action, instruction);
+        return new FrontDeskReply(reply, TokenUsage.Zero, action, note, instruction);
+    }
+
+    /// <summary>ダミー窓口の定型応答文を組み立てる（現況サマリー＋解釈結果の宣言）。</summary>
+    private static string BuildDummyFrontReply(
+        AgentState state, CyclePhase phase, CycleReport? pending,
+        SupervisorResponseKind? action, string? instruction)
+    {
+        var lines = new List<string>();
+        if (action is { } applied)
+        {
+            var label = applied switch
+            {
+                SupervisorResponseKind.Approve => "承認",
+                SupervisorResponseKind.Redirect => "方向修正",
+                SupervisorResponseKind.Retry => "やり直し",
+                SupervisorResponseKind.UpdateGoal => "ゴール更新",
+                _ => applied.ToString(),
+            };
+            lines.Add($"（ダミー窓口）確認待ちへの応答「{label}」として受け付けました。");
+        }
+        else if (instruction is not null)
+        {
+            lines.Add("（ダミー窓口）指示として記録しました。プランナーが今後の提案で参照します。");
+        }
+
+        var goal = state.CurrentGoal;
+        lines.Add(goal is null
+            ? "長期ゴールはまだ設定されていません。"
+            : $"長期ゴールは『{goal.Title}』（v{goal.Version}／{goal.Status}）です。");
+        if (state.Roadmap is { } roadmap)
+        {
+            lines.Add($"ロードマップはステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
+                      (roadmap.CurrentStep is { } current
+                          ? $"、現在はステップ{current.Order}『{current.Title}』です。"
+                          : "しています。"));
+        }
+        lines.Add($"完了サイクルは {state.CycleCount} 件、現在のフェーズは {phase} です。" +
+                  $"累計トークンは合計 {state.TotalTokens:N0} です。");
+        if (pending is not null && action is null)
+        {
+            lines.Add($"サイクル #{pending.CycleNumber} の報告が確認待ちです。" +
+                      "「承認」「方向修正: 内容」「やり直し」「ゴール更新」のいずれかで応答できます。");
+        }
+        else if (pending is null)
+        {
+            lines.Add("現在、確認待ちの事項はありません。");
+        }
+        return string.Join("\n", lines);
+    }
+
+    public Task<TokenUsage> ReportSupervisorInstructionAsync(
+        AgentState state, SupervisorInstruction instruction, CancellationToken cancellationToken)
+    {
+        // ダミーは継続文脈を持たないため、プランナーへの投入は行わない（状態には記録済み）
+        return Task.FromResult(TokenUsage.Zero);
+    }
 }

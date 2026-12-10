@@ -34,5 +34,20 @@ public sealed class AgentState
     public string? PendingRetryGoalId { get; set; }
     /// <summary>前回の検証結果や教訓などの自由メモ。</summary>
     public List<string> Lessons { get; set; } = new();
+    /// <summary>
+    /// 窓口チャットの会話履歴。再起動後も画面に残るよう状態に保存する。
+    /// 件数上限つき（FrontDeskService が古いものから落とす）。旧 state.json では空。
+    /// </summary>
+    public List<ChatMessageRecord> ChatHistory { get; set; } = new();
+    /// <summary>
+    /// 上司役の自由文の指示（窓口チャット経由で記録）。プランナーが提案時に参照する。
+    /// 旧 state.json では空。
+    /// </summary>
+    public List<SupervisorInstruction> SupervisorInstructions { get; set; } = new();
+    /// <summary>
+    /// 上司の介入履歴（窓口のツール呼び出し：指示の差し込み・中止・一時停止/再開・確認応答）。
+    /// 報告とゴールツリーで「上司の介入」として表示する。旧 state.json では空。
+    /// </summary>
+    public List<SupervisorIntervention> Interventions { get; set; } = new();
     public DateTimeOffset LastUpdatedAt { get; set; } = DateTimeOffset.Now;
 }

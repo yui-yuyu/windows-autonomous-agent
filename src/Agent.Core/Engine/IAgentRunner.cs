@@ -134,6 +134,20 @@ public sealed record RoadmapEvaluationResult(
     string? RevisionNote = null);
 
 /// <summary>
+/// 窓口エージェント（Phase C）の応答。表示する返答文と、解釈結果を分けて持つ。
+/// 状態への作用（確認応答・上司指示・中止など）は、窓口セッションの関数ツール
+/// （IFrontDeskActions ブリッジ）経由で行われるため、通常このレコードで運ぶのは
+/// 返答文とトークン使用量だけになる。ResponseAction／SupervisorInstruction は、
+/// ツールブリッジを持たない実装（Dummy のフォールバック）のための予備フィールド。
+/// </summary>
+public sealed record FrontDeskReply(
+    string Text,
+    TokenUsage Usage,
+    SupervisorResponseKind? ResponseAction = null,
+    string? ResponseNote = null,
+    string? SupervisorInstruction = null);
+
+/// <summary>
 /// LLM／エージェント実行の境界。次段階で Microsoft Agent Framework 実装に差し替える。
 /// 検証は実行と分離した呼び出しにし、基準の事後緩和を構造的に防ぐ。
 /// </summary>
@@ -198,4 +212,23 @@ public interface IAgentRunner
     /// </summary>
     Task<EscalationSummaryResult> SummarizeEscalationAsync(
         ShortTermGoal goal, IReadOnlyList<CycleAttempt> attempts, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 窓口エージェント（Phase C）と1ターン会話する。呼び出し側（FrontDeskService）が
+    /// 状態スナップショットの材料として AgentState と現在のフェーズを渡し、窓口は
+    /// それを根拠に現況へ答える。状態への作用は窓口セッションの関数ツール
+    /// （IFrontDeskActions ブリッジ）経由でのみ行い、エンジン／状態ストアを通る。
+    /// </summary>
+    Task<FrontDeskReply> ChatWithFrontDeskAsync(
+        AgentState state, string userMessage, CyclePhase currentPhase,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 上司役の自由文の指示をプランナーへ投入し、文脈へ蓄積させる
+    /// （サイクル結果報告と同じ流儀）。指示の正本は状態ストア側
+    /// （AgentState.SupervisorInstructions）にあり、継続文脈を持たない実装では
+    /// 何もせず TokenUsage.Zero を返してよい。戻り値は消費トークン量。
+    /// </summary>
+    Task<TokenUsage> ReportSupervisorInstructionAsync(
+        AgentState state, SupervisorInstruction instruction, CancellationToken cancellationToken);
 }

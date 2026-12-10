@@ -48,6 +48,11 @@ public sealed class CycleReport
     public string? ProposedGoalDescription { get; set; }
     /// <summary>上司役の応答履歴（確認型事項への回答）。</summary>
     public List<SupervisorResponseRecord> SupervisorResponses { get; set; } = new();
+    /// <summary>
+    /// このサイクルに対する上司の介入の記録（窓口の中止など）。なければ null。
+    /// 中止されたサイクルでは中止理由が入る。
+    /// </summary>
+    public string? InterventionNote { get; set; }
     /// <summary>上司役の確認が必要な理由（確認型事項）。なければ null＝報告のみで進行可。</summary>
     public string? EscalationReason { get; set; }
     /// <summary>自己完結で閉じた場合に「相談しなかった理由」を1行残す。</summary>

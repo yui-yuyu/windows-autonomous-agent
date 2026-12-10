@@ -38,12 +38,21 @@ public sealed class GoalCycleEngine
     private readonly IAgentRunner _runner;
     private readonly AgentState _state;
     private readonly int _maxVerificationRetries;
+    private readonly object _instructionLock = new();
 
     // ライブ更新用の実行中コンテキスト（サイクルは同時に1つだけ走る前提）
     private int _activeCycleNumber;
     private int _activeAttemptNumber;
     private string? _activeGoalTitle;
     private TokenUsage _liveUsage = TokenUsage.Zero;
+
+    // 窓口からの協調的キャンセル用: 実行中サイクルへのリンク CTS と中止理由、
+    // 中止報告を組み立てるための実行中コンテキスト
+    private CancellationTokenSource? _activeCycleCts;
+    private string? _supervisorCancelReason;
+    private DateTimeOffset _activeCycleStartedAt;
+    private List<CycleAttempt> _activeAttempts = new();
+    private TokenUsage _activeAttemptsUsage = TokenUsage.Zero;
 
     public GoalCycleEngine(IAgentRunner runner, AgentState state, int maxVerificationRetries = 2)
     {
@@ -101,6 +110,9 @@ public sealed class GoalCycleEngine
     public void Pause() => IsPaused = true;
     public void Resume() => IsPaused = false;
 
+    /// <summary>診断メッセージを Log イベントへ流す（FrontDeskService 等の周辺コンポーネント用）。</summary>
+    public void LogForDiagnostics(string message) => Log?.Invoke(message);
+
     /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
     private static void SafeInvoke(Action action)
     {
@@ -133,8 +145,33 @@ public sealed class GoalCycleEngine
             new TokenUsageProgressInfo(_activeCycleNumber, totals)));
     }
 
-    /// <summary>1サイクルを実行し、サイクル報告を返す。確認待ち中は実行できない。</summary>
+    /// <summary>
+    /// 1サイクルを実行し、サイクル報告を返す。確認待ち中は実行できない。
+    /// 窓口からの協調的キャンセル（CancelCurrentActivity）を受けた場合は例外ではなく、
+    /// 中止の理由と介入の記録を残した報告を返す。外側からのキャンセル（アプリ停止）は
+    /// 従来どおり OperationCanceledException として伝播する。
+    /// </summary>
     public async Task<CycleReport> RunOneCycleAsync(CancellationToken cancellationToken = default)
+    {
+        using var cycleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _activeCycleCts = cycleCts;
+        try
+        {
+            return await RunOneCycleCoreAsync(cycleCts.Token);
+        }
+        catch (OperationCanceledException) when (
+            _supervisorCancelReason is not null && !cancellationToken.IsCancellationRequested)
+        {
+            return BuildSupervisorCancelledReport(_supervisorCancelReason);
+        }
+        finally
+        {
+            _activeCycleCts = null;
+            _supervisorCancelReason = null;
+        }
+    }
+
+    private async Task<CycleReport> RunOneCycleCoreAsync(CancellationToken cancellationToken)
     {
         if (IsAwaitingSupervisorResponse)
         {
@@ -154,6 +191,9 @@ public sealed class GoalCycleEngine
         _activeAttemptNumber = 0;
         _activeGoalTitle = null;
         _liveUsage = TokenUsage.Zero;
+        _activeCycleStartedAt = startedAt;
+        _activeAttempts = new List<CycleAttempt>();
+        _activeAttemptsUsage = TokenUsage.Zero;
 
         // 1. 現状把握
         SetPhase(CyclePhase.Assessing);
@@ -258,6 +298,7 @@ public sealed class GoalCycleEngine
         // 検証基準はリトライを通じて固定したまま（事後に緩めない）。実行自体の例外は
         // 従来どおり呼び出し側へ伝播させ、リトライ対象にしない。
         var attempts = new List<CycleAttempt>();
+        _activeAttempts = attempts;
         var attemptsUsage = TokenUsage.Zero;
         ExecutionResult execution = null!;
         VerificationResult verification = null!;
@@ -280,6 +321,7 @@ public sealed class GoalCycleEngine
 
             var attemptUsage = execution.Usage.Add(verification.Usage).Normalized();
             attemptsUsage = attemptsUsage.Add(attemptUsage);
+            _activeAttemptsUsage = attemptsUsage;
             attempts.Add(new CycleAttempt
             {
                 AttemptNumber = attemptNo,
@@ -321,6 +363,7 @@ public sealed class GoalCycleEngine
                 escalationSummary = await _runner.SummarizeEscalationAsync(
                     goal, attempts, cancellationToken);
                 attemptsUsage = attemptsUsage.Add(escalationSummary.Usage);
+                _activeAttemptsUsage = attemptsUsage;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -911,6 +954,136 @@ public sealed class GoalCycleEngine
     /// <summary>確認事項の経過欄向けに、1項目を短く丸める（全文は試行履歴側に残る）。</summary>
     private static string TruncateForEscalation(string text) =>
         text.Length <= 120 ? text : text[..120] + "…";
+
+    /// <summary>状態に保持する介入履歴の上限件数（古いものから落とす）。</summary>
+    public const int MaxInterventions = 100;
+
+    /// <summary>
+    /// 上司の介入を状態ストアへ記録する（窓口のツール呼び出しから呼ばれる）。
+    /// 報告・ゴールツリーで「上司の介入」として見えるようにするための履歴で、
+    /// 窓口セッションを初期化しても失われない。
+    /// </summary>
+    public SupervisorIntervention RecordIntervention(SupervisorInterventionKind kind, string detail)
+    {
+        var record = new SupervisorIntervention
+        {
+            Kind = kind,
+            Detail = detail.Trim(),
+            OccurredAt = DateTimeOffset.Now,
+        };
+        lock (_instructionLock)
+        {
+            _state.Interventions.Add(record);
+            while (_state.Interventions.Count > MaxInterventions)
+            {
+                _state.Interventions.RemoveAt(0);
+            }
+            _state.LastUpdatedAt = DateTimeOffset.Now;
+        }
+        Log?.Invoke($"上司の介入を記録しました（{kind}）: {record.Detail}");
+        return record;
+    }
+
+    /// <summary>
+    /// 実行中のサイクル／短期ゴールを協調的に中止する（窓口の cancel_current_activity 用）。
+    /// 実行中のサイクルがあれば中止理由を残してキャンセルし true を返す。
+    /// 中止されたサイクルは例外ではなく、中止と介入を記録した報告として返る。
+    /// 実行中でなければ何もせず false を返す。
+    /// </summary>
+    public bool CancelCurrentActivity(string reason)
+    {
+        var cts = _activeCycleCts;
+        if (cts is null || cts.IsCancellationRequested)
+        {
+            return false;
+        }
+        _supervisorCancelReason = string.IsNullOrWhiteSpace(reason)
+            ? "上司指示による中止"
+            : reason.Trim();
+        Log?.Invoke($"上司の介入により実行中のサイクル #{_activeCycleNumber} を中止します: {_supervisorCancelReason}");
+        cts.Cancel();
+        return true;
+    }
+
+    /// <summary>上司の介入で中止されたサイクルの報告を組み立て、状態へ反映する。</summary>
+    private CycleReport BuildSupervisorCancelledReport(string reason)
+    {
+        var cycleNumber = Math.Max(1, _activeCycleNumber);
+        var goal = _state.ShortTermGoals.LastOrDefault(g =>
+            g.Status is ShortTermGoalStatus.Running or ShortTermGoalStatus.Verifying
+                or ShortTermGoalStatus.Proposed);
+        if (goal is not null)
+        {
+            goal.Status = ShortTermGoalStatus.Cancelled;
+            goal.CompletedAt = DateTimeOffset.Now;
+            goal.ResultSummary = $"上司の介入により中止: {reason}";
+        }
+
+        var usage = _activeAttemptsUsage.Normalized();
+        var report = new CycleReport
+        {
+            CycleNumber = cycleNumber,
+            StartedAt = _activeCycleStartedAt == default ? DateTimeOffset.Now : _activeCycleStartedAt,
+            FinishedAt = DateTimeOffset.Now,
+            ShortTermGoalTitle = goal?.Title ?? _activeGoalTitle ?? "（短期ゴール決定前）",
+            ShortTermGoalId = goal?.Id,
+            Outcome = ShortTermGoalStatus.Cancelled,
+            CompletedSummary = "上司の介入により、このサイクルは中止されました。",
+            VerificationPassed = false,
+            VerificationNotes = "中止のため検証は完了していません。",
+            Attempts = new List<CycleAttempt>(_activeAttempts),
+            ProgressNote = "上司の介入で中止しました。次サイクルで改めて計画します。",
+            InterventionNote = $"上司の介入により中止: {reason}",
+            InputTokens = usage.InputTokens,
+            OutputTokens = usage.OutputTokens,
+            TotalTokens = usage.TotalTokens,
+            CachedReadTokens = usage.CachedReadTokens,
+            CacheWriteTokens = usage.CacheWriteTokens,
+        };
+
+        _state.Reports.Add(report);
+        _state.CycleCount = cycleNumber;
+        _state.TotalInputTokens += usage.InputTokens;
+        _state.TotalOutputTokens += usage.OutputTokens;
+        _state.TotalTokens += usage.TotalTokens;
+        _state.TotalCachedReadTokens += usage.CachedReadTokens;
+        _state.TotalCacheWriteTokens += usage.CacheWriteTokens;
+        _state.LastUpdatedAt = DateTimeOffset.Now;
+        SetPhase(CyclePhase.Completed);
+        Log?.Invoke($"[cycle {cycleNumber}] 上司の介入により中止されました: {reason}");
+        SafeInvoke(() => ReportProduced?.Invoke(report));
+        return report;
+    }
+
+    /// <summary>状態に保持する上司指示の上限件数（古いものから落とす）。</summary>
+    public const int MaxSupervisorInstructions = 50;
+
+    /// <summary>
+    /// 上司役の自由文の指示を状態ストアへ記録する（窓口チャット経由）。
+    /// 決定事項は文脈だけでなく状態に残すという §13 の原則に基づく。
+    /// 記録した指示はプランナーが提案時に参照する（継続セッションへの投入は
+    /// 窓口ツールブリッジがランナー経由で行う）。
+    /// </summary>
+    public SupervisorInstruction RecordSupervisorInstruction(string text, string source)
+    {
+        var instruction = new SupervisorInstruction
+        {
+            Text = text.Trim(),
+            RecordedAt = DateTimeOffset.Now,
+            Source = source,
+        };
+        lock (_instructionLock)
+        {
+            _state.SupervisorInstructions.Add(instruction);
+            while (_state.SupervisorInstructions.Count > MaxSupervisorInstructions)
+            {
+                _state.SupervisorInstructions.RemoveAt(0);
+            }
+            _state.LastUpdatedAt = DateTimeOffset.Now;
+        }
+        Log?.Invoke($"上司役の指示を記録しました（{source}）: {instruction.Text}");
+        return instruction;
+    }
 
     /// <summary>
     /// 確認待ちの報告へ上司役の応答を記録し、確認待ちを解除する。

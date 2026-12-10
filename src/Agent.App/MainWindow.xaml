@@ -75,6 +75,36 @@
             </Grid>
             </TabItem>
 
+            <TabItem Header="窓口チャット">
+                <Grid Margin="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <ListBox Grid.Row="0" x:Name="ChatList" Margin="0,0,0,8"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,2" />
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+
+                    <Grid Grid.Row="1">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="90" />
+                        </Grid.ColumnDefinitions>
+                        <TextBox Grid.Column="0" x:Name="ChatInputBox" Margin="0,0,8,0"
+                                 KeyDown="ChatInputBox_KeyDown"
+                                 ToolTip="窓口エージェントへの発話（Enterで送信）。状況の質問、確認待ちへの応答、上司指示ができます" />
+                        <Button Grid.Column="1" x:Name="ChatSendButton" Content="送信"
+                                Click="ChatSendButton_Click" />
+                    </Grid>
+                </Grid>
+            </TabItem>
+
             <TabItem Header="ゴールツリー">
                 <Grid Margin="4">
                     <Grid.ColumnDefinitions>

@@ -9,6 +9,8 @@ public enum ShortTermGoalStatus
     Completed,
     Failed,
     Escalated,
+    /// <summary>上司の介入（窓口の cancel_current_activity）で中止された。</summary>
+    Cancelled,
 }
 
 /// <summary>

@@ -24,6 +24,10 @@ public enum CyclePhase
 /// 推奨案を添えた「提案形式」で確認待ちにする。
 /// 確認型事項（リトライ上限後も検証不合格・長期ゴール変更提案など）が出たサイクルでは
 /// 確認待ちで停止し、上司役の応答（承認／方向修正／やり直し／ゴール更新）があるまで次へ進まない。
+/// ロードマップ: 長期ゴールが有効でロードマップが無い場合はサイクル開始前に生成し、
+/// 短期ゴールはロードマップのステップに紐づけて切り出す。振り返りではステップ状態を
+/// 評価・更新し、全ステップ完了かつ完了条件を満たせば長期ゴールを達成（Achieved）と
+/// して完了報告を出し、連続実行を止める。
 /// </summary>
 public sealed class GoalCycleEngine
 {
@@ -74,6 +78,10 @@ public sealed class GoalCycleEngine
             throw new InvalidOperationException(
                 $"サイクル {_state.PendingAttentionCycleNumber} の報告が確認待ちです。上司役の応答があるまで次サイクルへ進めません。");
         }
+        if (_state.CurrentGoal?.Status == LongTermGoalStatus.Achieved)
+        {
+            throw new InvalidOperationException("長期ゴールは達成済みです。これ以上サイクルは実行しません。");
+        }
 
         var startedAt = DateTimeOffset.Now;
         var cycleNumber = _state.CycleCount + 1;
@@ -82,6 +90,11 @@ public sealed class GoalCycleEngine
         Phase = CyclePhase.Assessing;
         Log?.Invoke($"[cycle {cycleNumber}] 現状把握: 長期ゴール v{_state.CurrentGoal?.Version} " +
                     $"『{_state.CurrentGoal?.Title}』 / バックログ {_state.Backlog.Count(i => i.Status == BacklogItemStatus.Pending)} 件");
+
+        // 1.5 ロードマップの用意: 長期ゴールが有効でロードマップが無い（または陳腐化した）
+        // 場合は、短期ゴールを切り出す前に生成する。既存の進行中ゴールでも、ここで
+        // 初めて生成される（旧 state.json からの移行もこの経路で吸収する）。
+        var roadmapUsage = await EnsureRoadmapAsync(cycleNumber, cancellationToken);
 
         ShortTermGoal goal;
         ProposalsResult? proposalsResult = null;
@@ -98,6 +111,7 @@ public sealed class GoalCycleEngine
             goal.ResultSummary = string.Empty;
             goal.Evidence = new List<string>();
             goal.VerificationNotes = string.Empty;
+            MarkStepInProgress(goal);
             Log?.Invoke($"[cycle {cycleNumber}] やり直し: 短期ゴール『{goal.Title}』を再実行（検証基準は固定のまま）");
         }
         else
@@ -122,7 +136,8 @@ public sealed class GoalCycleEngine
                 });
             }
 
-            // 検証基準は実行前に固定する
+            // 検証基準は実行前に固定する。ロードマップがある場合は、候補が示した
+            // ステップリンクを検証し、無ければ現在のステップへ紐づける。
             goal = new ShortTermGoal
             {
                 Title = chosen.Title,
@@ -131,11 +146,16 @@ public sealed class GoalCycleEngine
                 Criteria = chosen.Criteria.ToList(),
                 BudgetSteps = chosen.BudgetSteps,
                 SkillName = chosen.SkillName,
+                RoadmapStepId = ResolveStepLink(chosen.RoadmapStepId),
                 Status = ShortTermGoalStatus.Running,
                 StartedAt = DateTimeOffset.Now,
             };
             _state.ShortTermGoals.Add(goal);
-            Log?.Invoke($"[cycle {cycleNumber}] 短期ゴール決定: 『{goal.Title}』 検証基準 {goal.Criteria.Count} 件を固定");
+            MarkStepInProgress(goal);
+            Log?.Invoke($"[cycle {cycleNumber}] 短期ゴール決定: 『{goal.Title}』 検証基準 {goal.Criteria.Count} 件を固定" +
+                        (goal.RoadmapStepId is not null
+                            ? $" / ロードマップ: ステップ『{ResolveStepTitle(goal.RoadmapStepId)}』を前進させる"
+                            : string.Empty));
         }
 
         // 3. 実行 → 4. 自己検証（検証フィードバックループ）
@@ -218,18 +238,11 @@ public sealed class GoalCycleEngine
         _state.CycleCount = cycleNumber;
         _state.LastUpdatedAt = DateTimeOffset.Now;
 
-        // トークン消費: サイクル合計（全試行＋推奨案生成を含む）を報告へ、累計を状態へ積む
+        // トークン消費: サイクル合計（提案＋全試行＋推奨案生成＋ロードマップ生成）を
+        // 報告へ、累計を状態へ積む。ロードマップ評価の分は評価後に加算し直すため、
+        // 状態への累計反映とログ出力は報告の確定後（評価の後）に行う。
         var cycleUsage = (proposalsResult?.Usage ?? TokenUsage.Zero)
-            .Add(attemptsUsage).Normalized();
-        _state.TotalInputTokens += cycleUsage.InputTokens;
-        _state.TotalOutputTokens += cycleUsage.OutputTokens;
-        _state.TotalTokens += cycleUsage.TotalTokens;
-        _state.TotalCachedReadTokens += cycleUsage.CachedReadTokens;
-        _state.TotalCacheWriteTokens += cycleUsage.CacheWriteTokens;
-        Log?.Invoke($"[cycle {cycleNumber}] トークン消費: 入力 {cycleUsage.InputTokens}" +
-                    $"（読 {cycleUsage.CachedReadTokens}／書 {cycleUsage.CacheWriteTokens}） / " +
-                    $"出力 {cycleUsage.OutputTokens} / 合計 {cycleUsage.TotalTokens}" +
-                    $"（累計 {_state.TotalTokens}）");
+            .Add(attemptsUsage).Add(roadmapUsage).Normalized();
 
         // 確認型事項の判定: リトライ上限まで行っても検証不合格、または長期ゴールの
         // 変更提案がある場合は上司役の確認が要る。検証不合格の場合は「方針を教えて」
@@ -266,6 +279,8 @@ public sealed class GoalCycleEngine
             VerificationNotes = verification.Notes,
             Attempts = attempts,
             ProgressNote = $"長期ゴール『{_state.CurrentGoal?.Title}』へ1サイクル前進（通算 {cycleNumber} サイクル）。",
+            RoadmapStepId = goal.RoadmapStepId,
+            RoadmapStepTitle = ResolveStepTitle(goal.RoadmapStepId),
             NextProposal = _state.Backlog
                 .Where(i => i.Status == BacklogItemStatus.Pending)
                 .OrderBy(i => i.Priority)
@@ -284,6 +299,59 @@ public sealed class GoalCycleEngine
         };
         _state.Reports.Add(report);
 
+        // ロードマップ評価: ステップ状態の更新と長期ゴールの達成判定。
+        // 確認待ちに入るサイクルでは行わない（上司役の判断でゴール自体が変わりうるため、
+        // 評価は次サイクル以降に持ち越す）。評価に失敗してもサイクルは止めず、
+        // ステップ状態を据え置いて次サイクルで再評価する。
+        if (_state.Roadmap is { } roadmap)
+        {
+            if (escalation is not null)
+            {
+                report.RoadmapNote =
+                    $"ロードマップ v{roadmap.Version}: ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
+                    "（確認待ちのためステップ評価は次サイクル以降に持ち越し）";
+            }
+            else
+            {
+                try
+                {
+                    var evaluation = await _runner.EvaluateRoadmapAsync(_state, report, cancellationToken);
+                    cycleUsage = cycleUsage.Add(evaluation.Usage).Normalized();
+                    ApplyRoadmapEvaluation(roadmap, evaluation, report, cycleNumber);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Log?.Invoke($"[cycle {cycleNumber}] ロードマップ評価に失敗しました" +
+                                $"（ステップ状態は据え置き、次サイクルで再評価します）: {ex.Message}");
+                    report.RoadmapNote =
+                        $"ロードマップ v{roadmap.Version}: ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
+                        "（このサイクルの評価に失敗したため状態は据え置き）";
+                }
+            }
+            // 進捗メモにもロードマップの現在地を残す（評価の成否にかかわらず）
+            report.ProgressNote =
+                $"長期ゴール『{_state.CurrentGoal?.Title}』へ1サイクル前進（通算 {cycleNumber} サイクル）。" +
+                $"ロードマップはステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了。" +
+                (report.LongTermGoalAchieved ? "長期ゴールを達成しました。" : string.Empty);
+            // 評価で増えたトークンを報告へ反映する
+            report.InputTokens = cycleUsage.InputTokens;
+            report.OutputTokens = cycleUsage.OutputTokens;
+            report.TotalTokens = cycleUsage.TotalTokens;
+            report.CachedReadTokens = cycleUsage.CachedReadTokens;
+            report.CacheWriteTokens = cycleUsage.CacheWriteTokens;
+        }
+
+        // トークン消費の累計を状態へ反映する（ロードマップ評価分を含む最終値で）
+        _state.TotalInputTokens += cycleUsage.InputTokens;
+        _state.TotalOutputTokens += cycleUsage.OutputTokens;
+        _state.TotalTokens += cycleUsage.TotalTokens;
+        _state.TotalCachedReadTokens += cycleUsage.CachedReadTokens;
+        _state.TotalCacheWriteTokens += cycleUsage.CacheWriteTokens;
+        Log?.Invoke($"[cycle {cycleNumber}] トークン消費: 入力 {cycleUsage.InputTokens}" +
+                    $"（読 {cycleUsage.CachedReadTokens}／書 {cycleUsage.CacheWriteTokens}） / " +
+                    $"出力 {cycleUsage.OutputTokens} / 合計 {cycleUsage.TotalTokens}" +
+                    $"（累計 {_state.TotalTokens}）");
+
         if (escalation is not null)
         {
             // 確認待ちに入る。応答があるまで次サイクルへ進まない（状態に保存され、再起動後も維持される）
@@ -301,6 +369,149 @@ public sealed class GoalCycleEngine
             AttentionRequired?.Invoke(report);
         }
         return report;
+    }
+
+    /// <summary>
+    /// 長期ゴールが有効でロードマップが無い（またはゴール／版がずれて陳腐化した）場合に
+    /// ロードマップを生成して状態へ保存し、消費トークンを返す。
+    /// 既存の進行中ゴール（旧 state.json）でも、サイクル開始前のこの経路で初めて生成される。
+    /// 生成に失敗してもサイクル自体は止めず、次サイクルで再試行する。
+    /// </summary>
+    private async Task<TokenUsage> EnsureRoadmapAsync(int cycleNumber, CancellationToken cancellationToken)
+    {
+        var goal = _state.CurrentGoal;
+        if (goal is null || goal.Status != LongTermGoalStatus.Active)
+        {
+            return TokenUsage.Zero;
+        }
+        var roadmap = _state.Roadmap;
+        if (roadmap is not null && roadmap.GoalId == goal.Id && roadmap.GoalVersion == goal.Version)
+        {
+            return TokenUsage.Zero;
+        }
+        try
+        {
+            var created = await _runner.CreateRoadmapAsync(_state, cancellationToken);
+            // 生成結果の紐づけはエンジン側でも保証する（ランナーの返し間違いに引きずられない）
+            created.Roadmap.GoalId = goal.Id;
+            created.Roadmap.GoalVersion = goal.Version;
+            _state.Roadmap = created.Roadmap;
+            if (created.GoalCompletionCriteria.Count > 0)
+            {
+                goal.CompletionCriteria = created.GoalCompletionCriteria.ToList();
+            }
+            Log?.Invoke($"[cycle {cycleNumber}] ロードマップ生成: ステップ {created.Roadmap.Steps.Count} 件" +
+                        $"（現在のステップ: {created.Roadmap.CurrentStep?.Title ?? "（なし）"}）");
+            return created.Usage;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log?.Invoke($"[cycle {cycleNumber}] ロードマップ生成に失敗しました（次サイクルで再試行します）: {ex.Message}");
+            return TokenUsage.Zero;
+        }
+    }
+
+    /// <summary>
+    /// 候補が示したステップリンクを検証して確定する。リンクが無い／対象ステップが
+    /// 見つからない／既に完了している場合は、現在のステップ（最も手前の未完了）へ倒す。
+    /// </summary>
+    private string? ResolveStepLink(string? proposedStepId)
+    {
+        var roadmap = _state.Roadmap;
+        if (roadmap is null)
+        {
+            return null;
+        }
+        var proposed = proposedStepId is not null
+            ? roadmap.Steps.FirstOrDefault(s => s.Id == proposedStepId)
+            : null;
+        var step = proposed is { Status: not RoadmapStepStatus.Completed }
+            ? proposed
+            : roadmap.CurrentStep;
+        return step?.Id;
+    }
+
+    /// <summary>短期ゴールが紐づくステップを、未着手なら進行中にする。</summary>
+    private void MarkStepInProgress(ShortTermGoal goal)
+    {
+        if (goal.RoadmapStepId is null || _state.Roadmap is null)
+        {
+            return;
+        }
+        var step = _state.Roadmap.Steps.FirstOrDefault(s => s.Id == goal.RoadmapStepId);
+        if (step is { Status: RoadmapStepStatus.NotStarted })
+        {
+            step.Status = RoadmapStepStatus.InProgress;
+            _state.Roadmap.UpdatedAt = DateTimeOffset.Now;
+        }
+    }
+
+    /// <summary>ステップ Id からタイトルを引く（表示用）。</summary>
+    private string? ResolveStepTitle(string? stepId) =>
+        stepId is null || _state.Roadmap is null
+            ? null
+            : _state.Roadmap.Steps.FirstOrDefault(s => s.Id == stepId)?.Title;
+
+    /// <summary>
+    /// ロードマップ評価を状態と報告へ反映する。ステップ状態の更新、報告への進捗メモ、
+    /// 改訂の申し送り（教訓への記録。自動では組み替えない）、達成判定を行う。
+    /// 達成は「評価が達成と言い、かつ全ステップ完了」の両方が揃った場合のみ遷移させる。
+    /// </summary>
+    private void ApplyRoadmapEvaluation(
+        Roadmap roadmap, RoadmapEvaluationResult evaluation, CycleReport report, int cycleNumber)
+    {
+        foreach (var stepEval in evaluation.StepEvaluations)
+        {
+            var step = roadmap.Steps.FirstOrDefault(s => s.Id == stepEval.StepId);
+            if (step is null)
+            {
+                continue;
+            }
+            if (step.Status != stepEval.Status)
+            {
+                Log?.Invoke($"[cycle {cycleNumber}] ロードマップ: ステップ{step.Order}『{step.Title}』" +
+                            $" {step.Status} → {stepEval.Status}（{stepEval.Rationale}）");
+                step.Status = stepEval.Status;
+            }
+            step.EvaluatedAt = DateTimeOffset.Now;
+            step.EvaluationNote = stepEval.Rationale;
+        }
+        roadmap.UpdatedAt = DateTimeOffset.Now;
+
+        var achievedNow = evaluation.LongTermGoalAchieved
+                          && roadmap.AllStepsCompleted
+                          && _state.CurrentGoal is { Status: LongTermGoalStatus.Active };
+        if (achievedNow)
+        {
+            _state.CurrentGoal!.Status = LongTermGoalStatus.Achieved;
+            _state.CurrentGoal.UpdatedAt = DateTimeOffset.Now;
+            report.LongTermGoalAchieved = true;
+            Log?.Invoke($"[cycle {cycleNumber}] 長期ゴール『{_state.CurrentGoal.Title}』を達成しました。" +
+                        "全ステップ完了かつ完了条件を満たしたため、完了報告を出して連続実行を止めます。");
+        }
+
+        var noteLines = new List<string>
+        {
+            $"ロードマップ v{roadmap.Version}: ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
+            (roadmap.CurrentStep is { } current
+                ? $"（現在のステップ: ステップ{current.Order}『{current.Title}』）"
+                : "（全ステップ完了）"),
+        };
+        if (!string.IsNullOrWhiteSpace(evaluation.Notes))
+        {
+            noteLines.Add($"評価: {evaluation.Notes}");
+        }
+        if (achievedNow)
+        {
+            noteLines.Add($"長期ゴール『{_state.CurrentGoal?.Title}』の完了条件を満たし、達成と判定しました。");
+        }
+        if (!string.IsNullOrWhiteSpace(evaluation.RevisionNote))
+        {
+            // ロードマップの大幅な組み替えは自動実行せず、申し送りとして教訓に残す
+            _state.Lessons.Add($"[ロードマップ改訂の申し送り サイクル {cycleNumber}] {evaluation.RevisionNote}");
+            noteLines.Add($"改訂の申し送り: {evaluation.RevisionNote}（教訓に記録。自動では組み替えません）");
+        }
+        report.RoadmapNote = string.Join("\n", noteLines);
     }
 
     /// <summary>
@@ -423,7 +634,11 @@ public sealed class GoalCycleEngine
                     Reason = report.LongTermGoalChangeProposal ?? trimmedNote,
                     ApprovedBy = record.RespondedBy,
                 });
-                Log?.Invoke($"[cycle {report.CycleNumber}] 上司役の応答: ゴール更新。長期ゴールを v{fromVersion} → v{goal.Version} にしました。");
+                // ゴールが変わったため、旧ゴールのロードマップと完了条件は破棄し、
+                // 次サイクル開始時に新しいゴールで作り直す。
+                _state.Roadmap = null;
+                goal.CompletionCriteria = new List<string>();
+                Log?.Invoke($"[cycle {report.CycleNumber}] 上司役の応答: ゴール更新。長期ゴールを v{fromVersion} → v{goal.Version} にしました（ロードマップは作り直します）。");
                 break;
         }
 
@@ -437,11 +652,20 @@ public sealed class GoalCycleEngine
         return Task.CompletedTask;
     }
 
-    /// <summary>一時停止・キャンセルまでサイクルを回し続ける。確認待ちの間は応答があるまで待機する。</summary>
+    /// <summary>
+    /// 一時停止・キャンセルまでサイクルを回し続ける。確認待ちの間は応答があるまで待機する。
+    /// 長期ゴールが達成（Achieved）になったら、完了報告を出したところで停止する。
+    /// </summary>
     public async Task RunContinuouslyAsync(CancellationToken cancellationToken = default)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
+            if (_state.CurrentGoal?.Status == LongTermGoalStatus.Achieved)
+            {
+                Log?.Invoke("長期ゴールを達成したため、連続実行を停止します。");
+                return;
+            }
+
             if (IsPaused)
             {
                 await Task.Delay(500, cancellationToken);

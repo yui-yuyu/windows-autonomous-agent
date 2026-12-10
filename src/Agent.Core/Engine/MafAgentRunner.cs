@@ -46,6 +46,11 @@ namespace Agent.Core.Engine;
 /// 具体的に書かせる。判定の物差しは固定された基準のみとし、基準外の要求で落とさない
 /// （Issue #14）。リトライ上限後も不合格なら、Escalation 専用セッションが試行履歴から
 /// 残る論点と推奨案を作り、上司役へは提案形式で確認を求める。
+/// ロードマップ: 長期ゴールをステップ列へ分解する生成セッションと、直近の報告・
+/// 証拠からステップ状態と達成可否を判定する評価セッションを、それぞれ専用セッション
+/// で実行する。Propose にはロードマップ（ステップと状態）を含め、候補は最も手前の
+/// 未完了ステップを前進させるものに限定させる。短期ゴールの選定・実行とは別セッション
+/// にし、評価が実行側の自己申告に引きずられないようにする。
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner
 {
@@ -199,6 +204,93 @@ public sealed class MafAgentRunner : IAgentRunner
             .FirstOrDefault(s => s.Name.Equals(skillName, StringComparison.OrdinalIgnoreCase));
     }
 
+    public async Task<RoadmapCreationResult> CreateRoadmapAsync(
+        AgentState state, CancellationToken cancellationToken)
+    {
+        var goal = state.CurrentGoal
+            ?? throw new InvalidOperationException("長期ゴールが未設定のためロードマップを生成できません。");
+        var prompt = $"""
+            次の長期ゴールを、達成までのロードマップに分解してください。
+            - 長期ゴール: 『{goal.Title}』（v{goal.Version}）
+            - 長期ゴールの説明: {goal.Description}
+            - 作業ルート: {_settings.ResolvedWorkRoot}（文書作業や成果物はこの配下で完結させる）
+            """;
+        var (text, usage) = await RunOnceAsync(
+            "roadmap", "RoadmapPlanner", RoadmapInstructions, prompt, cancellationToken);
+        var dto = ParseJson<RoadmapDto>(text)
+            ?? throw new InvalidOperationException(
+                $"ロードマップの応答をJSONとして解釈できませんでした: {Truncate(text)}");
+        var steps = dto.Steps
+            .Where(s => !string.IsNullOrWhiteSpace(s.Title))
+            .Take(10)
+            .Select((s, index) => new RoadmapStep
+            {
+                Order = index + 1,
+                Title = s.Title.Trim(),
+                CompletionCriteria = s.CompletionCriteria
+                    .Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim()).ToList(),
+            })
+            .ToList();
+        if (steps.Count == 0)
+        {
+            throw new InvalidOperationException("ロードマップのステップが生成されませんでした。");
+        }
+        var roadmap = new Roadmap
+        {
+            GoalId = goal.Id,
+            GoalVersion = goal.Version,
+            Version = 1,
+            Steps = steps,
+        };
+        var goalCriteria = dto.GoalCompletionCriteria
+            .Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim()).ToList();
+        return new RoadmapCreationResult(roadmap, goalCriteria, usage);
+    }
+
+    public async Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
+        AgentState state, CycleReport report, CancellationToken cancellationToken)
+    {
+        var roadmap = state.Roadmap
+            ?? throw new InvalidOperationException("ロードマップが無いため評価できません。");
+        var goal = state.CurrentGoal;
+        var linkedGoal = report.ShortTermGoalId is not null
+            ? state.ShortTermGoals.FirstOrDefault(g => g.Id == report.ShortTermGoalId)
+            : null;
+        var prompt = $"""
+            ロードマップの進捗を評価してください。
+            - 長期ゴール: 『{goal?.Title}』（v{goal?.Version}）
+            - 長期ゴールの完了条件:
+            {(goal is null || goal.CompletionCriteria.Count == 0 ? "（未設定）" : string.Join("\n", goal.CompletionCriteria.Select(c => $"  - {c}")))}
+            - ロードマップ（ステップと現在の状態）:
+            {string.Join("\n", roadmap.Steps.OrderBy(s => s.Order).Select(s =>
+                $"  - ステップ{s.Order} [id: {s.Id}] 状態: {s.Status}『{s.Title}』完了条件: {string.Join(" / ", s.CompletionCriteria)}"))}
+            - 直近のサイクル報告（サイクル #{report.CycleNumber}）:
+              - 短期ゴール: {report.ShortTermGoalTitle}（紐づくステップ: {report.RoadmapStepTitle ?? "（なし）"}）
+              - 結果: {report.Outcome}／自己検証: {(report.VerificationPassed ? "合格" : "不合格")}
+              - 完了内容: {report.CompletedSummary}
+              - 検証メモ: {report.VerificationNotes}
+              - 証拠:
+            {(report.VerificationEvidence.Count == 0 ? "（証拠なし）" : string.Join("\n", report.VerificationEvidence.Select(e => $"    - {e}")))}
+            """;
+        var (text, usage) = await RunOnceAsync(
+            "roadmap-eval", "RoadmapEvaluator", RoadmapEvaluationInstructions, prompt, cancellationToken);
+        var dto = ParseJson<RoadmapEvaluationDto>(text)
+            ?? throw new InvalidOperationException(
+                $"ロードマップ評価の応答をJSONとして解釈できませんでした: {Truncate(text)}");
+        var validStepIds = roadmap.Steps.Select(s => s.Id).ToHashSet();
+        var evaluations = dto.Steps
+            .Where(e => validStepIds.Contains(e.StepId)
+                        && Enum.TryParse<RoadmapStepStatus>(e.Status, ignoreCase: true, out _))
+            .Select(e => new RoadmapStepEvaluation(
+                e.StepId,
+                Enum.Parse<RoadmapStepStatus>(e.Status, ignoreCase: true),
+                e.Rationale))
+            .ToList();
+        return new RoadmapEvaluationResult(
+            evaluations, dto.GoalAchieved, dto.Notes, usage,
+            string.IsNullOrWhiteSpace(dto.RevisionNote) ? null : dto.RevisionNote);
+    }
+
     public async Task<ProposalsResult> ProposeShortTermGoalsAsync(
         AgentState state, CancellationToken cancellationToken)
     {
@@ -212,12 +304,28 @@ public sealed class MafAgentRunner : IAgentRunner
             ? "（利用可能なスキルなし）"
             : string.Join("\n", skills.Select(s =>
                 $"- {s.Name}: {s.Description}（使えるツール: {(s.Tools.Count == 0 ? "なし" : string.Join(", ", s.Tools))}）"));
+        // ロードマップがある場合は、その現在地を渡して候補を現在のステップへ寄せる
+        var roadmap = state.Roadmap;
+        var roadmapSection = roadmap is null
+            ? "（ロードマップなし）"
+            : string.Join("\n", roadmap.Steps.OrderBy(s => s.Order).Select(s =>
+                $"- ステップ{s.Order} [{s.Status}]『{s.Title}』（id: {s.Id}／完了条件: {string.Join(" / ", s.CompletionCriteria)}）")) +
+              $"\n現在のステップはステップ{roadmap.CurrentStep?.Order}『{roadmap.CurrentStep?.Title}』です。";
+        var lastReport = state.Reports.OrderBy(r => r.CycleNumber).LastOrDefault();
+        var lastCycleSection = lastReport is null
+            ? "（まだサイクルなし）"
+            : $"サイクル #{lastReport.CycleNumber}: 短期ゴール『{lastReport.ShortTermGoalTitle}』" +
+              $"（結果: {lastReport.Outcome}／検証: {(lastReport.VerificationPassed ? "合格" : "不合格")}）";
         var prompt = $"""
             現在の状態:
             - 長期ゴール: 『{state.CurrentGoal?.Title}』（v{state.CurrentGoal?.Version}）
             - 長期ゴールの説明: {state.CurrentGoal?.Description}
             - 完了サイクル数: {state.CycleCount}
             - 作業ルート: {_settings.ResolvedWorkRoot}（文書作業や成果物はこの配下で完結させる）
+            - ロードマップ:
+            {roadmapSection}
+            - 直近のサイクル:
+            {lastCycleSection}
             - バックログ（未着手）:
             {(backlog.Count == 0 ? "（なし）" : string.Join("\n", backlog))}
             - 教訓メモ:
@@ -226,6 +334,8 @@ public sealed class MafAgentRunner : IAgentRunner
             {skillCatalog}
 
             長期ゴールに貢献する短期ゴール候補を2〜3件提案してください。
+            ロードマップがある場合、候補はすべて「現在のステップ（最も手前の未完了ステップ）」を
+            前進させるものにし、各候補に roadmapStepId（そのステップの id）を含めてください。
             各候補には title（件名）、rationale（長期ゴールへの貢献）、expectedArtifact（期待する成果物）、
             criteria（実行前に固定できる検証基準の配列）、budgetSteps（必要ステップ数の目安）、
             skillName（使うスキル名。なければ null）を含めてください。
@@ -236,7 +346,8 @@ public sealed class MafAgentRunner : IAgentRunner
             ?? throw new InvalidOperationException(
                 $"短期ゴール候補の応答をJSONとして解釈できませんでした: {Truncate(text)}");
         var proposals = dtos.Select(d => new ShortTermGoalProposal(
-            d.Title, d.Rationale, d.ExpectedArtifact, d.Criteria, d.BudgetSteps, d.SkillName)).ToList();
+            d.Title, d.Rationale, d.ExpectedArtifact, d.Criteria, d.BudgetSteps, d.SkillName,
+            d.RoadmapStepId)).ToList();
         return new ProposalsResult(proposals, usage);
     }
 
@@ -422,11 +533,40 @@ public sealed class MafAgentRunner : IAgentRunner
     private const string ProposeInstructions = """
         あなたは自律エージェントの計画担当です。長期ゴールに向けて、次に取り組むべき短期ゴールを提案します。
         応答はJSON配列のみを返してください。説明文やコードフェンスは付けないでください。
-        形式: [{"title":"...","rationale":"...","expectedArtifact":"...","criteria":["...", "..."],"budgetSteps":10,"skillName":null}]
+        形式: [{"title":"...","rationale":"...","expectedArtifact":"...","criteria":["...", "..."],"budgetSteps":10,"skillName":null,"roadmapStepId":null}]
         criteria（検証基準）は、成果物や記録（ファイルの有無・内容、件数、ログなど）から後から確認できる形で、
         具体的に書いてください。確認のしようがない基準は書かないでください。
         タスクに合うスキルが利用可能なスキル一覧にある場合は、必ず skillName にそのスキル名を指定してください
         （例: 文書の抽出・要約には doc-summary）。スキルを指定しないと、そのスキル専用のCLIツールが実行時に使えません。
+        粒度について: 短期ゴールは、ロードマップのステップを前進させる「成果物の単位」で立ててください。
+        状況確認・棚卸し・検証だけを目的とするゴールを単独で立てないでください（確認は本作業の一部として
+        含めてください）。直近のサイクルが準備・確認中心だった場合は、次の候補は本作業を優先してください。
+        確認と再確認を小刻みに繰り返す候補は提案しないでください。
+        """;
+
+    private const string RoadmapInstructions = """
+        あなたは自律エージェントの計画担当です。長期ゴールを達成までのロードマップに分解します。
+        応答はJSONオブジェクトのみを返してください。説明文やコードフェンスは付けないでください。
+        形式: {"goalCompletionCriteria":["...", "..."],"steps":[{"title":"...","completionCriteria":["...", "..."]}]}
+        steps は3〜7件にしてください。多すぎる分解は進捗を細切れにするため避けてください。
+        各ステップは、数件の短期ゴールで完了できる大きさにし、title は成果物や状態の変化が分かる名前にしてください。
+        completionCriteria（各ステップの完了条件と goalCompletionCriteria: 長期ゴールの完了条件）は、
+        成果物や記録（ファイルの有無・内容、件数、ログなど）から後から確認できる形で具体的に書いてください。
+        「確認する」「検討する」のような、完了したかどうか判定できない条件は書かないでください。
+        """;
+
+    private const string RoadmapEvaluationInstructions = """
+        あなたは自律エージェントの進捗評価担当です。実行担当とは独立に、ロードマップの各ステップが
+        完了条件を満たしたかを、直近のサイクル報告と証拠だけから評価します。
+        応答はJSONオブジェクトのみを返してください。説明文やコードフェンスは付けないでください。
+        形式: {"steps":[{"stepId":"...","status":"NotStarted|InProgress|Completed","rationale":"判定根拠"}],"goalAchieved":false,"notes":"全体の進捗メモ","revisionNote":null}
+        steps には、状態を変えるべきステップだけを含めてください（変えないステップは省略可）。
+        完了条件を証拠から確認できないステップを Completed にしないでください。推測で完了にしないでください。
+        rationale には、どの証拠からそう判断したかを具体的に書いてください。
+        goalAchieved は、全ステップが Completed で、かつ長期ゴールの完了条件をすべて満たす場合にだけ
+        true にしてください。
+        ロードマップ自体の組み替え（ステップの追加・削除・順序変更）が必要と判断した場合は、
+        revisionNote に理由と組み替え案を書いてください。それ以外の場合は null にしてください。
         """;
 
     private const string ExecuteInstructions = """
@@ -496,6 +636,34 @@ public sealed class MafAgentRunner : IAgentRunner
         public List<string> Criteria { get; set; } = new();
         public int BudgetSteps { get; set; } = 20;
         public string? SkillName { get; set; }
+        public string? RoadmapStepId { get; set; }
+    }
+
+    private sealed class RoadmapDto
+    {
+        public List<string> GoalCompletionCriteria { get; set; } = new();
+        public List<RoadmapStepDto> Steps { get; set; } = new();
+    }
+
+    private sealed class RoadmapStepDto
+    {
+        public string Title { get; set; } = string.Empty;
+        public List<string> CompletionCriteria { get; set; } = new();
+    }
+
+    private sealed class RoadmapEvaluationDto
+    {
+        public List<RoadmapStepEvaluationDto> Steps { get; set; } = new();
+        public bool GoalAchieved { get; set; }
+        public string Notes { get; set; } = string.Empty;
+        public string? RevisionNote { get; set; }
+    }
+
+    private sealed class RoadmapStepEvaluationDto
+    {
+        public string StepId { get; set; } = string.Empty;
+        public string Status { get; set; } = string.Empty;
+        public string Rationale { get; set; } = string.Empty;
     }
 
     private sealed class ExecutionDto

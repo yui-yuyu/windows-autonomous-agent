@@ -244,3 +244,36 @@ public static class ExecuteToolBuilder
     private static string SanitizeFunctionName(string id) =>
         Regex.Replace(id, "[^A-Za-z0-9_-]", "_");
 }
+
+/// <summary>
+/// プランナー（計画担当）のセッションへ渡す読み取り専用ツールを組み立てる。
+/// プランナーは過去の成果物（アウトプット）を実物で確認してから次の短期ゴールや
+/// ロードマップの見直しを決めるため、file_list / file_read だけを渡す。
+/// 書き込み系（file_write / file_replace_regex）は渡さない（計画と実行の分離）。
+/// </summary>
+public static class PlannerToolBuilder
+{
+    /// <summary>読み取り専用ツール（file_list / file_read）を組み立てる。</summary>
+    public static IList<AITool> Build(FileTools fileTools)
+    {
+        var host = new FileToolFunctions(fileTools);
+        return new List<AITool>
+        {
+            Create(host, nameof(FileToolFunctions.ListFiles), "file_list",
+                "作業ルート内のファイル一覧を返す。成果物の棚卸しに使う。"),
+            Create(host, nameof(FileToolFunctions.ReadTextAsync), "file_read",
+                "作業ルート内のテキストファイルを読む（行範囲の部分読み込み可）。過去の成果物の実物確認に使う。"),
+        };
+    }
+
+    private static AIFunction Create(object host, string methodName, string name, string description)
+    {
+        var method = host.GetType().GetMethod(methodName)
+                     ?? throw new InvalidOperationException($"メソッド {methodName} が見つかりません。");
+        return AIFunctionFactory.Create(method, host, new AIFunctionFactoryOptions
+        {
+            Name = name,
+            Description = description,
+        });
+    }
+}

@@ -21,13 +21,63 @@ public sealed record ShortTermGoalProposal(
 /// 短期ゴール候補の提案結果。消費したトークン量も一緒に返す。
 /// 現状把握の過程で長期ゴール自体の変更が必要と判断した場合は、変更提案も一緒に返せる
 /// （長期ゴールの変更は確認型事項であり、報告に載って上司役の承認待ちになる）。
+/// RoadmapRevision は、成果物や現状を見てロードマップ自体の見直しが必要と判断した場合の
+/// 改訂案。軽微な改訂（未完了ステップの完了条件の具体化、ステップの分割・追加、
+/// 未着手ステップの順序変更）はエンジンが理由つきで自律適用し、完了済みステップの
+/// 変更や長期ゴールの完了条件の変更を含むものは適用せず、長期ゴール変更提案として
+/// 確認待ちフローへ回す（分類と適用はエンジン側の責務）。
 /// </summary>
 public sealed record ProposalsResult(
     IReadOnlyList<ShortTermGoalProposal> Proposals,
     TokenUsage Usage,
     string? LongTermGoalChangeProposal = null,
     string? ProposedGoalTitle = null,
-    string? ProposedGoalDescription = null);
+    string? ProposedGoalDescription = null,
+    RoadmapRevisionProposal? RoadmapRevision = null);
+
+/// <summary>ロードマップ改訂の変更種別。</summary>
+public enum RoadmapRevisionKind
+{
+    /// <summary>未完了ステップの完了条件を具体化する。</summary>
+    RefineCriteria,
+    /// <summary>未完了ステップを複数のステップへ分割する。</summary>
+    SplitStep,
+    /// <summary>新しいステップを追加する。</summary>
+    AddStep,
+    /// <summary>ステップの順序を変更する（完了済みステップの位置は変えない範囲で）。</summary>
+    ReorderSteps,
+    /// <summary>完了済みステップの変更（自律適用しない）。</summary>
+    ChangeCompletedStep,
+    /// <summary>長期ゴールの完了条件の変更（自律適用しない）。</summary>
+    ChangeGoalCriteria,
+}
+
+/// <summary>改訂で新設されるステップの下書き。</summary>
+public sealed record RoadmapStepDraft(
+    string Title,
+    IReadOnlyList<string> CompletionCriteria);
+
+/// <summary>
+/// ロードマップ改訂の変更1件。
+/// StepId は対象ステップ（AddStep では挿入位置の直前のステップ。null なら末尾へ追加）。
+/// CompletionCriteria は RefineCriteria の新しい完了条件。
+/// NewSteps は SplitStep の分割先／AddStep の追加ステップ。
+/// StepOrder は ReorderSteps の変更後のステップ Id の並び（全ステップ分）。
+/// </summary>
+public sealed record RoadmapStepRevision(
+    RoadmapRevisionKind Kind,
+    string? StepId = null,
+    IReadOnlyList<string>? CompletionCriteria = null,
+    IReadOnlyList<RoadmapStepDraft>? NewSteps = null,
+    IReadOnlyList<string>? StepOrder = null);
+
+/// <summary>
+/// ロードマップ改訂案。理由と変更の集合。自律適用できるかどうかはエンジンが
+/// 変更内容とステップの現在状態から分類する（申告だけでは決めない）。
+/// </summary>
+public sealed record RoadmapRevisionProposal(
+    string Reason,
+    IReadOnlyList<RoadmapStepRevision> Revisions);
 
 /// <summary>
 /// 実行結果。生出力は文脈に入れず、要約と証拠参照だけを返す前提。
@@ -106,6 +156,16 @@ public interface IAgentRunner
     /// <summary>現状（状態ファイル相当）から短期ゴール候補を複数提案する。</summary>
     Task<ProposalsResult> ProposeShortTermGoalsAsync(
         AgentState state, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 1サイクルの結果（短期ゴールの完了内容・証拠・検証結果・ステップ評価の要約）を
+    /// プランナーへ「報告」として投入し、次の提案の前に文脈へ蓄積させる。
+    /// プランナーが継続セッションを持つ実装（MAF）では文脈に残り、次回以降の提案・
+    /// 評価が過去の結果と成果物を踏まえたものになる。継続文脈を持たない実装では
+    /// 何もせず TokenUsage.Zero を返してよい。戻り値は消費トークン量。
+    /// </summary>
+    Task<TokenUsage> ReportCycleResultAsync(
+        AgentState state, CycleReport report, CancellationToken cancellationToken);
 
     /// <summary>
     /// 短期ゴールを実行する（中位ループの内側）。

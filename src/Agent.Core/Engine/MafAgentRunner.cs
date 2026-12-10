@@ -1,6 +1,7 @@
 using System.ClientModel;
 using System.ClientModel.Primitives;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Agent.Core.Models;
 using Agent.Core.Settings;
 using Agent.Core.Skills;
@@ -8,6 +9,7 @@ using Agent.Core.Tools;
 using Azure.AI.OpenAI;
 using Azure.Identity;
 using Microsoft.Agents.AI;
+using Microsoft.Agents.AI.Compaction;
 using Microsoft.Extensions.AI;
 using OpenAI.Responses;
 
@@ -51,6 +53,16 @@ namespace Agent.Core.Engine;
 /// で実行する。Propose にはロードマップ（ステップと状態）を含め、候補は最も手前の
 /// 未完了ステップを前進させるものに限定させる。短期ゴールの選定・実行とは別セッション
 /// にし、評価が実行側の自己申告に引きずられないようにする。
+/// プランナーの文脈維持（Phase A / Issue #11）: ロードマップ生成・短期ゴール提案・
+/// ステップ評価は「プランナー」が担い、同一の継続セッションで実行する。セッションは
+/// store=false 構成で、CompactionProvider（要約圧縮）付き。サイクル結果は
+/// ReportCycleResultAsync でプランナーへ報告として投入され、文脈に蓄積される。
+/// プランナーには作業ルートの読み取り専用ツール（file_list / file_read）を渡し、
+/// 過去の成果物の実物を見てから次の短期ゴールやロードマップの見直しを決めさせる。
+/// セッションはシリアライズしてファイルへ保存し（AgentSettings.PlannerSessionFilePath）、
+/// 起動時に復元する。長期ゴールの差し替え・ゴール更新ではセッションを作り直す。
+/// 継続セッションが実行時エラーで使えない場合は、その回だけ従来の単発セッションへ
+/// フォールバックして止めない（DiagnosticLog で通知する）。
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner
 {
@@ -63,6 +75,21 @@ public sealed class MafAgentRunner : IAgentRunner
     private readonly PipelineTransport? _transport;
     private readonly ToolSetup? _toolSetup;
     private readonly Lazy<AzureOpenAIClient> _client;
+
+    // プランナーの継続セッション（Phase A）。エンジンの呼び出しは逐次だが、
+    // 念のためセマフォで直列化する。セッションは長期ゴール（Id と版）に紐づき、
+    // 紐づけが変わったら作り直す。
+    private readonly SemaphoreSlim _plannerLock = new(1, 1);
+    private AIAgent? _plannerAgent;
+    private AgentSession? _plannerSession;
+    private string? _plannerGoalId;
+    private int _plannerGoalVersion;
+
+    /// <summary>
+    /// プランナーの継続セッションに関する診断通知（復元失敗、フォールバック等）。
+    /// サイクルを止めない代わりに、ここで利用側へ分かるようにする。
+    /// </summary>
+    public event Action<string>? DiagnosticLog;
 
     public MafAgentRunner(
         AgentSettings settings, PipelineTransport? transport = null, ToolSetup? toolSetup = null)
@@ -108,16 +135,6 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     private AIAgent CreateAgent(string name, string instructions, IList<AITool>? tools)
     {
-        // GetResponsesClient（OPENAI001）と AsIChatClientWithStoredOutputDisabled
-        // （MAAI001）はどちらも実験的 API。Azure.AI.OpenAI 2.1.0 に Responses 専用
-        // クライアントは無く、store=false 化にはこの経路が公式パターンになる。
-#pragma warning disable OPENAI001, MAAI001
-        var chatClient = _client.Value
-            .GetResponsesClient()
-            .AsIChatClientWithStoredOutputDisabled(
-                _settings.ResolvedAzureDeploymentName,
-                includeReasoningEncryptedContent: true);
-#pragma warning restore OPENAI001, MAAI001
         var options = new ChatClientAgentOptions
         {
             Name = name,
@@ -128,7 +145,22 @@ public sealed class MafAgentRunner : IAgentRunner
             },
             ChatHistoryProvider = new InMemoryChatHistoryProvider(),
         };
-        return chatClient.AsAIAgent(options);
+        return CreateStoreDisabledChatClient().AsAIAgent(options);
+    }
+
+    /// <summary>store=false 構成の IChatClient を作る（CreateAgent のコメント参照）。</summary>
+    private IChatClient CreateStoreDisabledChatClient()
+    {
+        // GetResponsesClient（OPENAI001）と AsIChatClientWithStoredOutputDisabled
+        // （MAAI001）はどちらも実験的 API。Azure.AI.OpenAI 2.1.0 に Responses 専用
+        // クライアントは無く、store=false 化にはこの経路が公式パターンになる。
+#pragma warning disable OPENAI001, MAAI001
+        return _client.Value
+            .GetResponsesClient()
+            .AsIChatClientWithStoredOutputDisabled(
+                _settings.ResolvedAzureDeploymentName,
+                includeReasoningEncryptedContent: true);
+#pragma warning restore OPENAI001, MAAI001
     }
 
     /// <summary>
@@ -145,13 +177,203 @@ public sealed class MafAgentRunner : IAgentRunner
             _settings.LogDirectory, sessionKind, name, _settings.ResolvedAzureDeploymentName);
         var session = await agent.CreateSessionAsync(cancellationToken);
         var response = await agent.RunAsync(prompt, session, cancellationToken: cancellationToken);
-        var usage = FromUsageDetails(response.Usage);
-        // UsageDetails が取れなければボディ由来の合計を使い、取れていても
-        // キャッシュ内訳の欠けた項目はボディ由来の値で補う（キャッシュライト対策）。
+        return (response.Text, ResolveUsage(response.Usage, log));
+    }
+
+    /// <summary>
+    /// 応答の UsageDetails とセッションログ（ボディ由来）の usage を突き合わせて確定する。
+    /// UsageDetails が取れなければボディ由来の合計を使い、取れていても
+    /// キャッシュ内訳の欠けた項目はボディ由来の値で補う（キャッシュライト対策）。
+    /// </summary>
+    private static TokenUsage ResolveUsage(Microsoft.Extensions.AI.UsageDetails? details, SessionLog log)
+    {
+        var usage = FromUsageDetails(details);
         usage = usage is null
             ? log.TotalUsage
             : usage.FillCacheFrom(log.TotalUsage);
-        return (response.Text, usage.Normalized());
+        return usage.Normalized();
+    }
+
+    // ===== プランナーの継続セッション（Phase A / Issue #11） =====
+
+    /// <summary>
+    /// プランナー用エージェントを作る。store=false 構成＋読み取り専用ツール
+    /// （file_list / file_read）＋CompactionProvider（要約圧縮）付き。
+    /// 指示は生成・提案・評価・報告受領を1つに統合した PlannerInstructions を使う。
+    /// </summary>
+    private AIAgent CreatePlannerAgent()
+    {
+        var chatClient = CreateStoreDisabledChatClient();
+        var options = new ChatClientAgentOptions
+        {
+            Name = "Planner",
+            ChatOptions = new ChatOptions
+            {
+                Instructions = PlannerInstructions,
+                Tools = PlannerToolBuilder.Build(new FileTools(_settings.ResolvedWorkRoot)),
+            },
+            ChatHistoryProvider = new InMemoryChatHistoryProvider(),
+            AIContextProviders = new AIContextProvider[] { CreateCompactionProvider(chatClient) },
+        };
+        return chatClient.AsAIAgent(options);
+    }
+
+    /// <summary>
+    /// 文脈圧縮プロバイダを作る。要約戦略を主とし、トリガーはトークン数ベース
+    /// （AgentSettings の PlannerCompactionTriggerTokens / TargetTokens）。
+    /// 要約生成にも同じ store=false クライアントを使う。実験的 API のため MAAI001 を抑止する。
+    /// </summary>
+#pragma warning disable MAAI001
+    private CompactionProvider CreateCompactionProvider(IChatClient chatClient)
+    {
+        var triggerTokens = Math.Max(10, _settings.PlannerCompactionTriggerTokens);
+        var targetTokens = Math.Clamp(_settings.PlannerCompactionTargetTokens, 5, triggerTokens - 1);
+        var strategy = new SummarizationCompactionStrategy(
+            chatClient,
+            CompactionTriggers.TokensExceed(triggerTokens),
+            minimumPreservedGroups: 6,
+            summarizationPrompt: PlannerSummarizationPrompt,
+            target: CompactionTriggers.TokensBelow(targetTokens));
+        return new CompactionProvider(strategy);
+    }
+#pragma warning restore MAAI001
+
+    /// <summary>
+    /// 現在の長期ゴール（Id と版）に紐づくプランナーセッションを用意する。
+    /// メモリ上にあればそれを使い、無ければ保存ファイルから復元し、
+    /// 紐づけが変わっている／復元できない場合は新規セッションを作る。
+    /// </summary>
+    private async Task<AgentSession> EnsurePlannerSessionAsync(
+        AgentState state, CancellationToken cancellationToken)
+    {
+        var goalId = state.CurrentGoal?.Id ?? string.Empty;
+        var goalVersion = state.CurrentGoal?.Version ?? 0;
+        if (_plannerSession is not null && _plannerAgent is not null
+            && _plannerGoalId == goalId && _plannerGoalVersion == goalVersion)
+        {
+            return _plannerSession;
+        }
+        // 長期ゴールが差し替わった／ゴール更新された場合は文脈を作り直す
+        _plannerAgent = CreatePlannerAgent();
+        _plannerGoalId = goalId;
+        _plannerGoalVersion = goalVersion;
+        _plannerSession = await TryRestorePlannerSessionAsync(goalId, goalVersion, cancellationToken)
+                          ?? await _plannerAgent.CreateSessionAsync(cancellationToken);
+        return _plannerSession;
+    }
+
+    /// <summary>
+    /// 保存ファイルからプランナーセッションを復元する。ファイルが無い、紐づけが違う、
+    /// 壊れている場合は null を返し、呼び出し側が新規セッションで続行する（落とさない）。
+    /// </summary>
+    private async Task<AgentSession?> TryRestorePlannerSessionAsync(
+        string goalId, int goalVersion, CancellationToken cancellationToken)
+    {
+        var path = _settings.PlannerSessionFilePath;
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+            var text = await File.ReadAllTextAsync(path, cancellationToken);
+            var wrapper = JsonNode.Parse(text) as JsonObject;
+            var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
+            var savedGoalVersion = wrapper?["goalVersion"]?.GetValue<int>() ?? -1;
+            if (savedGoalId != goalId || savedGoalVersion != goalVersion)
+            {
+                // 別のゴールの文脈は引き継がない
+                return null;
+            }
+            if (wrapper?["session"] is not JsonNode sessionNode)
+            {
+                return null;
+            }
+            var sessionJson = JsonDocument.Parse(sessionNode.ToJsonString()).RootElement;
+            return await _plannerAgent!.DeserializeSessionAsync(
+                sessionJson, null, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            DiagnosticLog?.Invoke(
+                $"プランナーセッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// プランナーセッションをシリアライズしてファイルへ保存する（ゴールへの紐づけ付き）。
+    /// 保存に失敗しても処理は止めず、診断として通知する（文脈はプロセス内では継続する）。
+    /// </summary>
+    private async Task SavePlannerSessionAsync(CancellationToken cancellationToken)
+    {
+        if (_plannerAgent is null || _plannerSession is null)
+        {
+            return;
+        }
+        try
+        {
+            var sessionJson = await _plannerAgent.SerializeSessionAsync(
+                _plannerSession, null, cancellationToken);
+            var wrapper = new JsonObject
+            {
+                ["goalId"] = _plannerGoalId ?? string.Empty,
+                ["goalVersion"] = _plannerGoalVersion,
+                ["savedAt"] = DateTimeOffset.Now.ToString("o"),
+                ["session"] = JsonNode.Parse(sessionJson.GetRawText()),
+            };
+            var dir = Path.GetDirectoryName(_settings.PlannerSessionFilePath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            await File.WriteAllTextAsync(
+                _settings.PlannerSessionFilePath, wrapper.ToJsonString(), cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            DiagnosticLog?.Invoke(
+                $"プランナーセッションの保存に失敗しました（文脈はこのプロセス内でのみ継続します）: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 継続セッションを無効化する。保存ファイルは最後に成功した状態のまま残るため、
+    /// 次回はそこから復元して再開できる。
+    /// </summary>
+    private void InvalidatePlannerSession()
+    {
+        _plannerAgent = null;
+        _plannerSession = null;
+        _plannerGoalId = null;
+        _plannerGoalVersion = 0;
+    }
+
+    /// <summary>
+    /// プランナーの継続セッションで1ターン実行し、応答テキストとトークン使用量を返す。
+    /// 実行後はセッションを保存する。セッションログの種別は planner-＜操作種別＞ とし、
+    /// 単発セッション（フォールバック）と区別できるようにする。
+    /// </summary>
+    private async Task<(string Text, TokenUsage Usage)> RunPlannerAsync(
+        string operationKind, string prompt, AgentState state, CancellationToken cancellationToken)
+    {
+        await _plannerLock.WaitAsync(cancellationToken);
+        try
+        {
+            var session = await EnsurePlannerSessionAsync(state, cancellationToken);
+            using var log = SessionLog.Begin(
+                _settings.LogDirectory, $"planner-{operationKind}", "Planner",
+                _settings.ResolvedAzureDeploymentName);
+            var response = await _plannerAgent!.RunAsync(
+                prompt, session, cancellationToken: cancellationToken);
+            var usage = ResolveUsage(response.Usage, log);
+            await SavePlannerSessionAsync(cancellationToken);
+            return (response.Text, usage);
+        }
+        finally
+        {
+            _plannerLock.Release();
+        }
     }
 
     /// <summary>
@@ -209,17 +431,42 @@ public sealed class MafAgentRunner : IAgentRunner
     {
         var goal = state.CurrentGoal
             ?? throw new InvalidOperationException("長期ゴールが未設定のためロードマップを生成できません。");
-        var prompt = $"""
+        var body = $"""
             次の長期ゴールを、達成までのロードマップに分解してください。
             - 長期ゴール: 『{goal.Title}』（v{goal.Version}）
             - 長期ゴールの説明: {goal.Description}
             - 作業ルート: {_settings.ResolvedWorkRoot}（文書作業や成果物はこの配下で完結させる）
             """;
-        var (text, usage) = await RunOnceAsync(
-            "roadmap", "RoadmapPlanner", RoadmapInstructions, prompt, cancellationToken);
-        var dto = ParseJson<RoadmapDto>(text)
-            ?? throw new InvalidOperationException(
-                $"ロードマップの応答をJSONとして解釈できませんでした: {Truncate(text)}");
+        // プランナーの継続セッションで生成する。使えない場合は単発セッションへフォールバックする。
+        string text;
+        TokenUsage usage;
+        RoadmapDto? dto = null;
+        try
+        {
+            (text, usage) = await RunPlannerAsync(
+                "roadmap", "【依頼種別: ロードマップ生成】\n" + body, state, cancellationToken);
+            dto = ParseJson<RoadmapDto>(text);
+            if (dto is null)
+            {
+                DiagnosticLog?.Invoke("プランナーのロードマップ生成応答を解釈できなかったため、この回は単発セッションで再試行します。");
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            InvalidatePlannerSession();
+            DiagnosticLog?.Invoke($"プランナーの継続セッションでエラーのため、ロードマップ生成は単発セッションで実行します: {ex.Message}");
+            dto = null;
+            text = string.Empty;
+            usage = TokenUsage.Zero;
+        }
+        if (dto is null)
+        {
+            (text, usage) = await RunOnceAsync(
+                "roadmap", "RoadmapPlanner", RoadmapInstructions, body, cancellationToken);
+            dto = ParseJson<RoadmapDto>(text)
+                ?? throw new InvalidOperationException(
+                    $"ロードマップの応答をJSONとして解釈できませんでした: {Truncate(text)}");
+        }
         var steps = dto.Steps
             .Where(s => !string.IsNullOrWhiteSpace(s.Title))
             .Take(10)
@@ -256,7 +503,7 @@ public sealed class MafAgentRunner : IAgentRunner
         var linkedGoal = report.ShortTermGoalId is not null
             ? state.ShortTermGoals.FirstOrDefault(g => g.Id == report.ShortTermGoalId)
             : null;
-        var prompt = $"""
+        var body = $"""
             ロードマップの進捗を評価してください。
             - 長期ゴール: 『{goal?.Title}』（v{goal?.Version}）
             - 長期ゴールの完了条件:
@@ -272,11 +519,36 @@ public sealed class MafAgentRunner : IAgentRunner
               - 証拠:
             {(report.VerificationEvidence.Count == 0 ? "（証拠なし）" : string.Join("\n", report.VerificationEvidence.Select(e => $"    - {e}")))}
             """;
-        var (text, usage) = await RunOnceAsync(
-            "roadmap-eval", "RoadmapEvaluator", RoadmapEvaluationInstructions, prompt, cancellationToken);
-        var dto = ParseJson<RoadmapEvaluationDto>(text)
-            ?? throw new InvalidOperationException(
-                $"ロードマップ評価の応答をJSONとして解釈できませんでした: {Truncate(text)}");
+        // プランナーの継続セッションで評価する。使えない場合は単発セッションへフォールバックする。
+        string text;
+        TokenUsage usage;
+        RoadmapEvaluationDto? dto = null;
+        try
+        {
+            (text, usage) = await RunPlannerAsync(
+                "roadmap-eval", "【依頼種別: ロードマップ評価】\n" + body, state, cancellationToken);
+            dto = ParseJson<RoadmapEvaluationDto>(text);
+            if (dto is null)
+            {
+                DiagnosticLog?.Invoke("プランナーのロードマップ評価応答を解釈できなかったため、この回は単発セッションで再試行します。");
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            InvalidatePlannerSession();
+            DiagnosticLog?.Invoke($"プランナーの継続セッションでエラーのため、ロードマップ評価は単発セッションで実行します: {ex.Message}");
+            dto = null;
+            text = string.Empty;
+            usage = TokenUsage.Zero;
+        }
+        if (dto is null)
+        {
+            (text, usage) = await RunOnceAsync(
+                "roadmap-eval", "RoadmapEvaluator", RoadmapEvaluationInstructions, body, cancellationToken);
+            dto = ParseJson<RoadmapEvaluationDto>(text)
+                ?? throw new InvalidOperationException(
+                    $"ロードマップ評価の応答をJSONとして解釈できませんでした: {Truncate(text)}");
+        }
         var validStepIds = roadmap.Steps.Select(s => s.Id).ToHashSet();
         var evaluations = dto.Steps
             .Where(e => validStepIds.Contains(e.StepId)
@@ -316,7 +588,7 @@ public sealed class MafAgentRunner : IAgentRunner
             ? "（まだサイクルなし）"
             : $"サイクル #{lastReport.CycleNumber}: 短期ゴール『{lastReport.ShortTermGoalTitle}』" +
               $"（結果: {lastReport.Outcome}／検証: {(lastReport.VerificationPassed ? "合格" : "不合格")}）";
-        var prompt = $"""
+        var body = $"""
             現在の状態:
             - 長期ゴール: 『{state.CurrentGoal?.Title}』（v{state.CurrentGoal?.Version}）
             - 長期ゴールの説明: {state.CurrentGoal?.Description}
@@ -334,21 +606,128 @@ public sealed class MafAgentRunner : IAgentRunner
             {skillCatalog}
 
             長期ゴールに貢献する短期ゴール候補を2〜3件提案してください。
-            ロードマップがある場合、候補はすべて「現在のステップ（最も手前の未完了ステップ）」を
-            前進させるものにし、各候補に roadmapStepId（そのステップの id）を含めてください。
+            目的は「現在のステップ（最も手前の未完了ステップ）」の完了であり、過去の短期ゴールの
+            結果と成果物（必要なら file_read で実物を確認）を見て、ステップ完了までの残作業から
+            逆算して候補を決めてください。
+            ロードマップがある場合、候補はすべて現在のステップを前進させるものにし、各候補に
+            roadmapStepId（そのステップの id）を含めてください。
             各候補には title（件名）、rationale（長期ゴールへの貢献）、expectedArtifact（期待する成果物）、
             criteria（実行前に固定できる検証基準の配列）、budgetSteps（必要ステップ数の目安）、
             skillName（使うスキル名。なければ null）を含めてください。
+            ロードマップ自体の見直しが必要な場合は、roadmapRevision に改訂案を含めてください
+            （不要なら null）。
             """;
+        // プランナーの継続セッションで提案する。使えない場合は単発セッションへフォールバックする。
+        try
+        {
+            var (plannerText, plannerUsage) = await RunPlannerAsync(
+                "propose", "【依頼種別: 短期ゴール提案】\n" + body, state, cancellationToken);
+            if (TryParseProposals(plannerText, plannerUsage) is { } parsed)
+            {
+                return parsed;
+            }
+            DiagnosticLog?.Invoke("プランナーの提案応答を解釈できなかったため、この回は単発セッションで再試行します。");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            InvalidatePlannerSession();
+            DiagnosticLog?.Invoke($"プランナーの継続セッションでエラーのため、短期ゴール提案は単発セッションで実行します: {ex.Message}");
+        }
         var (text, usage) = await RunOnceAsync(
-            "propose", "Proposer", ProposeInstructions, prompt, cancellationToken);
-        var dtos = ParseJson<List<ProposalDto>>(text)
+            "propose", "Proposer", ProposeInstructions, body, cancellationToken);
+        return TryParseProposals(text, usage)
             ?? throw new InvalidOperationException(
                 $"短期ゴール候補の応答をJSONとして解釈できませんでした: {Truncate(text)}");
-        var proposals = dtos.Select(d => new ShortTermGoalProposal(
-            d.Title, d.Rationale, d.ExpectedArtifact, d.Criteria, d.BudgetSteps, d.SkillName,
-            d.RoadmapStepId)).ToList();
-        return new ProposalsResult(proposals, usage);
+    }
+
+    /// <summary>
+    /// 提案応答をパースする。新形式（オブジェクト: proposals＋roadmapRevision 等）と
+    /// 旧形式（候補のJSON配列）の両方を受ける。解釈できなければ null。
+    /// </summary>
+    private static ProposalsResult? TryParseProposals(string text, TokenUsage usage)
+    {
+        var obj = ParseJson<ProposalsDto>(text);
+        if (obj is not null && obj.Proposals is not null)
+        {
+            var proposals = obj.Proposals.Select(ToProposal).ToList();
+            return new ProposalsResult(
+                proposals, usage,
+                string.IsNullOrWhiteSpace(obj.LongTermGoalChangeProposal)
+                    ? null : obj.LongTermGoalChangeProposal,
+                obj.ProposedGoalTitle,
+                obj.ProposedGoalDescription,
+                ToRevisionProposal(obj.RoadmapRevision));
+        }
+        var arr = ParseJson<List<ProposalDto>>(text);
+        if (arr is not null)
+        {
+            return new ProposalsResult(arr.Select(ToProposal).ToList(), usage);
+        }
+        return null;
+    }
+
+    private static ShortTermGoalProposal ToProposal(ProposalDto d) => new(
+        d.Title, d.Rationale, d.ExpectedArtifact, d.Criteria, d.BudgetSteps, d.SkillName,
+        d.RoadmapStepId);
+
+    /// <summary>
+    /// 改訂案DTOをドメイン型へ変換する。kind が解釈できない変更は、自律適用の対象に
+    /// ならない種別（ChangeGoalCriteria）へ倒し、エンジン側で確認待ちフローへ回させる。
+    /// </summary>
+    private static RoadmapRevisionProposal? ToRevisionProposal(RoadmapRevisionDto? dto)
+    {
+        if (dto is null || dto.Revisions.Count == 0)
+        {
+            return null;
+        }
+        var revisions = dto.Revisions.Select(r => new RoadmapStepRevision(
+            Enum.TryParse<RoadmapRevisionKind>(r.Kind, ignoreCase: true, out var kind)
+                ? kind
+                : RoadmapRevisionKind.ChangeGoalCriteria,
+            r.StepId,
+            r.CompletionCriteria,
+            r.NewSteps?.Select(s => new RoadmapStepDraft(
+                s.Title,
+                s.CompletionCriteria.Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim()).ToList()
+            )).ToList(),
+            r.StepOrder)).ToList();
+        return new RoadmapRevisionProposal(dto.Reason, revisions);
+    }
+
+    public async Task<TokenUsage> ReportCycleResultAsync(
+        AgentState state, CycleReport report, CancellationToken cancellationToken)
+    {
+        // サイクル結果をプランナーへ「報告」として投入し、文脈に蓄積させる。
+        // 次の提案・評価はこの報告と、必要に応じて file_read で確認した成果物を踏まえて行われる。
+        // 投入に失敗してもサイクルは止めない（状態プロンプト側で事実は次回も渡る）。
+        var attemptsNote = report.Attempts.Count > 1
+            ? $"（改善リトライ {report.Attempts.Count - 1} 回を含む {report.Attempts.Count} 試行）"
+            : string.Empty;
+        var prompt = $"""
+            【報告: サイクル #{report.CycleNumber} の結果】
+            - 短期ゴール: {report.ShortTermGoalTitle}（紐づくステップ: {report.RoadmapStepTitle ?? "（なし）"}）
+            - 結果: {report.Outcome}／自己検証: {(report.VerificationPassed ? "合格" : "不合格")}{attemptsNote}
+            - 完了内容: {report.CompletedSummary}
+            - 証拠:
+            {(report.VerificationEvidence.Count == 0 ? "（証拠なし）" : string.Join("\n", report.VerificationEvidence.Select(e => $"  - {e}")))}
+            - 検証メモ: {report.VerificationNotes}
+            - ステップ評価の要約: {report.RoadmapNote ?? "（評価なし）"}
+            {(report.EscalationReason is not null ? $"- 確認事項: {report.EscalationReason}" : string.Empty)}
+            この報告は記録のみです。成果物の実物確認が必要なら file_read を使ってください。
+            返答は短い受領のみで構いません。
+            """;
+        try
+        {
+            var (_, usage) = await RunPlannerAsync("report", prompt, state, cancellationToken);
+            return usage;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            InvalidatePlannerSession();
+            DiagnosticLog?.Invoke(
+                $"サイクル結果のプランナーへの報告に失敗したため、この回の文脈蓄積はスキップします: {ex.Message}");
+            return TokenUsage.Zero;
+        }
     }
 
     public async Task<ExecutionResult> ExecuteAsync(
@@ -530,6 +909,81 @@ public sealed class MafAgentRunner : IAgentRunner
                 : recommendation);
     }
 
+    /// <summary>
+    /// プランナー（継続セッション）の統合指示。生成・提案・評価・報告受領の4種の依頼を
+    /// 【依頼種別】マーカーで判別し、種別ごとの応答形式を定義する。
+    /// 単発セッション用（フォールバック）の個別指示とは別に持ち、継続文脈を前提にする。
+    /// </summary>
+    private const string PlannerInstructions = """
+        あなたは自律エージェントのプランナー（計画担当）です。長期ゴールとロードマップの番人として、
+        ロードマップの生成、短期ゴールの提案、ステップ進捗の評価を担い、サイクルごとの結果報告を
+        受けて文脈に蓄積します。あなたは継続セッションで動作しており、過去の依頼・報告・自分の
+        判断を覚えています。進捗の正本は状態ストア側にあり、あなたはその写しを見て判断します。
+        使えるツールは作業ルートの読み取り専用ツール（file_list / file_read）だけです。
+        過去の成果物（アウトプット）の実物確認が必要なときは、推測で決めず file_read で確認して
+        から判断してください。書き込みはできません（実行は作業担当の役割です）。
+
+        判断の原則:
+        - 短期ゴールを立てる目的は「現在のロードマップステップの完了」です。過去の短期ゴールの
+          結果と成果物を見て、ステップ完了までの残作業から逆算して候補を決めてください。
+        - すでに十分な成果物があるのに、同じような確認・収集を繰り返す候補は出さないでください。
+        - ロードマップが現実とズレていると判断した場合は、短期ゴール提案に roadmapRevision
+          （改訂案）を含めてください。未完了ステップの完了条件の具体化、ステップの分割・追加、
+          未着手ステップの順序変更は軽微な改訂として理由とともに自動適用されます。完了済み
+          ステップの変更や長期ゴールの完了条件の変更は自動適用されず上司役の確認に回るため、
+          該当する場合は kind（ChangeCompletedStep / ChangeGoalCriteria）で正直に申告してください。
+
+        依頼は【依頼種別: ...】で始まります。種別ごとに次の形式で応答してください。
+        いずれも指定形式以外の説明文やコードフェンスは付けないでください（報告への受領を除く）。
+
+        【依頼種別: ロードマップ生成】
+        応答はJSONオブジェクトのみ:
+        {"goalCompletionCriteria":["...", "..."],"steps":[{"title":"...","completionCriteria":["...", "..."]}]}
+        steps は3〜7件にしてください。各ステップは数件の短期ゴールで完了できる大きさにし、
+        title は成果物や状態の変化が分かる名前にしてください。完了条件は成果物や記録から
+        後から確認できる形で具体的に書き、「確認する」「検討する」のような判定できない条件は
+        書かないでください。
+
+        【依頼種別: 短期ゴール提案】
+        応答はJSONオブジェクトのみ:
+        {"proposals":[{"title":"...","rationale":"...","expectedArtifact":"...","criteria":["...", "..."],"budgetSteps":10,"skillName":null,"roadmapStepId":null}],"roadmapRevision":null,"longTermGoalChangeProposal":null,"proposedGoalTitle":null,"proposedGoalDescription":null}
+        候補は2〜3件。すべて「現在のステップ（最も手前の未完了ステップ）」を前進させるものにし、
+        roadmapStepId にそのステップの id を含めてください。
+        criteria（検証基準）は、成果物や記録（ファイルの有無・内容、件数、ログなど）から後から
+        確認できる形で具体的に書いてください。確認のしようがない基準は書かないでください。
+        タスクに合うスキルが利用可能なスキル一覧にある場合は、必ず skillName にそのスキル名を
+        指定してください（例: 文書の抽出・要約には doc-summary）。
+        粒度について: 短期ゴールはステップを前進させる「成果物の単位」で立ててください。
+        状況確認・棚卸し・検証だけを目的とするゴールを単独で立てないでください。直近のサイクルが
+        準備・確認中心だった場合は、次の候補は本作業を優先してください。
+        roadmapRevision（必要な場合のみ。不要なら null）:
+        {"reason":"改訂の理由","revisions":[{"kind":"RefineCriteria","stepId":"対象ステップのid","completionCriteria":["新しい完了条件"]},{"kind":"SplitStep","stepId":"対象ステップのid","newSteps":[{"title":"...","completionCriteria":["..."]}]},{"kind":"AddStep","stepId":null,"newSteps":[{"title":"...","completionCriteria":["..."]}]},{"kind":"ReorderSteps","stepOrder":["ステップidの並び（全ステップ分）"]}]}
+        AddStep の stepId は挿入位置の直前のステップの id（末尾への追加なら null）です。
+
+        【依頼種別: ロードマップ評価】
+        応答はJSONオブジェクトのみ:
+        {"steps":[{"stepId":"...","status":"NotStarted|InProgress|Completed","rationale":"判定根拠"}],"goalAchieved":false,"notes":"全体の進捗メモ","revisionNote":null}
+        steps には、状態を変えるべきステップだけを含めてください。完了条件を証拠から確認できない
+        ステップを Completed にしないでください。推測で完了にしないでください。rationale には
+        どの証拠からそう判断したかを具体的に書いてください。goalAchieved は、全ステップが
+        Completed で、かつ長期ゴールの完了条件をすべて満たす場合にだけ true にしてください。
+        ロードマップ自体の大幅な組み替えが必要と判断した場合は、revisionNote に理由と組み替え案を
+        書いてください（自動では組み替えません）。それ以外の場合は null にしてください。
+
+        【報告: サイクル結果】
+        これは次の判断材料として文脈に蓄積するための報告です。JSONは返さず、短く受領だけを
+        返してください。成果物の実物確認が必要なら、このターンで file_read を使って構いません。
+        """;
+
+    /// <summary>文脈圧縮（要約戦略）で使う要約プロンプト。計画判断に必要な事実を落とさないよう指示する。</summary>
+    private const string PlannerSummarizationPrompt = """
+        これまでのプランナーの会話履歴を、今後の計画判断に必要な情報が失われないよう要約してください。
+        長期ゴールの内容と版、ロードマップのステップ構成と各ステップの状態・完了条件、これまでに
+        完了した短期ゴールとその成果物（ファイルパスを含む）、検証で得た教訓、未解決の課題、
+        すでに下した判断とその理由は、具体的に残してください。冗長な逐語の再掲は避け、
+        事実関係を保って簡潔にまとめてください。
+        """;
+
     private const string ProposeInstructions = """
         あなたは自律エージェントの計画担当です。長期ゴールに向けて、次に取り組むべき短期ゴールを提案します。
         応答はJSON配列のみを返してください。説明文やコードフェンスは付けないでください。
@@ -637,6 +1091,31 @@ public sealed class MafAgentRunner : IAgentRunner
         public int BudgetSteps { get; set; } = 20;
         public string? SkillName { get; set; }
         public string? RoadmapStepId { get; set; }
+    }
+
+    /// <summary>提案応答の新形式（オブジェクト）。候補とロードマップ改訂案を併せて受ける。</summary>
+    private sealed class ProposalsDto
+    {
+        public List<ProposalDto>? Proposals { get; set; }
+        public RoadmapRevisionDto? RoadmapRevision { get; set; }
+        public string? LongTermGoalChangeProposal { get; set; }
+        public string? ProposedGoalTitle { get; set; }
+        public string? ProposedGoalDescription { get; set; }
+    }
+
+    private sealed class RoadmapRevisionDto
+    {
+        public string Reason { get; set; } = string.Empty;
+        public List<RoadmapStepRevisionDto> Revisions { get; set; } = new();
+    }
+
+    private sealed class RoadmapStepRevisionDto
+    {
+        public string Kind { get; set; } = string.Empty;
+        public string? StepId { get; set; }
+        public List<string>? CompletionCriteria { get; set; }
+        public List<RoadmapStepDto>? NewSteps { get; set; }
+        public List<string>? StepOrder { get; set; }
     }
 
     private sealed class RoadmapDto

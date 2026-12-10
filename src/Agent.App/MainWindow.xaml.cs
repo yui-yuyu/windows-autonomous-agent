@@ -34,6 +34,12 @@ public partial class MainWindow : System.Windows.Window
         IAgentRunner runner = _settings.HasAzureConfiguration
             ? new MafAgentRunner(_settings, toolSetup: _toolSetup)
             : new DummyAgentRunner();
+        if (runner is MafAgentRunner mafRunner)
+        {
+            // プランナーの継続セッションの診断（復元失敗・単発フォールバック等）を画面にも出す
+            mafRunner.DiagnosticLog += message => Dispatcher.Invoke(
+                () => StatusText.Text = $"状態: {message}");
+        }
         _runnerName = runner is MafAgentRunner ? "MAF（Azure OpenAI）" : "ダミー";
         _engine = new GoalCycleEngine(runner, _state, _settings.ResolvedMaxVerificationRetries);
         _engine.ReportProduced += OnReportProduced;

@@ -161,6 +161,13 @@ public sealed class DummyAgentRunner : IAgentRunner
         return Task.FromResult(new ProposalsResult(proposals, TokenUsage.Zero));
     }
 
+    public Task<TokenUsage> ReportCycleResultAsync(
+        AgentState state, CycleReport report, CancellationToken cancellationToken)
+    {
+        // ダミーは継続文脈を持たないため、報告の投入は行わない（決定的な再現を保つ）
+        return Task.FromResult(TokenUsage.Zero);
+    }
+
     public Task<ExecutionResult> ExecuteAsync(
         ShortTermGoal goal, string? verificationFeedback, CancellationToken cancellationToken)
     {

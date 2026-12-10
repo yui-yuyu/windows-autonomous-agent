@@ -171,6 +171,28 @@ public sealed class AgentSettings
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "WindowsAutonomousAgent", "logs");
 
+    /// <summary>
+    /// プランナーの継続セッション（シリアライズ済み JSON）の保存先。
+    /// 既定は %AppData%/WindowsAutonomousAgent/sessions/planner-session.json。
+    /// 状態ファイル（state.json）と同じ保存領域に置き、再起動後もプランナーの
+    /// 文脈を復元できるようにする（Phase A / Issue #11）。
+    /// </summary>
+    public string PlannerSessionFilePath { get; set; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "WindowsAutonomousAgent", "sessions", "planner-session.json");
+
+    /// <summary>
+    /// プランナーセッションの文脈圧縮（CompactionProvider）が発動する入力トークン数の
+    /// 目安（trigger）。履歴の推定トークン数がこれを超えたら要約圧縮を始める。
+    /// </summary>
+    public int PlannerCompactionTriggerTokens { get; set; } = 32000;
+
+    /// <summary>
+    /// 文脈圧縮の停止条件（target）。圧縮は履歴の推定トークン数がこの値を下回るまで進める。
+    /// trigger より小さい値にすること。
+    /// </summary>
+    public int PlannerCompactionTargetTokens { get; set; } = 16000;
+
     /// <summary>スキルフォルダの場所。</summary>
     public string SkillsRoot { get; set; } = "skills";
 

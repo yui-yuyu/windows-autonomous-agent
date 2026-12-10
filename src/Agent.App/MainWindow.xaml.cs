@@ -36,6 +36,10 @@ public partial class MainWindow : System.Windows.Window
     private bool _liveCycleActive;
     private System.Windows.Controls.TreeViewItem? _liveReportNode;
     private readonly Dictionary<int, System.Windows.Controls.TreeViewItem> _liveAttemptNodes = new();
+    // ライブ更新用: 実行中サイクルのフェーズ記録（到着順）と、表示済み件数・実行フェーズのノード対応
+    private readonly List<PhaseRecord> _livePhaseRecords = new();
+    private readonly Dictionary<int, System.Windows.Controls.TreeViewItem> _livePhaseNodesByAttempt = new();
+    private int _livePhaseDisplayedCount;
 
     public MainWindow()
     {
@@ -77,6 +81,7 @@ public partial class MainWindow : System.Windows.Window
         // ライブ更新: フェーズ遷移・ステップ記録・トークン途中経過を即時反映する
         _engine.PhaseChanged += info => Dispatcher.BeginInvoke(() => OnPhaseChanged(info));
         _engine.StepRecorded += info => Dispatcher.BeginInvoke(() => OnLiveStepRecorded(info));
+        _engine.PhaseRecorded += info => Dispatcher.BeginInvoke(() => OnPhaseRecorded(info));
         _engine.TokenUsageUpdated += info => Dispatcher.BeginInvoke(() => OnTokenUsageProgress(info));
         _engine.CompactionRecorded += info => Dispatcher.BeginInvoke(() => OnCompactionRecorded(info));
         // 経過時間の定期更新（イベントが無い間も固まって見えないようにする）
@@ -322,6 +327,22 @@ public partial class MainWindow : System.Windows.Window
         lines.Add("■ トークン");
         lines.Add($"入力 {report.InputTokens:N0}（読 {report.CachedReadTokens:N0}／書 {report.CacheWriteTokens:N0}）" +
                   $" / 出力 {report.OutputTokens:N0} / 合計 {report.TotalTokens:N0}");
+        if (report.Phases.Count > 0)
+        {
+            lines.Add("");
+            lines.Add("■ フェーズ内訳（作業単位の消費）");
+            foreach (var phase in report.Phases)
+            {
+                var attemptText = phase.AttemptNumber is { } n ? $"試行{n} " : string.Empty;
+                lines.Add($"- {attemptText}{phase.Name}（{phase.Role}）{FormatPhaseDuration(phase.DurationMilliseconds)}" +
+                          $" 入力 {phase.InputTokens:N0}（読 {phase.CachedReadTokens:N0}／書 {phase.CacheWriteTokens:N0}）" +
+                          $" / 出力 {phase.OutputTokens:N0} / 合計 {phase.TotalTokens:N0}");
+                if (!string.IsNullOrWhiteSpace(phase.Summary))
+                {
+                    lines.Add($"  {phase.Summary}");
+                }
+            }
+        }
         if (report.SupervisorResponses.Count > 0)
         {
             lines.Add("");
@@ -722,7 +743,25 @@ public partial class MainWindow : System.Windows.Window
             Header = $"サイクル #{report.CycleNumber}（{report.Outcome}／検証 {(report.VerificationPassed ? "合格" : "不合格")}）",
             Tag = string.Join(Environment.NewLine, tagLines),
         };
-        foreach (var attempt in report.Attempts)
+        // フェーズ記録がある報告は、フェーズノードを時系列で並べ、実行フェーズの
+        // 配下に試行→ステップをぶら下げる。フェーズ記録の無い旧報告は従来どおり
+        // 試行ノードを直接ぶら下げる
+        var attachedAttempts = new HashSet<int>();
+        foreach (var phase in report.Phases)
+        {
+            var phaseNode = BuildPhaseNode(phase);
+            if (phase.Kind == CyclePhaseKind.Executing && phase.AttemptNumber is { } attemptNumber)
+            {
+                var attempt = report.Attempts.FirstOrDefault(a => a.AttemptNumber == attemptNumber);
+                if (attempt is not null)
+                {
+                    phaseNode.Items.Add(BuildAttemptNode(attempt));
+                    attachedAttempts.Add(attemptNumber);
+                }
+            }
+            node.Items.Add(phaseNode);
+        }
+        foreach (var attempt in report.Attempts.Where(a => !attachedAttempts.Contains(a.AttemptNumber)))
         {
             node.Items.Add(BuildAttemptNode(attempt));
         }
@@ -743,6 +782,44 @@ public partial class MainWindow : System.Windows.Window
             });
         }
         return node;
+    }
+
+    /// <summary>フェーズ所要時間の表示（1分以上は 分秒、それ未満は秒）。</summary>
+    private static string FormatPhaseDuration(double durationMilliseconds)
+    {
+        var elapsed = TimeSpan.FromMilliseconds(durationMilliseconds);
+        return elapsed.TotalMinutes >= 1
+            ? $"{(int)elapsed.TotalMinutes}分{elapsed.Seconds}秒"
+            : $"{elapsed.TotalSeconds:0.0}秒";
+    }
+
+    /// <summary>
+    /// フェーズノード。見出しに所要時間とトークン（入力／出力）を含め、
+    /// 詳細（Tag）に役割・開始時刻・キャッシュ内訳・要約を出す。
+    /// </summary>
+    private static System.Windows.Controls.TreeViewItem BuildPhaseNode(PhaseRecord phase)
+    {
+        var lines = new List<string>
+        {
+            $"{phase.Name}（役割: {phase.Role}）",
+            $"開始: {phase.StartedAt:yyyy/MM/dd HH:mm:ss}／所要: {FormatPhaseDuration(phase.DurationMilliseconds)}",
+            $"トークン: 入力 {phase.InputTokens:N0}（読 {phase.CachedReadTokens:N0}／書 {phase.CacheWriteTokens:N0}）" +
+            $" / 出力 {phase.OutputTokens:N0} / 合計 {phase.TotalTokens:N0}",
+        };
+        if (phase.AttemptNumber is { } attemptNumber)
+        {
+            lines.Add($"試行: {attemptNumber}");
+        }
+        if (!string.IsNullOrWhiteSpace(phase.Summary))
+        {
+            lines.Add($"要約: {phase.Summary}");
+        }
+        return new System.Windows.Controls.TreeViewItem
+        {
+            Header = $"フェーズ: {phase.Name}（{phase.Role}／{FormatPhaseDuration(phase.DurationMilliseconds)}" +
+                     $"／入力 {phase.InputTokens:N0} / 出力 {phase.OutputTokens:N0}）",
+            Tag = string.Join(Environment.NewLine, lines),
+        };
     }
 
     private static System.Windows.Controls.TreeViewItem BuildAttemptNode(CycleAttempt attempt)
@@ -1036,6 +1113,9 @@ public partial class MainWindow : System.Windows.Window
             _liveGoalTitle = null;
             _liveReportNode = null;
             _liveAttemptNodes.Clear();
+            _livePhaseRecords.Clear();
+            _livePhaseNodesByAttempt.Clear();
+            _livePhaseDisplayedCount = 0;
         }
         _livePhase = info.Phase;
         if (info.AttemptNumber is not null)
@@ -1079,23 +1159,86 @@ public partial class MainWindow : System.Windows.Window
     }
 
     /// <summary>
-    /// ツリー上に「実行中」の報告ノードと試行ノードを用意し、試行ノードを返す。
-    /// 実行中の短期ゴールがまだツリーに無い場合は、先にツリーを組み直してから探す。
+    /// フェーズが1件終わるたびに届く通知。記録を貯めておき、ライブの報告ノードが
+    /// 用意できていればフェーズノードとして増分で足す。用意できていない間
+    /// （短期ゴール決定前など）は記録だけ貯め、ノード作成時にまとめて流す。
     /// </summary>
-    private System.Windows.Controls.TreeViewItem? EnsureLiveTreeNodes(int attemptNumber)
+    private void OnPhaseRecorded(PhaseRecordedInfo info)
+    {
+        if (info.CycleNumber > 0 && _liveCycleNumber > 0 && info.CycleNumber != _liveCycleNumber)
+        {
+            return; // 別サイクルの遅延通知は無視する
+        }
+        _livePhaseRecords.Add(info.Record);
+        if (EnsureLiveReportNode() is not null)
+        {
+            FlushLivePhaseNodes();
+        }
+    }
+
+    /// <summary>貯まっているフェーズ記録のうち、未表示分をライブの報告ノードへ足す。</summary>
+    private void FlushLivePhaseNodes()
+    {
+        if (_liveReportNode is null)
+        {
+            return;
+        }
+        while (_livePhaseDisplayedCount < _livePhaseRecords.Count)
+        {
+            AddLivePhaseNode(_livePhaseRecords[_livePhaseDisplayedCount]);
+            _livePhaseDisplayedCount++;
+        }
+    }
+
+    /// <summary>
+    /// フェーズノードをライブの報告ノードへ足す。実行フェーズの場合は、その試行の
+    /// 試行ノードが既に報告ノード直下に作られていれば、フェーズノードの配下へ移す
+    /// （ステップは実行中に届くため、フェーズ記録より先に試行ノードができる）。
+    /// </summary>
+    private void AddLivePhaseNode(PhaseRecord record)
+    {
+        if (_liveReportNode is null)
+        {
+            return;
+        }
+        var phaseNode = BuildPhaseNode(record);
+        _liveReportNode.Items.Add(phaseNode);
+        if (record.Kind == CyclePhaseKind.Executing && record.AttemptNumber is { } attemptNumber)
+        {
+            _livePhaseNodesByAttempt[attemptNumber] = phaseNode;
+            if (_liveAttemptNodes.TryGetValue(attemptNumber, out var attemptNode)
+                && attemptNode.Parent is System.Windows.Controls.TreeViewItem parentNode
+                && parentNode != phaseNode)
+            {
+                parentNode.Items.Remove(attemptNode);
+                phaseNode.Items.Add(attemptNode);
+                phaseNode.IsExpanded = true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// ツリー上に「実行中」の報告ノードを用意して返す。実行中の短期ゴールがまだ
+    /// ツリーに無い場合は、先にツリーを組み直してから探す。短期ゴールがまだ
+    /// 決まっていないフェーズ（現状把握など）では null を返し、呼び出し側は
+    /// 記録を貯めるだけにする。
+    /// </summary>
+    private System.Windows.Controls.TreeViewItem? EnsureLiveReportNode()
     {
         // ツリーが組み直されてライブノードが切り離されていたら、参照を捨てて作り直す
         if (_liveReportNode is not null && _liveReportNode.Parent is null)
         {
             _liveReportNode = null;
             _liveAttemptNodes.Clear();
+            _livePhaseNodesByAttempt.Clear();
+            _livePhaseDisplayedCount = 0;
         }
-        if (_liveAttemptNodes.TryGetValue(attemptNumber, out var existing))
+        if (_liveReportNode is not null)
         {
-            return existing;
+            return _liveReportNode;
         }
         var goalNode = FindLiveGoalNode();
-        if (goalNode is null)
+        if (goalNode is null && _liveGoalTitle is not null)
         {
             RefreshGoalTree();
             goalNode = FindLiveGoalNode();
@@ -1104,24 +1247,45 @@ public partial class MainWindow : System.Windows.Window
         {
             return null;
         }
-        _liveReportNode ??= new System.Windows.Controls.TreeViewItem
+        _liveReportNode = new System.Windows.Controls.TreeViewItem
         {
             Header = $"サイクル #{_liveCycleNumber}（実行中）",
             Tag = "実行中のサイクルです。完了すると正式な報告に置き換わります。",
             IsExpanded = true,
         };
-        if (_liveReportNode.Parent is null)
-        {
-            goalNode.Items.Add(_liveReportNode);
-        }
+        goalNode.Items.Add(_liveReportNode);
         goalNode.IsExpanded = true;
+        FlushLivePhaseNodes();
+        return _liveReportNode;
+    }
+
+    /// <summary>
+    /// ツリー上に「実行中」の報告ノードと試行ノードを用意し、試行ノードを返す。
+    /// 実行フェーズのフェーズノードが既にあれば、その配下に試行ノードを作る。
+    /// </summary>
+    private System.Windows.Controls.TreeViewItem? EnsureLiveTreeNodes(int attemptNumber)
+    {
+        var reportNode = EnsureLiveReportNode();
+        if (reportNode is null)
+        {
+            return null;
+        }
+        FlushLivePhaseNodes();
+        if (_liveAttemptNodes.TryGetValue(attemptNumber, out var existing))
+        {
+            return existing;
+        }
+        var parent = _livePhaseNodesByAttempt.TryGetValue(attemptNumber, out var phaseNode)
+            ? phaseNode
+            : reportNode;
         var attemptNode = new System.Windows.Controls.TreeViewItem
         {
             Header = $"試行 {attemptNumber}（実行中／ステップ 0 件）",
             Tag = "実行中の試行です。ツール呼び出しが記録されるたびにステップが増えていきます。",
             IsExpanded = true,
         };
-        _liveReportNode.Items.Add(attemptNode);
+        parent.Items.Add(attemptNode);
+        parent.IsExpanded = true;
         _liveAttemptNodes[attemptNumber] = attemptNode;
         return attemptNode;
     }
@@ -1275,6 +1439,9 @@ public partial class MainWindow : System.Windows.Window
             _liveCycleActive = false;
             _liveReportNode = null;
             _liveAttemptNodes.Clear();
+            _livePhaseRecords.Clear();
+            _livePhaseNodesByAttempt.Clear();
+            _livePhaseDisplayedCount = 0;
             var item = new ReportListItem(report, () => FormatReportLine(report));
             ReportsList.Items.Insert(0, item);
             ReportsList.SelectedItem = item;

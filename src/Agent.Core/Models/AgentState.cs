@@ -6,6 +6,11 @@ namespace Agent.Core.Models;
 public sealed class AgentState
 {
     public LongTermGoal? CurrentGoal { get; set; }
+    /// <summary>
+    /// 現在の長期ゴールに紐づくロードマップ。旧 state.json では null で、
+    /// その場合は次サイクル開始時に生成される。ゴールの版が上がったら作り直す。
+    /// </summary>
+    public Roadmap? Roadmap { get; set; }
     public List<ShortTermGoal> ShortTermGoals { get; set; } = new();
     public List<BacklogItem> Backlog { get; set; } = new();
     public List<CycleReport> Reports { get; set; } = new();

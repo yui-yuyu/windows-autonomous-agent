@@ -2,14 +2,20 @@ using Agent.Core.Models;
 
 namespace Agent.Core.Engine;
 
-/// <summary>短期ゴール候補（貢献／成果物／検証基準／予算をセットで持つ）。</summary>
+/// <summary>
+/// 短期ゴール候補（貢献／成果物／検証基準／予算をセットで持つ）。
+/// RoadmapStepId は、この候補が前進させるロードマップステップの Id。
+/// ロードマップが無い場合やモデルが返さなかった場合は null で、
+/// エンジンが現在のステップへフォールバックする。
+/// </summary>
 public sealed record ShortTermGoalProposal(
     string Title,
     string Rationale,
     string ExpectedArtifact,
     IReadOnlyList<string> Criteria,
     int BudgetSteps,
-    string? SkillName = null);
+    string? SkillName = null,
+    string? RoadmapStepId = null);
 
 /// <summary>
 /// 短期ゴール候補の提案結果。消費したトークン量も一緒に返す。
@@ -51,11 +57,52 @@ public sealed record EscalationSummaryResult(
     TokenUsage Usage);
 
 /// <summary>
+/// ロードマップ生成の結果。ロードマップ本体と、長期ゴール自体の完了条件
+/// （達成の定義）を併せて返す。エンジンが状態へ保存する。
+/// </summary>
+public sealed record RoadmapCreationResult(
+    Roadmap Roadmap,
+    IReadOnlyList<string> GoalCompletionCriteria,
+    TokenUsage Usage);
+
+/// <summary>ロードマップのステップ1件分の評価（状態と根拠）。</summary>
+public sealed record RoadmapStepEvaluation(
+    string StepId,
+    RoadmapStepStatus Status,
+    string Rationale);
+
+/// <summary>
+/// ロードマップ評価の結果。ステップごとの状態評価と、長期ゴールの達成可否。
+/// RevisionNote はロードマップ自体の組み替えが必要と判断した場合の申し送り
+/// （エンジンが教訓へ残す。自動で組み替えることはしない）。
+/// </summary>
+public sealed record RoadmapEvaluationResult(
+    IReadOnlyList<RoadmapStepEvaluation> StepEvaluations,
+    bool LongTermGoalAchieved,
+    string Notes,
+    TokenUsage Usage,
+    string? RevisionNote = null);
+
+/// <summary>
 /// LLM／エージェント実行の境界。次段階で Microsoft Agent Framework 実装に差し替える。
 /// 検証は実行と分離した呼び出しにし、基準の事後緩和を構造的に防ぐ。
 /// </summary>
 public interface IAgentRunner
 {
+    /// <summary>
+    /// 長期ゴールをステップ列へ分解したロードマップと、長期ゴールの完了条件を作る。
+    /// 長期ゴールが有効でロードマップが無い（または陳腐化した）場合にエンジンが呼ぶ。
+    /// </summary>
+    Task<RoadmapCreationResult> CreateRoadmapAsync(
+        AgentState state, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 直近のサイクル報告と証拠から、ロードマップのステップ状態と長期ゴールの
+    /// 達成可否を評価する。サイクルの振り返り（Updating）でエンジンが呼ぶ。
+    /// </summary>
+    Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
+        AgentState state, CycleReport report, CancellationToken cancellationToken);
+
     /// <summary>現状（状態ファイル相当）から短期ゴール候補を複数提案する。</summary>
     Task<ProposalsResult> ProposeShortTermGoalsAsync(
         AgentState state, CancellationToken cancellationToken);

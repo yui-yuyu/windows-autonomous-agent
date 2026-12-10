@@ -28,6 +28,11 @@ public sealed class LongTermGoal
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string Title { get; set; } = string.Empty;
     public string Description { get; set; } = string.Empty;
+    /// <summary>
+    /// 完了条件（達成の定義）。ロードマップ生成時に併せて作られ、全ステップ完了時に
+    /// この条件を満たすかで達成を判定する。旧 state.json では空（ロードマップ生成時に埋まる）。
+    /// </summary>
+    public List<string> CompletionCriteria { get; set; } = new();
     public int Version { get; set; } = 1;
     public LongTermGoalStatus Status { get; set; } = LongTermGoalStatus.Active;
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.Now;

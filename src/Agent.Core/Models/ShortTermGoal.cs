@@ -30,6 +30,11 @@ public sealed class ShortTermGoal
     public TimeSpan BudgetTime { get; set; } = TimeSpan.FromMinutes(30);
     /// <summary>使うスキルの名前（SKILL.md の name）。未指定なら null。</summary>
     public string? SkillName { get; set; }
+    /// <summary>
+    /// 紐づくロードマップステップの Id。この短期ゴールがどのステップを前進させるか。
+    /// ロードマップが無い、または旧 state.json のゴールでは null。
+    /// </summary>
+    public string? RoadmapStepId { get; set; }
     public ShortTermGoalStatus Status { get; set; } = ShortTermGoalStatus.Proposed;
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.Now;
     public DateTimeOffset? StartedAt { get; set; }

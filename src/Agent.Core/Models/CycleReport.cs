@@ -27,6 +27,17 @@ public sealed class CycleReport
     public List<CycleAttempt> Attempts { get; set; } = new();
     /// <summary>長期ゴールへの進捗メモ。</summary>
     public string ProgressNote { get; set; } = string.Empty;
+    /// <summary>紐づくロードマップステップの Id。旧 state.json やロードマップ無しでは null。</summary>
+    public string? RoadmapStepId { get; set; }
+    /// <summary>紐づくロードマップステップのタイトル（表示用）。なければ null。</summary>
+    public string? RoadmapStepTitle { get; set; }
+    /// <summary>
+    /// このサイクル時点のロードマップ進捗とステップ評価のメモ。
+    /// ロードマップが無い、または旧 state.json の報告では null。
+    /// </summary>
+    public string? RoadmapNote { get; set; }
+    /// <summary>このサイクルで長期ゴールが達成（Achieved）に遷移したか。</summary>
+    public bool LongTermGoalAchieved { get; set; }
     /// <summary>次の短期ゴール案。</summary>
     public string NextProposal { get; set; } = string.Empty;
     /// <summary>長期ゴールの変更提案（根拠付き）。なければ null。</summary>

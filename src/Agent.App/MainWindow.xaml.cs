@@ -22,6 +22,18 @@ public partial class MainWindow : System.Windows.Window
     private bool _stateCorrupted;
     private bool _stateRestored;
 
+    // ライブ更新用: 実行中サイクルの状態と、ツリー上の「実行中」ノードの参照
+    private readonly System.Windows.Threading.DispatcherTimer _elapsedTimer;
+    private int _liveCycleNumber;
+    private CyclePhase? _livePhase;
+    private int? _liveAttemptNumber;
+    private string? _liveGoalTitle;
+    private int _liveStepCount;
+    private DateTimeOffset? _liveCycleStartedAt;
+    private bool _liveCycleActive;
+    private System.Windows.Controls.TreeViewItem? _liveReportNode;
+    private readonly Dictionary<int, System.Windows.Controls.TreeViewItem> _liveAttemptNodes = new();
+
     public MainWindow()
     {
         InitializeComponent();
@@ -45,6 +57,22 @@ public partial class MainWindow : System.Windows.Window
         _engine.ReportProduced += OnReportProduced;
         _engine.Log += message => Dispatcher.Invoke(
             () => StatusText.Text = $"状態: {message}");
+        // ライブ更新: フェーズ遷移・ステップ記録・トークン途中経過を即時反映する
+        _engine.PhaseChanged += info => Dispatcher.BeginInvoke(() => OnPhaseChanged(info));
+        _engine.StepRecorded += info => Dispatcher.BeginInvoke(() => OnLiveStepRecorded(info));
+        _engine.TokenUsageUpdated += info => Dispatcher.BeginInvoke(() => OnTokenUsageProgress(info));
+        // 経過時間の定期更新（イベントが無い間も固まって見えないようにする）
+        _elapsedTimer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(1),
+        };
+        _elapsedTimer.Tick += (_, _) =>
+        {
+            if (_liveCycleActive)
+            {
+                UpdateLiveStatusText();
+            }
+        };
 
         // トレイ常駐の土台: 閉じる=トレイ格納、終了はトレイメニューからのみ
         _trayIcon = new System.Windows.Forms.NotifyIcon
@@ -644,10 +672,195 @@ public partial class MainWindow : System.Windows.Window
     /// <summary>累計トークン消費をステータス付近に小さく表示する。</summary>
     private void UpdateTokenUsageDisplay()
     {
-        TokenUsageText.Text =
-            $"累計トークン: 入力 {_state.TotalInputTokens:N0}（読 {_state.TotalCachedReadTokens:N0}／書 {_state.TotalCacheWriteTokens:N0}）" +
-            $" / 出力 {_state.TotalOutputTokens:N0} / 合計 {_state.TotalTokens:N0}";
+        UpdateTokenUsageDisplay(new TokenUsage(
+            _state.TotalInputTokens, _state.TotalOutputTokens, _state.TotalTokens,
+            _state.TotalCachedReadTokens, _state.TotalCacheWriteTokens));
     }
+
+    private void UpdateTokenUsageDisplay(TokenUsage totals)
+    {
+        TokenUsageText.Text =
+            $"累計トークン: 入力 {totals.InputTokens:N0}（読 {totals.CachedReadTokens:N0}／書 {totals.CacheWriteTokens:N0}）" +
+            $" / 出力 {totals.OutputTokens:N0} / 合計 {totals.TotalTokens:N0}";
+    }
+
+    // ===== ライブ更新（フェーズ・ステップ・トークンの途中経過） =====
+
+    private void OnTokenUsageProgress(TokenUsageProgressInfo info)
+    {
+        // サイクル途中でも、API 呼び出しが終わるたびに累計表示を進める
+        UpdateTokenUsageDisplay(info.TotalsToDate);
+    }
+
+    private void OnPhaseChanged(PhaseChangedInfo info)
+    {
+        if (info.CycleNumber > 0 && info.CycleNumber < _liveCycleNumber)
+        {
+            return; // 古いサイクルの遅延通知は無視する
+        }
+        if (info.Phase == CyclePhase.Assessing)
+        {
+            _liveCycleNumber = info.CycleNumber;
+            _liveCycleStartedAt = DateTimeOffset.Now;
+            _liveCycleActive = true;
+            _liveStepCount = 0;
+            _liveAttemptNumber = null;
+            _liveGoalTitle = null;
+            _liveReportNode = null;
+            _liveAttemptNodes.Clear();
+        }
+        _livePhase = info.Phase;
+        if (info.AttemptNumber is not null)
+        {
+            _liveAttemptNumber = info.AttemptNumber;
+        }
+        if (info.GoalTitle is not null)
+        {
+            _liveGoalTitle = info.GoalTitle;
+        }
+        if (info.Phase is CyclePhase.Completed or CyclePhase.WaitingForSupervisor)
+        {
+            _liveCycleActive = false;
+        }
+        if (info.Phase == CyclePhase.Executing && info.AttemptNumber is { } attempt)
+        {
+            EnsureLiveTreeNodes(attempt);
+        }
+        UpdateLiveStatusText();
+    }
+
+    private void OnLiveStepRecorded(StepRecordedInfo info)
+    {
+        if (!_liveCycleActive)
+        {
+            return; // 完了済みサイクルの遅延通知はツリーへ足さない
+        }
+        if (info.CycleNumber > 0 && _liveCycleNumber > 0 && info.CycleNumber != _liveCycleNumber)
+        {
+            return;
+        }
+        _liveStepCount++;
+        var attemptNode = EnsureLiveTreeNodes(info.AttemptNumber);
+        if (attemptNode is not null)
+        {
+            attemptNode.Items.Add(BuildStepNode(info.Step));
+            attemptNode.Header = $"試行 {info.AttemptNumber}（実行中／ステップ {attemptNode.Items.Count} 件）";
+            attemptNode.IsExpanded = true;
+        }
+        UpdateLiveStatusText();
+    }
+
+    /// <summary>
+    /// ツリー上に「実行中」の報告ノードと試行ノードを用意し、試行ノードを返す。
+    /// 実行中の短期ゴールがまだツリーに無い場合は、先にツリーを組み直してから探す。
+    /// </summary>
+    private System.Windows.Controls.TreeViewItem? EnsureLiveTreeNodes(int attemptNumber)
+    {
+        // ツリーが組み直されてライブノードが切り離されていたら、参照を捨てて作り直す
+        if (_liveReportNode is not null && _liveReportNode.Parent is null)
+        {
+            _liveReportNode = null;
+            _liveAttemptNodes.Clear();
+        }
+        if (_liveAttemptNodes.TryGetValue(attemptNumber, out var existing))
+        {
+            return existing;
+        }
+        var goalNode = FindLiveGoalNode();
+        if (goalNode is null)
+        {
+            RefreshGoalTree();
+            goalNode = FindLiveGoalNode();
+        }
+        if (goalNode is null)
+        {
+            return null;
+        }
+        _liveReportNode ??= new System.Windows.Controls.TreeViewItem
+        {
+            Header = $"サイクル #{_liveCycleNumber}（実行中）",
+            Tag = "実行中のサイクルです。完了すると正式な報告に置き換わります。",
+            IsExpanded = true,
+        };
+        if (_liveReportNode.Parent is null)
+        {
+            goalNode.Items.Add(_liveReportNode);
+        }
+        goalNode.IsExpanded = true;
+        var attemptNode = new System.Windows.Controls.TreeViewItem
+        {
+            Header = $"試行 {attemptNumber}（実行中／ステップ 0 件）",
+            Tag = "実行中の試行です。ツール呼び出しが記録されるたびにステップが増えていきます。",
+            IsExpanded = true,
+        };
+        _liveReportNode.Items.Add(attemptNode);
+        _liveAttemptNodes[attemptNumber] = attemptNode;
+        return attemptNode;
+    }
+
+    /// <summary>
+    /// 実行中の短期ゴールのノードをツリーから探す。同名のゴールが複数ある場合は
+    /// 最後に追加されたもの（＝今回の実行対象）を返す。
+    /// </summary>
+    private System.Windows.Controls.TreeViewItem? FindLiveGoalNode()
+    {
+        if (_liveGoalTitle is null || GoalTree.Items.Count == 0)
+        {
+            return null;
+        }
+        var root = GoalTree.Items[0] as System.Windows.Controls.TreeViewItem;
+        if (root is null)
+        {
+            return null;
+        }
+        var prefix = $"短期ゴール: {_liveGoalTitle}";
+        System.Windows.Controls.TreeViewItem? found = null;
+        foreach (var child in root.Items.OfType<System.Windows.Controls.TreeViewItem>())
+        {
+            if (child.Header is string header && header.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                found = child;
+            }
+        }
+        return found;
+    }
+
+    private void UpdateLiveStatusText()
+    {
+        if (_livePhase is null)
+        {
+            LiveStatusText.Text = "実行状況: -";
+            return;
+        }
+        var stateLabel = _livePhase == CyclePhase.WaitingForSupervisor
+            ? "確認待ち"
+            : _liveCycleActive ? "実行中" : "終了";
+        var elapsed = _liveCycleStartedAt is { } startedAt
+            ? FormatElapsed(DateTimeOffset.Now - startedAt)
+            : "--:--";
+        var attempt = _liveAttemptNumber is { } n ? $" / 試行 {n} 回目" : string.Empty;
+        var steps = _liveStepCount > 0 ? $" / ステップ {_liveStepCount} 件" : string.Empty;
+        LiveStatusText.Text =
+            $"実行状況: {stateLabel} サイクル #{_liveCycleNumber} / フェーズ: {PhaseDisplayName(_livePhase.Value)}{attempt}{steps} / 経過 {elapsed}";
+    }
+
+    private static string PhaseDisplayName(CyclePhase phase) => phase switch
+    {
+        CyclePhase.Assessing => "現状把握",
+        CyclePhase.Proposing => "短期ゴール提案",
+        CyclePhase.Executing => "実行",
+        CyclePhase.Verifying => "自己検証",
+        CyclePhase.Updating => "振り返り",
+        CyclePhase.Completed => "完了",
+        CyclePhase.Escalated => "エスカレーション",
+        CyclePhase.WaitingForSupervisor => "確認待ち",
+        _ => phase.ToString(),
+    };
+
+    private static string FormatElapsed(TimeSpan elapsed) =>
+        elapsed.TotalHours >= 1
+            ? $"{(int)elapsed.TotalHours}:{elapsed.Minutes:00}:{elapsed.Seconds:00}"
+            : $"{elapsed.Minutes:00}:{elapsed.Seconds:00}";
 
     /// <summary>状態を保存する。失敗してもアプリは落とさず、ステータスに表示する。</summary>
     private async Task SaveStateAsync()
@@ -676,6 +889,7 @@ public partial class MainWindow : System.Windows.Window
         StatusText.Text = "状態: 稼働中";
 
         _runCts = new CancellationTokenSource();
+        _elapsedTimer.Start();
         try
         {
             await _engine.RunContinuouslyAsync(_runCts.Token);
@@ -690,6 +904,9 @@ public partial class MainWindow : System.Windows.Window
         }
         finally
         {
+            _elapsedTimer.Stop();
+            _liveCycleActive = false;
+            UpdateLiveStatusText();
             StartButton.IsEnabled = true;
             PauseButton.IsEnabled = false;
         }
@@ -705,6 +922,10 @@ public partial class MainWindow : System.Windows.Window
     {
         Dispatcher.Invoke(() =>
         {
+            // 「実行中」ノードは正式な報告に置き換わるため、ライブ参照を落としてから組み直す
+            _liveCycleActive = false;
+            _liveReportNode = null;
+            _liveAttemptNodes.Clear();
             var item = new ReportListItem(report, () => FormatReportLine(report));
             ReportsList.Items.Insert(0, item);
             ReportsList.SelectedItem = item;

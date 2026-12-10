@@ -156,3 +156,57 @@ skills/<skill-name>/
 - ~~抽出対象形式の最終範囲（PDF／Office／テキスト等）~~ → 決定済み: 固定せず「検証OKな抽出ツールがある形式だけ有効」とする（§6 ツールセットアップ方針）
 - 長期ゴールの評価ルーブリックの具体的な作り方
 - .NETのバージョンとWPF／他UIフレームワークの最終選択
+
+## 13. 多エージェント構成への進化（2026-12-10 方針決定）
+
+### 背景
+現行実装は Propose／Execute／Verify の呼び出しごとに新規セッションを作り、引き継ぎは AgentState の構造化データ（長期ゴール、バックログ件名、教訓、完了サイクル数）のみ。実機試用（21サイクル到達）で、過去の報告内容が次の提案に渡らないため記憶が薄く、似たゴールを繰り返して収束しにくい（実質ループしやすい）ことが課題になった。
+
+方針: エージェントを役割別に複数持ち、各エージェントが自分の文脈（セッション）を持つ構成へ段階的に進化させる。文脈圧縮は Microsoft Agent Framework の組み込み機能を有効活用する。
+
+### 調査結果（Microsoft Agent Framework 1.29 / .NET、2026-12-10 確認）
+
+出典: ローカル復元済み NuGet アセンブリ 1.29.0 の XML ドキュメント、Microsoft Learn（Compaction / Conversations & Memory / Session / Workflows の各ページ）。
+
+**1. セッションの永続化・復元（公式の方法あり）**
+- `AIAgent.SerializeSessionAsync(session)` でセッションを JSON 化し、`DeserializeSessionAsync` で復元するのが正式な方法。プロセス再起動をまたいで会話を再開できる
+- 履歴は `ChatHistoryProvider` が担う。標準の `InMemoryChatHistoryProvider` はメッセージをセッションの StateBag に保持するため、セッションのシリアライズにそのまま含まれる。`ChatClientAgentOptions.ChatHistoryProvider` で差し替え可能（ファイル／DB に保持する自前プロバイダも実装できる）
+- ホスト型向けには `AgentSessionStore` 抽象（Save／Get／GetOrCreate／Delete。キーは `AgentSessionStoreKey` でエージェントID等のパーティション付き）があり、組み込み実装は `InMemoryAgentSessionStore`。当アプリは単一プロセス常駐なので、まずは「セッションJSONを state.json と並べてファイル保存」で足りる
+
+**2. 文脈圧縮・履歴削減（組み込みあり。ただし実験的機能）**
+- `Microsoft.Agents.AI.Compaction` 名前空間の `CompactionProvider`（`AIContextProvider` の一種）を `ChatClientAgentOptions.AIContextProviders` に入れる。実行のたびにメッセージを原子的グループ（ツール呼び出しとその結果は分離しない）に整理してから戦略を適用し、残ったメッセージだけをモデルへ送る
+- 戦略: `SummarizationCompactionStrategy`（LLM要約。要約用に別途 `IChatClient` を渡す。小さいモデル推奨、要約プロンプト差し替え可、直近グループの最小保持数を指定可）／ `ToolResultCompactionStrategy`（古いツール結果を簡潔な記録へ畳む）／ `SlidingWindowCompactionStrategy`（古いターンを落とす）／ `TruncationCompactionStrategy`（古いグループを落とす）／ `ContextWindowCompactionStrategy`（モデルの文脈窓サイズから閾値を導出する複合）／ `PipelineCompactionStrategy`（戦略の連結）／ `ChatReducerCompactionStrategy`（Microsoft.Extensions.AI の `IChatReducer` 橋渡し）
+- トリガー: `CompactionTriggers` の `TokensExceed`／`MessagesExceed`／`TurnsExceed`／`GroupsExceed` 等を、戦略ごとに「発動条件（trigger）」と「停止条件（target）」として設定する。`All`／`Any` で合成可
+- 注意1: 実験的機能のため、利用には `#pragma warning disable MAAI001` が必要（Learn 明記。アセンブリ内にも診断ID MAAI001 を確認）。将来バージョンで API が変わり得る
+- 注意2: 圧縮が効くのは「エージェントが自前で履歴を保持する」構成のみ（Learn 明記）。サービス側で会話状態を管理する構成（Responses API の store 有効時など）では効果がない。現行ランナーは Responses クライアント経由のため、Phase A の実装時に「履歴がクライアント側（ChatHistoryProvider）に残る構成になっているか」を最初に実測確認する。サービスが会話IDを返すと履歴管理が競合し得ることは、`ChatClientAgentOptions` の ChatHistoryProviderConflict 系オプションの存在からも分かる
+- 補助線: `InMemoryChatHistoryProvider` 自体にも `IChatReducer`（`MessageCountingChatReducer` 等）を `ReducerTriggerEvent` 付きで設定でき、保存される履歴側の削減も可能
+
+**3. 複数エージェントの協調（別パッケージ `Microsoft.Agents.AI.Workflows`）**
+- 現行プロジェクトは未参照。追加すると使えるもの: `WorkflowBuilder`（エグゼキュータ＋エッジのグラフ実行、チェックポイントと再開）、`AgentWorkflowBuilder` の既製パターン = Sequential（逐次）／Concurrent（並列＋集約）／Handoff（担当への引き継ぎ）／Group Chat（マネージャが発言順を決める。RoundRobin は組み込み、カスタムマネージャ可）／Magentic（計画マネージャ＋進捗台帳による動的計画。資料により実験的扱い）
+- ワークフロー自体を `AsAIAgent` でエージェントとして包める。ワークフローのセッションも同じ Serialize／Deserialize で永続化できる（内部エージェントの Id／Name を安定させる必要がある）
+
+**4. エージェントごとの文脈の持ち方（公式パターン）**
+- エージェントごとに `AIAgent` インスタンスを分け、`ChatClientAgentOptions`（Id／Name／Description／ChatOptions.Instructions／ChatHistoryProvider／AIContextProviders）を個別に設定するのが基本形
+- 役割固有の文脈（担当範囲、状態の要約など）の注入は `AIContextProvider`（実行前後にフックする基底クラス）で担う
+
+### 役割分担（目標構成）
+
+| 役割 | 担当 | 文脈の持ち方 |
+|------|------|--------------|
+| 窓口（人格・会話） | 上司役との会話専任。報告の提示、確認事項の提示と応答の受け取り、決まったことの下位への伝達 | 継続セッション（最長命）。圧縮は要約戦略を主とし、決定事項は状態ストアへ書き出してから圧縮する（決定を文脈だけに置かない） |
+| プランナー | 長期ゴールと進捗の番人。現状把握、短期ゴールの生成と優先付け、バックログ管理、振り返り。現行の Propose を置き換える | 継続セッション。直近のサイクル報告を文脈に保持し、古い分は要約圧縮する。進捗の正本は状態ストア |
+| 作業エージェント群 | 短期ゴールの実行役。目的・スキル別に分かれ、独立したゴール同士は並列実行可 | タスク内のみの使い捨てセッション。完了時に成果物・証拠・要約だけをプランナー／状態ストアへ返す。原則圧縮不要（長いタスクでは ToolResult 圧縮を検討） |
+| 検証 | 自己検証の判定 | 実行側と文脈を共有しない独立セッションを維持する（独立性の担保）。渡すのは検証基準と証拠のみ。現行どおり |
+
+### 原則
+- **状態の正本は状態ストア（AgentState）に置く。** 各エージェントの文脈（セッション）は作業用の記憶であり、決定事項・進捗・報告は必ず状態ストアへ記録する。文脈の圧縮・破棄で事実が消えないようにする
+- セッションは役割ごとに分離し、`SerializeSessionAsync` で state.json と並べて永続化する（再起動後に各役割の文脈を復元できる）
+- 並列ワーカーの競合制約: 当面は読み取り中心のタスクに限るか、作業ルート配下に担当フォルダを分けて書き込み範囲を分離する。同一ファイルへの同時書き込みは禁止し、コード側で強制する
+- 検証の独立性は崩さない: ワークフロー化しても検証は別セッション・別文脈のままにする
+
+### 段階移行
+いずれもロードマップ Phase 4「拡張」（文脈圧縮など）の先行検討として Issue 化する。
+
+- **Phase A: プランナーの文脈継続** — Propose を継続セッション化する（セッション永続化＋直近のサイクル報告を文脈に含める）。`CompactionProvider`（要約戦略）を適用する。前提として「履歴がクライアント側に残る構成か」の実測確認を含む
+- **Phase B: 作業エージェントの分離と並列** — Execute をスキル・目的別の作業エージェントとして独立させ、独立ゴールの並列実行（`Microsoft.Agents.AI.Workflows` の Concurrent 等の利用を検討）と作業ルート競合の制約を入れる
+- **Phase C: 窓口エージェント** — 上司役との会話を担う人格エージェントを新設し、報告提示・確認応答の仲介を移す。画面UIとの役割分担もここで整理する

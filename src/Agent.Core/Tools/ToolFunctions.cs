@@ -53,17 +53,6 @@ public sealed class FileToolFunctions
         return $"書き込みました: {relativePath}（{content.Length} 文字）";
     }
 
-    [Description("ファイル内の文字列を完全一致で置換する。複数ヒット時は allowMultiple が必要。")]
-    public async Task<string> ReplaceTextAsync(
-        [Description("ファイルの相対パス")] string relativePath,
-        [Description("置換元の文字列")] string oldText,
-        [Description("置換後の文字列")] string newText,
-        [Description("複数ヒットをまとめて置換するか")] bool allowMultiple = false)
-    {
-        var count = await _files.ReplaceTextAsync(relativePath, oldText, newText, allowMultiple);
-        return $"{count} 件を置換しました: {relativePath}";
-    }
-
     [Description("ファイル内を正規表現で置換する。replacement では $1 などのグループ参照が使える。")]
     public async Task<string> ReplaceRegexAsync(
         [Description("ファイルの相対パス")] string relativePath,
@@ -147,8 +136,6 @@ public static class ExecuteToolBuilder
                 "作業ルート内のテキストファイルを読む（行範囲の部分読み込み可）。"));
             tools.Add(Create(host, nameof(FileToolFunctions.WriteTextAsync), "file_write",
                 "作業ルート内にテキストファイルを書き出す。抽出結果やレポートの保存に使う。"));
-            tools.Add(Create(host, nameof(FileToolFunctions.ReplaceTextAsync), "file_replace",
-                "ファイル内の文字列を完全一致で置換する。"));
             tools.Add(Create(host, nameof(FileToolFunctions.ReplaceRegexAsync), "file_replace_regex",
                 "ファイル内を正規表現で置換する。"));
         }

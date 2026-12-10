@@ -181,17 +181,59 @@ public sealed class AgentSettings
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "WindowsAutonomousAgent", "sessions", "planner-session.json");
 
+    /// <summary>プランナー文脈圧縮トリガーの安全な既定値（推定トークン数）。</summary>
+    public const int DefaultPlannerCompactionTriggerTokens = 200000;
+
+    /// <summary>プランナー文脈圧縮ターゲットの安全な既定値（推定トークン数）。</summary>
+    public const int DefaultPlannerCompactionTargetTokens = 100000;
+
     /// <summary>
     /// プランナーセッションの文脈圧縮（CompactionProvider）が発動する入力トークン数の
     /// 目安（trigger）。履歴の推定トークン数がこれを超えたら要約圧縮を始める。
+    /// 直接指定する場合のみ使い、通常は環境変数／.env で上書きできる
+    /// ResolvedPlannerCompactionTriggerTokens を参照すること。
     /// </summary>
-    public int PlannerCompactionTriggerTokens { get; set; } = 32000;
+    public int PlannerCompactionTriggerTokens { get; set; } = DefaultPlannerCompactionTriggerTokens;
 
     /// <summary>
     /// 文脈圧縮の停止条件（target）。圧縮は履歴の推定トークン数がこの値を下回るまで進める。
     /// trigger より小さい値にすること。
     /// </summary>
-    public int PlannerCompactionTargetTokens { get; set; } = 16000;
+    public int PlannerCompactionTargetTokens { get; set; } = DefaultPlannerCompactionTargetTokens;
+
+    /// <summary>
+    /// 実際に使う圧縮トリガー。環境変数／.env の AGENT_PLANNER_COMPACT_TRIGGER_TOKENS が
+    /// あればそちらを優先する。解釈できない値や 0 以下の値は安全な既定に倒す。
+    /// </summary>
+    public int ResolvedPlannerCompactionTriggerTokens
+    {
+        get
+        {
+            var configured = GetConfiguredValue("AGENT_PLANNER_COMPACT_TRIGGER_TOKENS");
+            var value = int.TryParse(configured, out var parsed) ? parsed : PlannerCompactionTriggerTokens;
+            return value > 0 ? value : DefaultPlannerCompactionTriggerTokens;
+        }
+    }
+
+    /// <summary>
+    /// 実際に使う圧縮ターゲット。環境変数／.env の AGENT_PLANNER_COMPACT_TARGET_TOKENS が
+    /// あればそちらを優先する。解釈できない値や 0 以下の値は安全な既定に倒し、
+    /// トリガー以上になってしまう場合はトリガーの半分に倒す（圧縮が成立する形を保つ）。
+    /// </summary>
+    public int ResolvedPlannerCompactionTargetTokens
+    {
+        get
+        {
+            var configured = GetConfiguredValue("AGENT_PLANNER_COMPACT_TARGET_TOKENS");
+            var value = int.TryParse(configured, out var parsed) ? parsed : PlannerCompactionTargetTokens;
+            if (value <= 0)
+            {
+                value = DefaultPlannerCompactionTargetTokens;
+            }
+            var trigger = ResolvedPlannerCompactionTriggerTokens;
+            return value < trigger ? value : Math.Max(1, trigger / 2);
+        }
+    }
 
     /// <summary>スキルフォルダの場所。</summary>
     public string SkillsRoot { get; set; } = "skills";

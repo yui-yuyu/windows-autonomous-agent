@@ -220,18 +220,18 @@ public sealed class MafAgentRunner : IAgentRunner
 
     /// <summary>
     /// 文脈圧縮プロバイダを作る。要約戦略を主とし、トリガーはトークン数ベース
-    /// （AgentSettings の PlannerCompactionTriggerTokens / TargetTokens）。
+    /// （AgentSettings の ResolvedPlannerCompactionTriggerTokens / TargetTokens）。
     /// 要約生成にも同じ store=false クライアントを使う。実験的 API のため MAAI001 を抑止する。
     /// </summary>
 #pragma warning disable MAAI001
     private CompactionProvider CreateCompactionProvider(IChatClient chatClient)
     {
-        var triggerTokens = Math.Max(10, _settings.PlannerCompactionTriggerTokens);
-        var targetTokens = Math.Clamp(_settings.PlannerCompactionTargetTokens, 5, triggerTokens - 1);
+        var triggerTokens = Math.Max(10, _settings.ResolvedPlannerCompactionTriggerTokens);
+        var targetTokens = Math.Clamp(_settings.ResolvedPlannerCompactionTargetTokens, 5, triggerTokens - 1);
         var strategy = new SummarizationCompactionStrategy(
             chatClient,
             CompactionTriggers.TokensExceed(triggerTokens),
-            minimumPreservedGroups: 6,
+            minimumPreservedGroups: 10,
             summarizationPrompt: PlannerSummarizationPrompt,
             target: CompactionTriggers.TokensBelow(targetTokens));
         return new CompactionProvider(strategy);

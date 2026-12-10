@@ -37,6 +37,12 @@ namespace Agent.Core.Engine;
 /// ツールごとの使い方（ツール基準スキル: skills/tools/＜id＞/SKILL.md）があれば、
 /// 実際に渡したツールの分だけ本文を指示へ追加する。
 /// Propose / Verify にはツールを渡さない（Verify は基準と証拠だけで判定させる）。
+/// 検証フィードバックループ: Verify が不合格の場合、エンジンが検証メモ（notes）を
+/// 次の Execute のプロンプトへ「前回の検証で不合格になった指摘」として渡し、改善して
+/// 再実行させる。Verify の notes がそのまま改善指示になるため、判定理由は基準単位で
+/// 具体的に書かせる。判定の物差しは固定された基準のみとし、基準外の要求で落とさない
+/// （Issue #14）。リトライ上限後も不合格なら、Escalation 専用セッションが試行履歴から
+/// 残る論点と推奨案を作り、上司役へは提案形式で確認を求める。
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner
 {
@@ -232,7 +238,7 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     public async Task<ExecutionResult> ExecuteAsync(
-        ShortTermGoal goal, CancellationToken cancellationToken)
+        ShortTermGoal goal, string? verificationFeedback, CancellationToken cancellationToken)
     {
         var workRoot = _settings.ResolvedWorkRoot;
         var instructions = ExecuteInstructions;
@@ -311,6 +317,12 @@ public sealed class MafAgentRunner : IAgentRunner
             - 予算ステップ数: {goal.BudgetSteps}
             - 作業ルート: {workRoot}（対象フォルダや成果物はこの配下に置くこと。ファイルツールのパスはこの配下の相対パス）
             {(toolNotes.Count == 0 ? string.Empty : "- ツールに関する注意:\n" + string.Join("\n", toolNotes.Select(n => $"  - {n}")))}
+            {(string.IsNullOrWhiteSpace(verificationFeedback) ? string.Empty : $"""
+            - 前回の検証で不合格になった指摘（再実行にあたっての改善指示）:
+            {verificationFeedback}
+            検証基準は前回から変更されていません。指摘された基準について、検証担当が証拠だけから
+            確認できる形で、成果物と証拠を整え直してください。
+            """)}
             """;
         var (text, usage) = await RunOnceAsync(
             "execute", "Executor", instructions, prompt, cancellationToken, tools);
@@ -352,10 +364,62 @@ public sealed class MafAgentRunner : IAgentRunner
         return new VerificationResult(dto.Passed, dto.Notes, usage);
     }
 
+    public async Task<EscalationSummaryResult> SummarizeEscalationAsync(
+        ShortTermGoal goal, IReadOnlyList<CycleAttempt> attempts, CancellationToken cancellationToken)
+    {
+        // 試行履歴（実行概要と検証の指摘）から、残る論点と推奨案を短い専用セッションで作る。
+        // 応答はプレーンテキスト（JSONにしない）。パース不能という失敗モードを持たない代わりに、
+        // 空応答は例外としてエンジン側のテンプレート・フォールバックに倒す。
+        var prompt = $"""
+            次の短期ゴールは、改善リトライを重ねても自己検証が不合格でした。
+            上司役へは「方針を教えてください」ではなく、残る論点と推奨案を示す提案形式で確認を求めます。
+            試行履歴を読んで、「残る論点」と「推奨案」を作成してください。
+
+            - 短期ゴール: {goal.Title}
+            - 狙い: {goal.Rationale}
+            - 期待する成果物: {goal.ExpectedArtifact}
+            - 検証基準（固定）:
+            {string.Join("\n", goal.Criteria.Select(c => $"- {c}"))}
+            - 試行履歴:
+            {string.Join("\n", attempts.Select(a =>
+                $"  - {a.AttemptNumber}回目: 実行概要「{a.ExecutionSummary}」／検証: {(a.VerificationPassed ? "合格" : "不合格")}（{a.VerificationNotes}）"))}
+            """;
+        var (text, usage) = await RunOnceAsync(
+            "escalation", "EscalationAdvisor", EscalationInstructions, prompt, cancellationToken);
+        var (remainingIssues, recommendation) = SplitEscalationText(text);
+        return new EscalationSummaryResult(remainingIssues, recommendation, usage);
+    }
+
+    /// <summary>
+    /// 推奨案セッションの応答（【残る論点】【推奨案】の2見出し）を2項目に分ける。
+    /// 見出しが解釈できない場合は全文を残る論点側に入れ、推奨案は汎用文にする
+    /// （エンジン側のテンプレート・フォールバックとは別に、ここでも落とさない）。
+    /// </summary>
+    private static (string RemainingIssues, string Recommendation) SplitEscalationText(string text)
+    {
+        var trimmed = (text ?? string.Empty).Trim();
+        var marker = trimmed.IndexOf("【推奨案】", StringComparison.Ordinal);
+        if (marker < 0)
+        {
+            return (trimmed,
+                "上記の残る論点を確認のうえ、承認／方向修正／やり直しのいずれかで応答してください。");
+        }
+        var issues = trimmed[..marker].Replace("【残る論点】", string.Empty).Trim();
+        var recommendation = trimmed[(marker + "【推奨案】".Length)..].Trim();
+        return (issues.Length == 0 ? "（残る論点の抽出に失敗しました）" : issues,
+            recommendation.Length == 0
+                ? "上記の残る論点を確認のうえ、承認／方向修正／やり直しのいずれかで応答してください。"
+                : recommendation);
+    }
+
     private const string ProposeInstructions = """
         あなたは自律エージェントの計画担当です。長期ゴールに向けて、次に取り組むべき短期ゴールを提案します。
         応答はJSON配列のみを返してください。説明文やコードフェンスは付けないでください。
         形式: [{"title":"...","rationale":"...","expectedArtifact":"...","criteria":["...", "..."],"budgetSteps":10,"skillName":null}]
+        criteria（検証基準）は、成果物や記録（ファイルの有無・内容、件数、ログなど）から後から確認できる形で、
+        具体的に書いてください。確認のしようがない基準は書かないでください。
+        タスクに合うスキルが利用可能なスキル一覧にある場合は、必ず skillName にそのスキル名を指定してください
+        （例: 文書の抽出・要約には doc-summary）。スキルを指定しないと、そのスキル専用のCLIツールが実行時に使えません。
         """;
 
     private const string ExecuteInstructions = """
@@ -367,9 +431,26 @@ public sealed class MafAgentRunner : IAgentRunner
 
     private const string VerifyInstructions = """
         あなたは自律エージェントの検証担当です。実行担当とは独立に、検証基準と証拠だけから合否を判定します。
-        基準を満たす証拠が不足している場合は不合格にしてください。推測で合格にしないでください。
+        判定の物差しは、提示された検証基準のみです。基準に書かれていない要求を理由に不合格にしてはいけません
+        （例: 成果物が文書であるゴールに対して、実際に処理を実行した証跡を求めること）。
+        各基準について、証拠から確認できるかを基準単位で判定してください。証拠が不足して確認できない基準が
+        ある場合は、その基準を確認できないことを理由に不合格にしてください。推測で合格にしないでください。
+        notes には、基準ごとに「確認できた／確認できない（理由）」が分かるよう判定理由を書いてください。
+        不合格の場合は、実行担当が次に何を直せばよいかも具体的に書いてください（この notes がそのまま
+        改善指示として実行担当へ渡ります）。
         応答はJSONオブジェクトのみを返してください。説明文やコードフェンスは付けないでください。
         形式: {"passed":true,"notes":"判定理由"}
+        """;
+
+    private const string EscalationInstructions = """
+        あなたは自律エージェントの報告担当です。改善を重ねても自己検証が不合格だった短期ゴールについて、
+        上司役への確認文の材料を作成します。
+        出力はプレーンテキストで、次の2つの見出しを使ってください。JSONやコードフェンスは付けないでください。
+        【残る論点】
+        どの検証基準が、なぜまだ確認できないのか。試行履歴に根拠を求め、憶測で書かないでください。
+        【推奨案】
+        上司役に推奨する次の一手（例: このまま承認して次へ進む／証拠の形式を変えて再実行する／
+        ゴールの分割や基準の見直しを検討する）を、理由とともに1つ挙げてください。
         """;
 
     /// <summary>LLM応答からJSON部分を取り出してパースする。失敗したら null。</summary>

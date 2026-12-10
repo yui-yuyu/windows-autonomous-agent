@@ -180,6 +180,26 @@ public sealed class AgentSettings
     /// <summary>1サイクルの上限ステップ数（停止条件）。</summary>
     public int MaxStepsPerCycle { get; set; } = 20;
 
+    /// <summary>
+    /// 検証不合格時に、検証の指摘をフィードバックして改善・再実行する上限回数。
+    /// 既定は2回（＝最大3回実行）。検証基準はリトライを通じて固定したままにする。
+    /// </summary>
+    public int MaxVerificationRetries { get; set; } = 2;
+
+    /// <summary>
+    /// 実際に使う改善リトライ上限。環境変数／.env の AGENT_MAX_VERIFICATION_RETRIES が
+    /// あればそちらを優先する。負値や解釈できない値は丸める／既定に倒す。
+    /// </summary>
+    public int ResolvedMaxVerificationRetries
+    {
+        get
+        {
+            var configured = GetConfiguredValue("AGENT_MAX_VERIFICATION_RETRIES");
+            var value = int.TryParse(configured, out var parsed) ? parsed : MaxVerificationRetries;
+            return Math.Max(0, value);
+        }
+    }
+
     /// <summary>ログオン時の自動起動（設定で選択）。</summary>
     public bool AutoStartOnLogon { get; set; }
 }

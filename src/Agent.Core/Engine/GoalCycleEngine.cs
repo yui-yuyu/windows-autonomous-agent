@@ -19,19 +19,27 @@ public enum CyclePhase
 /// <summary>
 /// ゴールサイクル: 現状把握 → 短期ゴール生成 → 実行 → 自己検証 → 振り返り・状態更新 → 継続判定。
 /// 内側の実行だけを IAgentRunner（将来はMAF）に委ねる。
-/// 確認型事項（検証不合格・長期ゴール変更提案など）が出たサイクルでは確認待ちで停止し、
-/// 上司役の応答（承認／方向修正／やり直し／ゴール更新）があるまで次へ進まない。
+/// 検証が不合格の場合は、まず検証の指摘をフィードバックして改善・再実行を上限まで
+/// 自分で試す（検証フィードバックループ）。それでも不合格なら、試行の経過と残る論点・
+/// 推奨案を添えた「提案形式」で確認待ちにする。
+/// 確認型事項（リトライ上限後も検証不合格・長期ゴール変更提案など）が出たサイクルでは
+/// 確認待ちで停止し、上司役の応答（承認／方向修正／やり直し／ゴール更新）があるまで次へ進まない。
 /// </summary>
 public sealed class GoalCycleEngine
 {
     private readonly IAgentRunner _runner;
     private readonly AgentState _state;
+    private readonly int _maxVerificationRetries;
 
-    public GoalCycleEngine(IAgentRunner runner, AgentState state)
+    public GoalCycleEngine(IAgentRunner runner, AgentState state, int maxVerificationRetries = 2)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _state = state ?? throw new ArgumentNullException(nameof(state));
+        _maxVerificationRetries = Math.Max(0, maxVerificationRetries);
     }
+
+    /// <summary>検証不合格時の改善リトライ上限（回数）。実行は最大で 1＋この値 回まで行う。</summary>
+    public int MaxVerificationRetries => _maxVerificationRetries;
 
     public AgentState State => _state;
     public CyclePhase Phase { get; private set; } = CyclePhase.Assessing;
@@ -130,28 +138,88 @@ public sealed class GoalCycleEngine
             Log?.Invoke($"[cycle {cycleNumber}] 短期ゴール決定: 『{goal.Title}』 検証基準 {goal.Criteria.Count} 件を固定");
         }
 
-        // 3. 実行
-        Phase = CyclePhase.Executing;
-        var execution = await _runner.ExecuteAsync(goal, cancellationToken);
+        // 3. 実行 → 4. 自己検証（検証フィードバックループ）
+        // 不合格なら検証の指摘を次の実行へ渡して改善・再実行し、再検証までを1試行とする。
+        // 検証基準はリトライを通じて固定したまま（事後に緩めない）。実行自体の例外は
+        // 従来どおり呼び出し側へ伝播させ、リトライ対象にしない。
+        var attempts = new List<CycleAttempt>();
+        var attemptsUsage = TokenUsage.Zero;
+        ExecutionResult execution = null!;
+        VerificationResult verification = null!;
+        string? verificationFeedback = null;
+        var maxAttempts = 1 + _maxVerificationRetries;
+        for (var attemptNo = 1; ; attemptNo++)
+        {
+            if (attemptNo > 1)
+            {
+                Log?.Invoke($"[cycle {cycleNumber}] 改善リトライ {attemptNo - 1}/{_maxVerificationRetries}: " +
+                            "前回の検証指摘をフィードバックして再実行します（検証基準は固定のまま）");
+            }
+            Phase = CyclePhase.Executing;
+            execution = await _runner.ExecuteAsync(goal, verificationFeedback, cancellationToken);
+
+            Phase = CyclePhase.Verifying;
+            goal.Status = ShortTermGoalStatus.Verifying;
+            verification = await _runner.VerifyAsync(goal, execution, cancellationToken);
+
+            var attemptUsage = execution.Usage.Add(verification.Usage).Normalized();
+            attemptsUsage = attemptsUsage.Add(attemptUsage);
+            attempts.Add(new CycleAttempt
+            {
+                AttemptNumber = attemptNo,
+                ExecutionSummary = execution.Summary,
+                Evidence = execution.Evidence.ToList(),
+                VerificationPassed = verification.Passed,
+                VerificationNotes = verification.Notes,
+                InputTokens = attemptUsage.InputTokens,
+                OutputTokens = attemptUsage.OutputTokens,
+                TotalTokens = attemptUsage.TotalTokens,
+                CachedReadTokens = attemptUsage.CachedReadTokens,
+                CacheWriteTokens = attemptUsage.CacheWriteTokens,
+            });
+            Log?.Invoke($"[cycle {cycleNumber}] 試行 {attemptNo}/{maxAttempts}: " +
+                        $"自己検証 {(verification.Passed ? "合格" : "不合格")} - {verification.Notes}");
+
+            if (verification.Passed || attemptNo >= maxAttempts)
+            {
+                break;
+            }
+            // 次の試行へ、不合格だった基準と理由（検証メモ）をそのまま渡す
+            verificationFeedback = verification.Notes;
+        }
+
         goal.ResultSummary = execution.Summary;
         goal.Evidence = execution.Evidence.ToList();
-
-        // 4. 自己検証（基準と証拠だけで判定）
-        Phase = CyclePhase.Verifying;
-        goal.Status = ShortTermGoalStatus.Verifying;
-        var verification = await _runner.VerifyAsync(goal, execution, cancellationToken);
         goal.VerificationNotes = verification.Notes;
         goal.Status = verification.Passed ? ShortTermGoalStatus.Completed : ShortTermGoalStatus.Failed;
         goal.CompletedAt = DateTimeOffset.Now;
+
+        // リトライ上限まで不合格なら、上司役へは「質問」ではなく提案形式で出す材料を作る。
+        // 生成に失敗してもエスカレーション自体は止めず、テンプレート文へフォールバックする。
+        EscalationSummaryResult? escalationSummary = null;
+        if (!verification.Passed)
+        {
+            try
+            {
+                escalationSummary = await _runner.SummarizeEscalationAsync(
+                    goal, attempts, cancellationToken);
+                attemptsUsage = attemptsUsage.Add(escalationSummary.Usage);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Log?.Invoke($"[cycle {cycleNumber}] 推奨案の生成に失敗したためテンプレートで代替します: {ex.Message}");
+                escalationSummary = null;
+            }
+        }
 
         // 5. 振り返りと状態更新
         Phase = CyclePhase.Updating;
         _state.CycleCount = cycleNumber;
         _state.LastUpdatedAt = DateTimeOffset.Now;
 
-        // トークン消費: サイクル合計を報告へ、累計を状態へ積む
+        // トークン消費: サイクル合計（全試行＋推奨案生成を含む）を報告へ、累計を状態へ積む
         var cycleUsage = (proposalsResult?.Usage ?? TokenUsage.Zero)
-            .Add(execution.Usage).Add(verification.Usage).Normalized();
+            .Add(attemptsUsage).Normalized();
         _state.TotalInputTokens += cycleUsage.InputTokens;
         _state.TotalOutputTokens += cycleUsage.OutputTokens;
         _state.TotalTokens += cycleUsage.TotalTokens;
@@ -162,11 +230,13 @@ public sealed class GoalCycleEngine
                     $"出力 {cycleUsage.OutputTokens} / 合計 {cycleUsage.TotalTokens}" +
                     $"（累計 {_state.TotalTokens}）");
 
-        // 確認型事項の判定: 検証不合格、または長期ゴールの変更提案がある場合は上司役の確認が要る
+        // 確認型事項の判定: リトライ上限まで行っても検証不合格、または長期ゴールの
+        // 変更提案がある場合は上司役の確認が要る。検証不合格の場合は「方針を教えて」
+        // ではなく、試行の経過・残る論点・推奨案を添えた提案形式で出す。
         var escalationReasons = new List<string>();
         if (!verification.Passed)
         {
-            escalationReasons.Add("自己検証が不合格でした。方針の確認をお願いします。");
+            escalationReasons.Add(BuildVerificationEscalation(attempts, escalationSummary));
             goal.Status = ShortTermGoalStatus.Escalated;
         }
         var goalChangeProposal = proposalsResult?.LongTermGoalChangeProposal;
@@ -176,7 +246,9 @@ public sealed class GoalCycleEngine
         }
         string? escalation = escalationReasons.Count > 0 ? string.Join(" ", escalationReasons) : null;
         string? noEscalationReason = escalation is null
-            ? "検証基準を満たし、不可逆操作も無かったため自己完結で進行。"
+            ? attempts.Count > 1
+                ? $"検証不合格から改善リトライ {attempts.Count - 1} 回で立て直し、検証基準を満たしたため自己完結で進行。"
+                : "検証基準を満たし、不可逆操作も無かったため自己完結で進行。"
             : null;
 
         var report = new CycleReport
@@ -191,6 +263,7 @@ public sealed class GoalCycleEngine
             VerificationEvidence = goal.Evidence.ToList(),
             VerificationPassed = verification.Passed,
             VerificationNotes = verification.Notes,
+            Attempts = attempts,
             ProgressNote = $"長期ゴール『{_state.CurrentGoal?.Title}』へ1サイクル前進（通算 {cycleNumber} サイクル）。",
             NextProposal = _state.Backlog
                 .Where(i => i.Status == BacklogItemStatus.Pending)
@@ -228,6 +301,49 @@ public sealed class GoalCycleEngine
         }
         return report;
     }
+
+    /// <summary>
+    /// 検証不合格時の確認事項を「提案形式」で組み立てる。
+    /// 試行ごとの改善経過の要約＋残る論点＋推奨案を含める。
+    /// 推奨案の生成に失敗していた場合（summary が null）は、試行要約と最後の検証指摘から
+    /// テンプレートで代替し、エスカレーション自体は止めない。
+    /// </summary>
+    private static string BuildVerificationEscalation(
+        IReadOnlyList<CycleAttempt> attempts, EscalationSummaryResult? summary)
+    {
+        var lines = new List<string>
+        {
+            attempts.Count > 1
+                ? $"自己検証が不合格で、改善リトライ {attempts.Count - 1} 回（計 {attempts.Count} 回実行）でも合格に届きませんでした。"
+                : "自己検証が不合格でした（改善リトライ上限 0 回のため、そのまま確認に回します）。",
+            "【試行の経過】",
+        };
+        lines.AddRange(attempts.Select(a =>
+            $"- {a.AttemptNumber}回目: {TruncateForEscalation(a.ExecutionSummary)}" +
+            $" → {(a.VerificationPassed ? "合格" : "不合格")}（{TruncateForEscalation(a.VerificationNotes)}）"));
+        if (summary is not null)
+        {
+            lines.Add("【残る論点】");
+            lines.Add(summary.RemainingIssues);
+            lines.Add("【推奨案】");
+            lines.Add(summary.Recommendation);
+        }
+        else
+        {
+            // テンプレート代替: 最後の検証指摘を残る論点とし、応答の選択肢を推奨欄に示す
+            var lastNotes = attempts.Count > 0 ? attempts[^1].VerificationNotes : string.Empty;
+            lines.Add("【残る論点】");
+            lines.Add(string.IsNullOrWhiteSpace(lastNotes) ? "（検証メモなし）" : lastNotes);
+            lines.Add("【推奨案】");
+            lines.Add("（推奨案を自動生成できませんでした）上記の試行経過と残る論点を確認のうえ、" +
+                      "承認／方向修正／やり直しのいずれかで応答してください。");
+        }
+        return string.Join("\n", lines);
+    }
+
+    /// <summary>確認事項の経過欄向けに、1項目を短く丸める（全文は試行履歴側に残る）。</summary>
+    private static string TruncateForEscalation(string text) =>
+        text.Length <= 120 ? text : text[..120] + "…";
 
     /// <summary>
     /// 確認待ちの報告へ上司役の応答を記録し、確認待ちを解除する。

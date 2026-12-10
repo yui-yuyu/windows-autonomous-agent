@@ -4,12 +4,22 @@ namespace Agent.Core.Engine;
 
 /// <summary>
 /// 骨格用のダミー実装。MAF／Azure 接続前の配線確認に使う。
+/// 決定的な再現ルール:
+/// - 3の倍数のサイクルでは長期ゴール変更提案を出し、確認型報告（確認待ち）を再現する。
+/// - 最初のサイクルの短期ゴールは「検証フィードバックループ」の再現用に、初回の検証で
+///   証跡不足を指摘して不合格になり、指摘を受けて再実行すると合格する。
 /// </summary>
 public sealed class DummyAgentRunner : IAgentRunner
 {
+    private int _proposeCallCount;
+    private string? _feedbackDemoGoalTitle;
+    private bool _feedbackDemoArmed;
+    private readonly Dictionary<string, int> _executionCounts = new();
+
     public Task<ProposalsResult> ProposeShortTermGoalsAsync(
         AgentState state, CancellationToken cancellationToken)
     {
+        _proposeCallCount++;
         var goalTitle = state.CurrentGoal?.Title ?? "（長期ゴール未設定）";
         IReadOnlyList<ShortTermGoalProposal> proposals = new[]
         {
@@ -27,6 +37,13 @@ public sealed class DummyAgentRunner : IAgentRunner
                 BudgetSteps: 20,
                 SkillName: "doc-summary"),
         };
+        if (_proposeCallCount == 1)
+        {
+            // 検証フィードバックループの再現対象は、最初のサイクルで選ばれる短期ゴール。
+            // 同じタイトルのゴールが次サイクル以降も提案されるため、再現は初回の一度きりにする。
+            _feedbackDemoGoalTitle = proposals[0].Title;
+            _feedbackDemoArmed = true;
+        }
         // ダミーは API を呼ばないためトークン消費は 0
         // 決定的ルール: 3の倍数のサイクルでは長期ゴール変更提案を出し、確認型報告（確認待ち）を再現する。
         // それ以外のサイクルは通常報告として止まらず流れる。
@@ -47,8 +64,19 @@ public sealed class DummyAgentRunner : IAgentRunner
     }
 
     public Task<ExecutionResult> ExecuteAsync(
-        ShortTermGoal goal, CancellationToken cancellationToken)
+        ShortTermGoal goal, string? verificationFeedback, CancellationToken cancellationToken)
     {
+        _executionCounts[goal.Id] = _executionCounts.GetValueOrDefault(goal.Id) + 1;
+        if (verificationFeedback is not null)
+        {
+            // 指摘を受けての再実行: 証跡を補って改善した体にする
+            var improved = new ExecutionResult(
+                Succeeded: true,
+                Summary: $"（ダミー実行・改善版）検証の指摘を踏まえて『{goal.Title}』を改善し、証跡を補って再実行しました。",
+                Evidence: new[] { "dummy://no-artifact", "dummy://inventory-memo", "dummy://open-issues-list" },
+                Usage: TokenUsage.Zero);
+            return Task.FromResult(improved);
+        }
         var result = new ExecutionResult(
             Succeeded: true,
             Summary: $"（ダミー実行）短期ゴール『{goal.Title}』を実行した体で完了扱いにしました。",
@@ -60,10 +88,35 @@ public sealed class DummyAgentRunner : IAgentRunner
     public Task<VerificationResult> VerifyAsync(
         ShortTermGoal goal, ExecutionResult result, CancellationToken cancellationToken)
     {
+        // 検証フィードバックループの決定的再現: 再現対象ゴールは初回実行の証拠だけでは
+        // 「棚卸しメモが作成されている」を確認できないとして落とし、再実行後は合格にする。
+        if (_feedbackDemoArmed
+            && goal.Title == _feedbackDemoGoalTitle
+            && _executionCounts.GetValueOrDefault(goal.Id) <= 1)
+        {
+            _feedbackDemoArmed = false;
+            return Task.FromResult(new VerificationResult(
+                Passed: false,
+                Notes: "（ダミー検証）基準「棚卸しメモが作成されている」について、証拠が成果物参照のみで" +
+                       "メモ自体を確認できないため不合格。メモのパスと内容の抜粋を証拠に加えてください。",
+                Usage: TokenUsage.Zero));
+        }
         var passed = result.Succeeded && goal.Criteria.Count > 0;
         var notes = passed
             ? "（ダミー検証）証拠が提示され、検証基準が固定されていたため合格扱い。"
             : "（ダミー検証）証拠不足または検証基準未設定のため不合格。";
         return Task.FromResult(new VerificationResult(passed, notes, TokenUsage.Zero));
+    }
+
+    public Task<EscalationSummaryResult> SummarizeEscalationAsync(
+        ShortTermGoal goal, IReadOnlyList<CycleAttempt> attempts, CancellationToken cancellationToken)
+    {
+        var result = new EscalationSummaryResult(
+            RemainingIssues:
+                $"（ダミー）{attempts.Count} 回の試行でも、検証基準の一部が証拠から確認できていません。",
+            Recommendation:
+                "（ダミー推奨案）不足している証拠を成果物へ追加する方針で承認し、次サイクルで補完させることを推奨します。",
+            Usage: TokenUsage.Zero);
+        return Task.FromResult(result);
     }
 }

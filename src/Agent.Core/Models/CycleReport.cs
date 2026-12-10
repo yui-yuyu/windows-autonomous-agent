@@ -18,8 +18,13 @@ public sealed class CycleReport
     /// <summary>自己検証の証拠。</summary>
     public List<string> VerificationEvidence { get; set; } = new();
     public bool VerificationPassed { get; set; }
-    /// <summary>自己検証の判定メモ。旧 state.json では空。</summary>
+    /// <summary>自己検証の判定メモ（最終試行のもの）。旧 state.json では空。</summary>
     public string VerificationNotes { get; set; } = string.Empty;
+    /// <summary>
+    /// 試行履歴（実行→検証の各試行）。検証フィードバックループで再実行した場合に複数件になる。
+    /// 旧 state.json では空。
+    /// </summary>
+    public List<CycleAttempt> Attempts { get; set; } = new();
     /// <summary>長期ゴールへの進捗メモ。</summary>
     public string ProgressNote { get; set; } = string.Empty;
     /// <summary>次の短期ゴール案。</summary>

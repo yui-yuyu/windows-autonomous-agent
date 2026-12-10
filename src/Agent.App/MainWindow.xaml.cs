@@ -35,7 +35,7 @@ public partial class MainWindow : System.Windows.Window
             ? new MafAgentRunner(_settings, toolSetup: _toolSetup)
             : new DummyAgentRunner();
         _runnerName = runner is MafAgentRunner ? "MAF（Azure OpenAI）" : "ダミー";
-        _engine = new GoalCycleEngine(runner, _state);
+        _engine = new GoalCycleEngine(runner, _state, _settings.ResolvedMaxVerificationRetries);
         _engine.ReportProduced += OnReportProduced;
         _engine.Log += message => Dispatcher.Invoke(
             () => StatusText.Text = $"状態: {message}");
@@ -192,6 +192,13 @@ public partial class MainWindow : System.Windows.Window
             "証拠:",
         };
         lines.AddRange(report.VerificationEvidence.Select(e => $"- {e}"));
+        if (report.Attempts.Count > 1)
+        {
+            lines.Add("");
+            lines.Add($"■ 試行履歴（改善リトライ {report.Attempts.Count - 1} 回）");
+            lines.AddRange(report.Attempts.Select(a =>
+                $"- {a.AttemptNumber}回目: {(a.VerificationPassed ? "合格" : "不合格")} - {a.VerificationNotes}"));
+        }
         lines.Add("");
         lines.Add("■ 長期ゴールへの進捗");
         lines.Add(report.ProgressNote);

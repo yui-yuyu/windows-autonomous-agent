@@ -54,8 +54,12 @@ public sealed class ToolSetup
     /// <summary>読み込みに失敗した場合の理由。正常時は null。</summary>
     public string? LoadError { get; }
 
-    /// <summary>台帳に対するCLIランナー。</summary>
-    public CliToolRunner CreateRunner() => new(Registry);
+    /// <summary>
+    /// 台帳に対するCLIランナー。workingDirectory を渡すと、子プロセスの
+    /// 作業ディレクトリになる（Execute では作業ルートを渡す）。
+    /// </summary>
+    public CliToolRunner CreateRunner(string? workingDirectory = null) =>
+        new(Registry, workingDirectory);
 
     /// <summary>
     /// 既定の探索順で tools.json を読み込む:

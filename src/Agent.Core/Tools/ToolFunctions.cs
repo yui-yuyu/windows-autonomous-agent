@@ -154,7 +154,8 @@ public static class ExecuteToolBuilder
                 notes.Add($"ツール '{id}' は検証NG（{status.Status}: {status.Detail}）のため使用できません。このツールが必要な形式はスキップ扱いにしてください。");
                 continue;
             }
-            var host = new CliToolFunction(toolSetup.CreateRunner(), def.Id);
+            // CLI の作業ディレクトリは作業ルート（相対パスは作業ルート基準で解決される）
+            var host = new CliToolFunction(toolSetup.CreateRunner(fileTools.WorkRoot), def.Id);
             var description = string.IsNullOrWhiteSpace(def.Description)
                 ? $"CLIツール '{def.DisplayName}' を実行する。"
                 : def.Description;

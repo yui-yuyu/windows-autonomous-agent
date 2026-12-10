@@ -14,14 +14,20 @@ public sealed record CliToolResult(
 /// <summary>
 /// 登録済みCLI exeの汎用ランナー。シェル経由ではなく ProcessStartInfo で
 /// 引数を配列のまま渡し、インジェクションを防ぐ。
+/// workingDirectory を渡すと子プロセスの作業ディレクトリに設定する
+/// （Execute では作業ルートを渡し、CLI の相対パスを作業ルート基準にする）。
 /// </summary>
 public sealed class CliToolRunner
 {
     private readonly ToolRegistry _registry;
+    private readonly string? _workingDirectory;
 
-    public CliToolRunner(ToolRegistry registry)
+    public CliToolRunner(ToolRegistry registry, string? workingDirectory = null)
     {
         _registry = registry ?? throw new ArgumentNullException(nameof(registry));
+        _workingDirectory = string.IsNullOrWhiteSpace(workingDirectory)
+            ? null
+            : Path.GetFullPath(workingDirectory);
     }
 
     public async Task<CliToolResult> RunAsync(
@@ -50,6 +56,11 @@ public sealed class CliToolRunner
             RedirectStandardError = true,
             CreateNoWindow = true,
         };
+        if (_workingDirectory is not null)
+        {
+            // 相対パスはこのフォルダ基準で解決される（アプリの CWD は継承しない）
+            startInfo.WorkingDirectory = _workingDirectory;
+        }
         foreach (var arg in arguments)
         {
             startInfo.ArgumentList.Add(arg);

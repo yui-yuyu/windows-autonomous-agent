@@ -36,4 +36,17 @@ public sealed record TokenUsage(
         CachedReadTokens = CachedReadTokens > 0 ? CachedReadTokens : fallback.CachedReadTokens,
         CacheWriteTokens = CacheWriteTokens > 0 ? CacheWriteTokens : fallback.CacheWriteTokens,
     };
+
+    /// <summary>
+    /// 項目ごとに大きい方を取る。同じ応答群を別経路で測った2つの値（応答の
+    /// UsageDetails 由来と、トランスポート層のセッションログ合計）を重ね合わせる用途で、
+    /// 加算と違って二重計上にならない。片方にしか含まれない呼び出し（文脈圧縮の
+    /// 要約呼び出しなど）があっても、大きい側に含まれていれば結果に残る。
+    /// </summary>
+    public TokenUsage MaxWith(TokenUsage other) => new(
+        Math.Max(InputTokens, other.InputTokens),
+        Math.Max(OutputTokens, other.OutputTokens),
+        Math.Max(TotalTokens, other.TotalTokens),
+        Math.Max(CachedReadTokens, other.CachedReadTokens),
+        Math.Max(CacheWriteTokens, other.CacheWriteTokens));
 }

@@ -31,6 +31,8 @@ namespace Agent.Core.Engine;
 /// トークン使用量は AgentResponse.Usage を優先し、取れない場合はセッションログ側で
 /// レスポンスボディから拾った usage の合計にフォールバックする。キャッシュ内訳
 /// （リード／ライト）も同様に追跡し、UsageDetails で欠けた項目はボディ側で補う。
+/// 継続セッション（プランナー／窓口）では、文脈圧縮の要約呼び出しの分も累計に含める
+/// （ResolveUsage の includeScopeTotal 参照）。
 /// ツール接続（Issue #6）: Execute セッションに限りツールを渡す。ファイル基本ツールは
 /// 常備装備としてスキル有無にかかわらず常に渡し、CLI ツールはスキルが宣言したものの
 /// うち検証OKなものだけを AIFunction として渡す（スキルの役割は CLI の絞り込み）。
@@ -290,13 +292,29 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 応答の UsageDetails とセッションログ（ボディ由来）の usage を突き合わせて確定する。
     /// UsageDetails が取れなければボディ由来の合計を使い、取れていても
     /// キャッシュ内訳の欠けた項目はボディ由来の値で補う（キャッシュライト対策）。
+    ///
+    /// includeScopeTotal（プランナー／窓口の継続セッション用）: 応答の UsageDetails は
+    /// エージェント自身の呼び出し（ツール往復を含む）を合算して返るが、CompactionProvider が
+    /// 裏側で別途に行う要約生成の呼び出しは含まれない（モック実測で確認済み）。一方、
+    /// セッションログはトランスポート層でスコープ内の全応答を記録するため、その合計には
+    /// 要約呼び出しも含まれる。そこで、usage を取得できた応答が複数ある場合は、
+    /// ログ合計と項目ごとの max を取って確定する。加算にしないのは、キャッシュライトの
+    /// ように FillCacheFrom 経由で既にログ由来の値が混ざっている項目があり、
+    /// 足すと二重計上になるため。単発セッションは従来どおり（対象外）。
     /// </summary>
-    private static TokenUsage ResolveUsage(Microsoft.Extensions.AI.UsageDetails? details, SessionLog log)
+    private static TokenUsage ResolveUsage(
+        Microsoft.Extensions.AI.UsageDetails? details, SessionLog log, bool includeScopeTotal = false)
     {
         var usage = FromUsageDetails(details);
-        usage = usage is null
-            ? log.TotalUsage
-            : usage.FillCacheFrom(log.TotalUsage);
+        if (usage is null)
+        {
+            return log.TotalUsage.Normalized();
+        }
+        usage = usage.FillCacheFrom(log.TotalUsage);
+        if (includeScopeTotal && log.UsageResponseCount >= 2)
+        {
+            usage = usage.MaxWith(log.TotalUsage);
+        }
         return usage.Normalized();
     }
 
@@ -479,7 +497,8 @@ public sealed class MafAgentRunner : IAgentRunner
                 _settings.ResolvedAzureDeploymentName);
             var response = await _plannerAgent!.RunAsync(
                 prompt, session, cancellationToken: cancellationToken);
-            var usage = ResolveUsage(response.Usage, log);
+            // 圧縮の要約呼び出しも含めたスコープ合計で確定する
+            var usage = ResolveUsage(response.Usage, log, includeScopeTotal: true);
             RaiseApiCallCompleted(usage);
             await SavePlannerSessionAsync(cancellationToken);
             return (response.Text, usage);
@@ -652,7 +671,8 @@ public sealed class MafAgentRunner : IAgentRunner
                 _settings.ResolvedAzureDeploymentName);
             var response = await _frontAgent!.RunAsync(
                 prompt, session, cancellationToken: cancellationToken);
-            var usage = ResolveUsage(response.Usage, log);
+            // 圧縮の要約呼び出しも含めたスコープ合計で確定する
+            var usage = ResolveUsage(response.Usage, log, includeScopeTotal: true);
             RaiseApiCallCompleted(usage);
             await SaveFrontSessionAsync(cancellationToken);
             return (response.Text, usage);

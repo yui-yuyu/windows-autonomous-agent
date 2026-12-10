@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Agent.Core.Models;
 
 namespace Agent.Core.Engine;
@@ -53,6 +54,7 @@ public sealed class GoalCycleEngine
     private DateTimeOffset _activeCycleStartedAt;
     private List<CycleAttempt> _activeAttempts = new();
     private TokenUsage _activeAttemptsUsage = TokenUsage.Zero;
+    private List<PhaseRecord> _activePhases = new();
 
     public GoalCycleEngine(IAgentRunner runner, AgentState state, int maxVerificationRetries = 2)
     {
@@ -154,6 +156,8 @@ public sealed class GoalCycleEngine
     public event Action<PhaseChangedInfo>? PhaseChanged;
     /// <summary>Execute 中にステップが1件記録されるたびに発行する（画面のライブ更新用）。</summary>
     public event Action<StepRecordedInfo>? StepRecorded;
+    /// <summary>フェーズ／作業が1件終わるたびに発行する（画面のライブ更新用）。</summary>
+    public event Action<PhaseRecordedInfo>? PhaseRecorded;
     /// <summary>API 呼び出しが終わるたびに、見込み累計トークンで発行する（画面のライブ更新用）。</summary>
     public event Action<TokenUsageProgressInfo>? TokenUsageUpdated;
     /// <summary>サイクル完了ごとに報告を発行する。</summary>
@@ -201,6 +205,71 @@ public sealed class GoalCycleEngine
             .Add(_liveUsage).Normalized();
         SafeInvoke(() => TokenUsageUpdated?.Invoke(
             new TokenUsageProgressInfo(_activeCycleNumber, totals)));
+    }
+
+    /// <summary>フェーズ計測の開始（開始時刻とストップウォッチの組）。</summary>
+    private static (DateTimeOffset StartedAt, Stopwatch Watch) BeginPhaseTiming() =>
+        (DateTimeOffset.Now, Stopwatch.StartNew());
+
+    /// <summary>
+    /// フェーズ／作業1件の記録を作って報告用のリストへ積み、ライブ更新イベントを発行する。
+    /// 記録のトークンは、ランナー呼び出しが返した usage をそのまま使う（エンジン側で
+    /// 作り直さない）。フェーズ記録の合計がサイクル合計と一致するよう、各呼び出しは
+    /// 必ず1件の記録に対応させる。
+    /// </summary>
+    private void RecordPhase(
+        List<PhaseRecord> phases,
+        CyclePhaseKind kind,
+        string name,
+        string role,
+        int? attemptNumber,
+        (DateTimeOffset StartedAt, Stopwatch Watch) timing,
+        TokenUsage usage,
+        string summary)
+    {
+        timing.Watch.Stop();
+        var normalized = usage.Normalized();
+        var record = new PhaseRecord
+        {
+            Kind = kind,
+            Name = name,
+            Role = role,
+            StartedAt = timing.StartedAt,
+            DurationMilliseconds = timing.Watch.Elapsed.TotalMilliseconds,
+            AttemptNumber = attemptNumber,
+            Summary = summary,
+            InputTokens = normalized.InputTokens,
+            OutputTokens = normalized.OutputTokens,
+            TotalTokens = normalized.TotalTokens,
+            CachedReadTokens = normalized.CachedReadTokens,
+            CacheWriteTokens = normalized.CacheWriteTokens,
+        };
+        phases.Add(record);
+        SafeInvoke(() => PhaseRecorded?.Invoke(new PhaseRecordedInfo(_activeCycleNumber, record)));
+    }
+
+    /// <summary>検証フェーズの要約（基準ごとの合否サマリ。構造化が無い場合は判定メモから）。</summary>
+    private static string BuildVerificationPhaseSummary(VerificationResult verification)
+    {
+        if (verification.Items is { Count: > 0 } items)
+        {
+            var met = items.Count(i => i.Verdict == VerificationVerdict.Met);
+            var notMet = items.Count(i => i.Verdict == VerificationVerdict.NotMet);
+            var unconfirmable = items.Count(i => i.Verdict == VerificationVerdict.Unconfirmable);
+            return verification.Passed
+                ? $"合格（基準 {met}/{items.Count} 件を満たす）"
+                : $"不合格（満たす {met}／満たさない {notMet}／確認できない {unconfirmable}）";
+        }
+        return verification.Passed
+            ? "合格"
+            : $"不合格: {TruncateText(verification.Notes, 140)}";
+    }
+
+    /// <summary>フェーズ要約向けにテキストを短く丸める。</summary>
+    private static string TruncateText(string text, int maxLength)
+    {
+        var singleLine = text.ReplaceLineEndings(" ").Trim();
+        return singleLine.Length <= maxLength ? singleLine : singleLine[..maxLength] + "…";
     }
 
     /// <summary>
@@ -259,16 +328,23 @@ public sealed class GoalCycleEngine
         _activeCycleStartedAt = startedAt;
         _activeAttempts = new List<CycleAttempt>();
         _activeAttemptsUsage = TokenUsage.Zero;
+        var phases = new List<PhaseRecord>();
+        _activePhases = phases;
 
         // 1. 現状把握
+        var assessingTiming = BeginPhaseTiming();
         SetPhase(CyclePhase.Assessing);
         Log?.Invoke($"[cycle {cycleNumber}] 現状把握: 長期ゴール v{_state.CurrentGoal?.Version} " +
                     $"『{_state.CurrentGoal?.Title}』 / バックログ {_state.Backlog.Count(i => i.Status == BacklogItemStatus.Pending)} 件");
+        RecordPhase(phases, CyclePhaseKind.Assessing, "現状把握", "エンジン", null,
+            assessingTiming, TokenUsage.Zero,
+            $"長期ゴール v{_state.CurrentGoal?.Version}『{_state.CurrentGoal?.Title}』／" +
+            $"未完了バックログ {_state.Backlog.Count(i => i.Status == BacklogItemStatus.Pending)} 件");
 
         // 1.5 ロードマップの用意: 長期ゴールが有効でロードマップが無い（または陳腐化した）
         // 場合は、短期ゴールを切り出す前に生成する。既存の進行中ゴールでも、ここで
         // 初めて生成される（旧 state.json からの移行もこの経路で吸収する）。
-        var roadmapUsage = await EnsureRoadmapAsync(cycleNumber, cancellationToken);
+        var roadmapUsage = await EnsureRoadmapAsync(cycleNumber, phases, cancellationToken);
 
         ShortTermGoal goal;
         ProposalsResult? proposalsResult = null;
@@ -291,11 +367,15 @@ public sealed class GoalCycleEngine
             goal.VerificationNotes = string.Empty;
             MarkStepInProgress(goal);
             Log?.Invoke($"[cycle {cycleNumber}] やり直し: 短期ゴール『{goal.Title}』を再実行（検証基準は固定のまま）");
+            RecordPhase(phases, CyclePhaseKind.Proposing, "提案", "プランナー", null,
+                BeginPhaseTiming(), TokenUsage.Zero,
+                $"やり直しのため提案を省略し、短期ゴール『{goal.Title}』を再実行（検証基準は固定のまま）");
         }
         else
         {
             // 2. 短期ゴール生成（候補→優先順位付け、落選はバックログへ）
             SetPhase(CyclePhase.Proposing);
+            var proposingTiming = BeginPhaseTiming();
             proposalsResult = await _runner.ProposeShortTermGoalsAsync(_state, cancellationToken);
             var proposals = proposalsResult.Proposals;
             if (proposals.Count == 0)
@@ -357,6 +437,18 @@ public sealed class GoalCycleEngine
                         (goal.RoadmapStepId is not null
                             ? $" / ロードマップ: ステップ『{ResolveStepTitle(goal.RoadmapStepId)}』を前進させる"
                             : string.Empty));
+            var proposingSummary =
+                $"候補 {proposals.Count} 件から『{chosen.Title}』を採用（検証基準 {chosen.Criteria.Count} 件を固定）";
+            if (roadmapRevisionNote is not null)
+            {
+                proposingSummary += $"／{TruncateText(roadmapRevisionNote, 120)}";
+            }
+            else if (blockedRevisionText is not null)
+            {
+                proposingSummary += "／ロードマップ改訂案は自動適用せず確認待ちへ回した";
+            }
+            RecordPhase(phases, CyclePhaseKind.Proposing, "提案", "プランナー", null,
+                proposingTiming, proposalsResult.Usage, proposingSummary);
         }
 
         // 3. 実行 → 4. 自己検証（検証フィードバックループ）
@@ -379,11 +471,18 @@ public sealed class GoalCycleEngine
             }
             _activeAttemptNumber = attemptNo;
             SetPhase(CyclePhase.Executing, attemptNo);
+            var executingTiming = BeginPhaseTiming();
             execution = await _runner.ExecuteAsync(goal, verificationFeedback, cancellationToken);
+            RecordPhase(phases, CyclePhaseKind.Executing, "実行", "ワーカー", attemptNo,
+                executingTiming, execution.Usage,
+                $"ステップ {execution.Steps?.Count ?? 0} 件／{TruncateText(execution.Summary, 140)}");
 
             SetPhase(CyclePhase.Verifying, attemptNo);
             goal.Status = ShortTermGoalStatus.Verifying;
+            var verifyingTiming = BeginPhaseTiming();
             verification = await _runner.VerifyAsync(goal, execution, cancellationToken);
+            RecordPhase(phases, CyclePhaseKind.Verifying, "検証", "検証", attemptNo,
+                verifyingTiming, verification.Usage, BuildVerificationPhaseSummary(verification));
 
             var attemptUsage = execution.Usage.Add(verification.Usage).Normalized();
             attemptsUsage = attemptsUsage.Add(attemptUsage);
@@ -436,6 +535,7 @@ public sealed class GoalCycleEngine
         EscalationSummaryResult? escalationSummary = null;
         if (!verification.Passed)
         {
+            var escalationTiming = BeginPhaseTiming();
             try
             {
                 escalationSummary = await _runner.SummarizeEscalationAsync(
@@ -448,6 +548,11 @@ public sealed class GoalCycleEngine
                 Log?.Invoke($"[cycle {cycleNumber}] 推奨案の生成に失敗したためテンプレートで代替します: {ex.Message}");
                 escalationSummary = null;
             }
+            RecordPhase(phases, CyclePhaseKind.EscalationSummary, "エスカレーション要約", "プランナー", null,
+                escalationTiming, escalationSummary?.Usage ?? TokenUsage.Zero,
+                escalationSummary is not null
+                    ? "残る論点と推奨案を生成し、確認事項（提案形式）に添付"
+                    : "推奨案の生成に失敗したためテンプレートで代替");
         }
 
         // 5. 振り返りと状態更新
@@ -499,6 +604,7 @@ public sealed class GoalCycleEngine
             VerificationOpinions = verification.Opinions?.ToList() ?? new List<string>(),
             VerificationAmbiguities = verification.Ambiguities?.ToList() ?? new List<string>(),
             Attempts = attempts,
+            Phases = phases,
             ProgressNote = $"長期ゴール『{_state.CurrentGoal?.Title}』へ1サイクル前進（通算 {cycleNumber} サイクル）。",
             RoadmapStepId = goal.RoadmapStepId,
             RoadmapStepTitle = ResolveStepTitle(goal.RoadmapStepId),
@@ -531,23 +637,39 @@ public sealed class GoalCycleEngine
                 report.RoadmapNote =
                     $"ロードマップ v{roadmap.Version}: ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
                     "（確認待ちのためステップ評価は次サイクル以降に持ち越し）";
+                RecordPhase(phases, CyclePhaseKind.RoadmapEvaluation, "ロードマップ評価", "プランナー", null,
+                    BeginPhaseTiming(), TokenUsage.Zero,
+                    "確認待ちのためステップ評価は次サイクル以降に持ち越し");
             }
             else
             {
+                var evaluationTiming = BeginPhaseTiming();
+                RoadmapEvaluationResult? evaluation = null;
+                var evaluationFailed = false;
                 try
                 {
-                    var evaluation = await _runner.EvaluateRoadmapAsync(_state, report, cancellationToken);
+                    evaluation = await _runner.EvaluateRoadmapAsync(_state, report, cancellationToken);
                     cycleUsage = cycleUsage.Add(evaluation.Usage).Normalized();
                     ApplyRoadmapEvaluation(roadmap, evaluation, report, cycleNumber);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    evaluationFailed = true;
                     Log?.Invoke($"[cycle {cycleNumber}] ロードマップ評価に失敗しました" +
                                 $"（ステップ状態は据え置き、次サイクルで再評価します）: {ex.Message}");
                     report.RoadmapNote =
                         $"ロードマップ v{roadmap.Version}: ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
                         "（このサイクルの評価に失敗したため状態は据え置き）";
                 }
+                var evaluationSummary = evaluationFailed
+                    ? "評価に失敗したためステップ状態は据え置き（次サイクルで再評価）"
+                    : $"ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
+                      (report.LongTermGoalAchieved ? "／長期ゴールを達成と判定" : string.Empty) +
+                      (evaluation is not null && !string.IsNullOrWhiteSpace(evaluation.RevisionNote)
+                          ? "／ロードマップ改訂の申し送りあり（教訓に記録）"
+                          : string.Empty);
+                RecordPhase(phases, CyclePhaseKind.RoadmapEvaluation, "ロードマップ評価", "プランナー", null,
+                    evaluationTiming, evaluation?.Usage ?? TokenUsage.Zero, evaluationSummary);
             }
             // 進捗メモにもロードマップの現在地を残す（評価の成否にかかわらず）
             report.ProgressNote =
@@ -572,9 +694,12 @@ public sealed class GoalCycleEngine
 
         // サイクル結果をプランナーへ報告し、次の提案の前に文脈へ蓄積させる（Phase A）。
         // 報告に失敗してもサイクルは止めない（事実は状態側にも残っている）。
+        var feedTiming = BeginPhaseTiming();
+        var feedUsage = TokenUsage.Zero;
+        var feedFailed = false;
         try
         {
-            var feedUsage = await _runner.ReportCycleResultAsync(_state, report, cancellationToken);
+            feedUsage = await _runner.ReportCycleResultAsync(_state, report, cancellationToken);
             if (feedUsage.TotalTokens > 0 || feedUsage.InputTokens > 0 || feedUsage.OutputTokens > 0)
             {
                 cycleUsage = cycleUsage.Add(feedUsage).Normalized();
@@ -587,9 +712,15 @@ public sealed class GoalCycleEngine
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            feedFailed = true;
             Log?.Invoke($"[cycle {cycleNumber}] プランナーへのサイクル結果報告に失敗しました" +
                         $"（この回の文脈蓄積はスキップします）: {ex.Message}");
         }
+        RecordPhase(phases, CyclePhaseKind.CycleResultReport, "プランナーへの結果報告", "プランナー", null,
+            feedTiming, feedUsage,
+            feedFailed
+                ? "プランナーへの報告に失敗（この回の文脈蓄積はスキップ）"
+                : "サイクル結果をプランナーへ報告し、次の提案の文脈へ蓄積");
 
         // トークン消費の累計を状態へ反映する（ロードマップ評価分を含む最終値で）
         _state.TotalInputTokens += cycleUsage.InputTokens;
@@ -634,7 +765,8 @@ public sealed class GoalCycleEngine
     /// 既存の進行中ゴール（旧 state.json）でも、サイクル開始前のこの経路で初めて生成される。
     /// 生成に失敗してもサイクル自体は止めず、次サイクルで再試行する。
     /// </summary>
-    private async Task<TokenUsage> EnsureRoadmapAsync(int cycleNumber, CancellationToken cancellationToken)
+    private async Task<TokenUsage> EnsureRoadmapAsync(
+        int cycleNumber, List<PhaseRecord> phases, CancellationToken cancellationToken)
     {
         var goal = _state.CurrentGoal;
         if (goal is null || goal.Status != LongTermGoalStatus.Active)
@@ -646,6 +778,7 @@ public sealed class GoalCycleEngine
         {
             return TokenUsage.Zero;
         }
+        var timing = BeginPhaseTiming();
         try
         {
             var created = await _runner.CreateRoadmapAsync(_state, cancellationToken);
@@ -659,11 +792,18 @@ public sealed class GoalCycleEngine
             }
             Log?.Invoke($"[cycle {cycleNumber}] ロードマップ生成: ステップ {created.Roadmap.Steps.Count} 件" +
                         $"（現在のステップ: {created.Roadmap.CurrentStep?.Title ?? "（なし）"}）");
+            RecordPhase(phases, CyclePhaseKind.RoadmapCreation, "ロードマップ生成", "プランナー", null,
+                timing, created.Usage,
+                $"ステップ {created.Roadmap.Steps.Count} 件を生成" +
+                $"（現在のステップ: {created.Roadmap.CurrentStep?.Title ?? "（なし）"}）");
             return created.Usage;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log?.Invoke($"[cycle {cycleNumber}] ロードマップ生成に失敗しました（次サイクルで再試行します）: {ex.Message}");
+            RecordPhase(phases, CyclePhaseKind.RoadmapCreation, "ロードマップ生成", "プランナー", null,
+                timing, TokenUsage.Zero,
+                "ロードマップ生成に失敗（次サイクルで再試行）");
             return TokenUsage.Zero;
         }
     }
@@ -1123,6 +1263,7 @@ public sealed class GoalCycleEngine
             VerificationPassed = false,
             VerificationNotes = "中止のため検証は完了していません。",
             Attempts = new List<CycleAttempt>(_activeAttempts),
+            Phases = new List<PhaseRecord>(_activePhases),
             ProgressNote = "上司の介入で中止しました。次サイクルで改めて計画します。",
             InterventionNote = $"上司の介入により中止: {reason}",
             InputTokens = usage.InputTokens,

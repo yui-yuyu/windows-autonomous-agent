@@ -37,6 +37,12 @@ public sealed class CycleReport
     /// 旧 state.json では空。
     /// </summary>
     public List<CycleAttempt> Attempts { get; set; } = new();
+    /// <summary>
+    /// フェーズ記録（現状把握・ロードマップ生成・提案・実行・検証・振り返り等の作業単位の
+    /// 記録とトークン消費）。フェーズ記録の導入前に保存された旧 state.json の報告では空で、
+    /// その場合の画面表示は従来の試行表示にフォールバックする。
+    /// </summary>
+    public List<PhaseRecord> Phases { get; set; } = new();
     /// <summary>長期ゴールへの進捗メモ。</summary>
     public string ProgressNote { get; set; } = string.Empty;
     /// <summary>紐づくロードマップステップの Id。旧 state.json やロードマップ無しでは null。</summary>

@@ -1,0 +1,61 @@
+namespace Agent.Core.Models;
+
+/// <summary>サイクル内のフェーズ／作業の種別（ゴールツリーのフェーズノードの分類）。</summary>
+public enum CyclePhaseKind
+{
+    /// <summary>現状把握（エンジン側の確認のみ。AI 呼び出しは無くトークンは 0）。</summary>
+    Assessing,
+    /// <summary>ロードマップ生成（プランナー）。</summary>
+    RoadmapCreation,
+    /// <summary>短期ゴールの提案（プランナー）。やり直しのサイクルでは省略の記録になる。</summary>
+    Proposing,
+    /// <summary>短期ゴールの実行（ワーカー）。試行ごとに1件。</summary>
+    Executing,
+    /// <summary>自己検証（検証者）。試行ごとに1件。</summary>
+    Verifying,
+    /// <summary>エスカレーション要約（推奨案の生成）。検証が最終不合格の場合のみ。</summary>
+    EscalationSummary,
+    /// <summary>ロードマップ評価（プランナー。ステップ状態の更新と達成判定）。</summary>
+    RoadmapEvaluation,
+    /// <summary>サイクル結果のプランナーへの報告（文脈への蓄積）。</summary>
+    CycleResultReport,
+}
+
+/// <summary>
+/// サイクル内のフェーズ／作業1件の記録。ワーカーの実行だけでなく、提案・検証・
+/// 振り返りなど他フェーズの挙動と作業単位のトークン消費をゴールツリーと報告詳細で
+/// 見えるようにするために、エンジンが各ランナー呼び出しの前後で作って報告へ残す。
+/// フェーズ記録のトークン合計は、報告のサイクル合計と一致する（二重計上しない）。
+/// この記録より前に保存された旧 state.json の報告では空になる（画面は従来表示に倒す）。
+/// </summary>
+public sealed class PhaseRecord
+{
+    public CyclePhaseKind Kind { get; set; }
+    /// <summary>表示名（例: 提案／実行／検証）。</summary>
+    public string Name { get; set; } = string.Empty;
+    /// <summary>担当の役割（例: プランナー／ワーカー／検証／エンジン）。</summary>
+    public string Role { get; set; } = string.Empty;
+    /// <summary>フェーズの開始時刻。</summary>
+    public DateTimeOffset StartedAt { get; set; }
+    /// <summary>フェーズの所要時間（ミリ秒）。</summary>
+    public double DurationMilliseconds { get; set; }
+    /// <summary>実行／検証フェーズでの試行番号。それ以外では null。</summary>
+    public int? AttemptNumber { get; set; }
+    /// <summary>結果の短い要約（例: 提案＝採用したゴール件名と候補数）。</summary>
+    public string Summary { get; set; } = string.Empty;
+
+    /// <summary>このフェーズで消費したトークン（入力）。</summary>
+    public long InputTokens { get; set; }
+    /// <summary>このフェーズで消費したトークン（出力）。</summary>
+    public long OutputTokens { get; set; }
+    /// <summary>このフェーズで消費したトークン（合計）。</summary>
+    public long TotalTokens { get; set; }
+    /// <summary>入力のうちキャッシュから読まれたトークン。</summary>
+    public long CachedReadTokens { get; set; }
+    /// <summary>入力のうちキャッシュへ書かれたトークン。</summary>
+    public long CacheWriteTokens { get; set; }
+
+    /// <summary>トークン使用量を TokenUsage として取り出す（合算チェック用）。</summary>
+    public TokenUsage Usage => new(
+        InputTokens, OutputTokens, TotalTokens, CachedReadTokens, CacheWriteTokens);
+}

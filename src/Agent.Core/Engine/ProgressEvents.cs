@@ -23,6 +23,15 @@ public sealed record StepRecordedInfo(
     AttemptStep Step);
 
 /// <summary>
+/// フェーズ／作業が1件終わった通知（画面のライブ更新用）。
+/// サイクル完了を待たず、フェーズが終わるたびに発火し、ゴールツリーの
+/// 実行中サイクルへフェーズノードが増分で現れる。
+/// </summary>
+public sealed record PhaseRecordedInfo(
+    int CycleNumber,
+    PhaseRecord Record);
+
+/// <summary>
 /// トークン使用量の途中経過の通知（画面のライブ更新用）。
 /// TotalsToDate は「状態に保存された累計＋今サイクルでここまでに消費した分」の
 /// 見込み累計で、API 呼び出しが終わるたびに増えていく。サイクル完了時には

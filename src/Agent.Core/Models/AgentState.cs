@@ -49,5 +49,11 @@ public sealed class AgentState
     /// 報告とゴールツリーで「上司の介入」として表示する。旧 state.json では空。
     /// </summary>
     public List<SupervisorIntervention> Interventions { get; set; } = new();
+    /// <summary>
+    /// 文脈圧縮（要約圧縮）が発動した記録。継続セッション（プランナー／ワーカー／窓口）の
+    /// 呼び出し中に検出され、ゴールツリーと報告詳細で圧縮の発生を見えるようにする。
+    /// 件数上限つき（エンジンが古いものから落とす）。旧 state.json では空。
+    /// </summary>
+    public List<CompactionEvent> CompactionEvents { get; set; } = new();
     public DateTimeOffset LastUpdatedAt { get; set; } = DateTimeOffset.Now;
 }

@@ -65,6 +65,31 @@ internal sealed class SessionLog : IDisposable
     public string FilePath { get; }
     public string SessionName { get; }
 
+    /// <summary>
+    /// 文脈圧縮の要約リクエストを検出するためのマーカー文字列。継続セッションの
+    /// 呼び出し側（MafAgentRunner）が、その役割の要約プロンプトに含まれる固有の
+    /// 一節を Begin 直後に設定する。要約生成は CompactionProvider が裏側で行う
+    /// 別リクエストであり、リクエストボディに要約プロンプトがそのまま含まれる
+    /// ことがモック実測で裏付けられているため、この照合で発動を検出できる。
+    /// 未設定（単発セッション等）では検出しない。
+    /// </summary>
+    public string? CompactionMarker { get; set; }
+
+    /// <summary>このスコープ内で文脈圧縮（要約生成）が発動したか。</summary>
+    public bool CompactionDetected { get; private set; }
+
+    /// <summary>
+    /// 要約生成呼び出しの usage。その入力トークン数は圧縮前の履歴量の目安になる。
+    /// </summary>
+    public TokenUsage? CompactionSummaryUsage { get; private set; }
+
+    /// <summary>
+    /// 圧縮後、最初に観測した本体呼び出しの入力トークン数（圧縮後の規模感の目安）。
+    /// </summary>
+    public long? PostCompactionInputTokens { get; private set; }
+
+    private bool _compactionSummarySeen;
+
     /// <summary>このセッション内で観測した usage の合計（レスポンスボディから取得）。</summary>
     public TokenUsage TotalUsage { get; private set; } = TokenUsage.Zero;
 
@@ -91,13 +116,14 @@ internal sealed class SessionLog : IDisposable
         return new SessionLog(filePath, sessionName, role, model);
     }
 
-    internal void Append(SessionLogEntry entry)
+    internal void Append(SessionLogEntry entry, string? rawRequestBody = null)
     {
         if (entry.Usage is not null)
         {
             TotalUsage = TotalUsage.Add(entry.Usage.Normalized());
             UsageResponseCount++;
         }
+        ObserveCompaction(entry, rawRequestBody);
         WriteLine(new
         {
             type = "http",
@@ -131,6 +157,41 @@ internal sealed class SessionLog : IDisposable
                     cacheWriteTokens = entry.Usage.CacheWriteTokens,
                 },
         });
+    }
+
+    /// <summary>
+    /// 文脈圧縮の発動を検出する。要約リクエスト（マーカーを含むリクエスト）が
+    /// 流れたら発動とみなし、その usage を記録する。以後の最初の本体呼び出しの
+    /// 入力トークン数を「圧縮後の規模感」として記録する。照合は切り詰め前の
+    /// 生リクエストボディで行い（履歴が大きくてもプロンプトが末尾で切れない
+    /// ようにする）、取れない場合は記録用ボディを読みやすい形へ再シリアライズ
+    /// して照合する。
+    /// </summary>
+    private void ObserveCompaction(SessionLogEntry entry, string? rawRequestBody)
+    {
+        if (CompactionMarker is not { Length: > 0 } marker)
+        {
+            return;
+        }
+        var isSummaryRequest = rawRequestBody is not null
+            ? rawRequestBody.Contains(marker, StringComparison.Ordinal)
+            : entry.RequestBody is not null
+              && JsonSerializer.Serialize(entry.RequestBody, JsonOptions)
+                  .Contains(marker, StringComparison.Ordinal);
+        if (isSummaryRequest)
+        {
+            if (!_compactionSummarySeen)
+            {
+                _compactionSummarySeen = true;
+                CompactionDetected = true;
+                CompactionSummaryUsage = entry.Usage;
+            }
+            return;
+        }
+        if (_compactionSummarySeen && PostCompactionInputTokens is null && entry.Usage is not null)
+        {
+            PostCompactionInputTokens = entry.Usage.InputTokens;
+        }
     }
 
     private void WriteLine(object record)

@@ -74,7 +74,63 @@ public sealed class GoalCycleEngine
             _liveUsage = _liveUsage.Add(usage).Normalized();
             EmitTokenProgress();
         };
+        _runner.CompactionDetected += OnRunnerCompactionDetected;
     }
+
+    /// <summary>状態に残す文脈圧縮の記録の上限（古いものから落とす）。</summary>
+    private const int MaxCompactionEvents = 100;
+
+    /// <summary>
+    /// 継続セッションで文脈圧縮が発動したときの記録と中継。状態へ記録し
+    /// （CompactionEvents、上限つき）、ワーカーの場合は実行中試行のステップ列へ
+    /// マーカーとしてライブ表示にも流す。サイクル実行中でない場合（待機中の
+    /// 窓口チャット等）はサイクル番号を 0 として記録する。
+    /// </summary>
+    private void OnRunnerCompactionDetected(CompactionDetectedInfo info)
+    {
+        var inCycle = _activeCycleNumber > 0
+                      && Phase is not CyclePhase.Completed and not CyclePhase.WaitingForSupervisor;
+        var compactionEvent = new CompactionEvent
+        {
+            Role = info.Role,
+            CycleNumber = inCycle ? _activeCycleNumber : 0,
+            AttemptNumber = info.Role == CompactionRole.Worker && inCycle
+                ? Math.Max(1, _activeAttemptNumber)
+                : null,
+            OccurredAt = DateTimeOffset.Now,
+            SummaryInputTokens = info.SummaryInputTokens,
+            PostCompactionInputTokens = info.PostCompactionInputTokens,
+        };
+        _state.CompactionEvents.Add(compactionEvent);
+        while (_state.CompactionEvents.Count > MaxCompactionEvents)
+        {
+            _state.CompactionEvents.RemoveAt(0);
+        }
+        Log?.Invoke($"文脈圧縮が発生しました（{CompactionRoleLabel(info.Role)}）: " +
+                    CompactionMarker.BuildSummary(
+                        info.SummaryInputTokens, info.PostCompactionInputTokens));
+        if (compactionEvent.Role == CompactionRole.Worker
+            && compactionEvent.AttemptNumber is { } attemptNumber
+            && Phase == CyclePhase.Executing)
+        {
+            // ライブ表示用に、実行中試行のステップ列へマーカーを流す
+            // （確定した試行記録では、ランナーがステップ列の先頭にマーカーを置く）
+            var marker = CompactionMarker.CreateStep(
+                info.SummaryInputTokens, info.PostCompactionInputTokens);
+            SafeInvoke(() => StepRecorded?.Invoke(new StepRecordedInfo(
+                compactionEvent.CycleNumber, attemptNumber, _activeGoalTitle, marker)));
+        }
+        SafeInvoke(() => CompactionRecorded?.Invoke(compactionEvent));
+    }
+
+    /// <summary>圧縮が発生した役割の表示名。</summary>
+    public static string CompactionRoleLabel(CompactionRole role) => role switch
+    {
+        CompactionRole.Planner => "プランナー",
+        CompactionRole.Worker => "ワーカー",
+        CompactionRole.FrontDesk => "窓口",
+        _ => role.ToString(),
+    };
 
     /// <summary>検証不合格時の改善リトライ上限（回数）。実行は最大で 1＋この値 回まで行う。</summary>
     public int MaxVerificationRetries => _maxVerificationRetries;
@@ -106,6 +162,8 @@ public sealed class GoalCycleEngine
     public event Action<CycleReport>? AttentionRequired;
     /// <summary>上司役の応答が記録されたときに発行する。</summary>
     public event Action<CycleReport, SupervisorResponseRecord>? SupervisorResponded;
+    /// <summary>文脈圧縮が検出され、状態へ記録されたときに発行する（画面のライブ更新用）。</summary>
+    public event Action<CompactionEvent>? CompactionRecorded;
 
     public void Pause() => IsPaused = true;
     public void Resume() => IsPaused = false;
@@ -162,7 +220,14 @@ public sealed class GoalCycleEngine
         catch (OperationCanceledException) when (
             _supervisorCancelReason is not null && !cancellationToken.IsCancellationRequested)
         {
-            return BuildSupervisorCancelledReport(_supervisorCancelReason);
+            var report = BuildSupervisorCancelledReport(_supervisorCancelReason);
+            if (report.ShortTermGoalId is not null)
+            {
+                // 中止されたゴールのワーカーセッションは破棄する
+                await _runner.DiscardWorkerSessionAsync(
+                    report.ShortTermGoalId, CancellationToken.None);
+            }
+            return report;
         }
         finally
         {
@@ -358,6 +423,13 @@ public sealed class GoalCycleEngine
         goal.VerificationNotes = verification.Notes;
         goal.Status = verification.Passed ? ShortTermGoalStatus.Completed : ShortTermGoalStatus.Failed;
         goal.CompletedAt = DateTimeOffset.Now;
+
+        if (verification.Passed)
+        {
+            // ゴール完了: ワーカーの継続セッションは役目を終えたため破棄する。
+            // 不合格の場合は確認待ち（やり直しの可能性）があるため、ここでは残す
+            await _runner.DiscardWorkerSessionAsync(goal.Id, cancellationToken);
+        }
 
         // リトライ上限まで不合格なら、上司役へは「質問」ではなく提案形式で出す材料を作る。
         // 生成に失敗してもエスカレーション自体は止めず、テンプレート文へフォールバックする。
@@ -1108,7 +1180,7 @@ public sealed class GoalCycleEngine
     /// 確認待ちの報告へ上司役の応答を記録し、確認待ちを解除する。
     /// やり直しの場合は次サイクルで同じ短期ゴールが再実行される。ゴール更新は変更提案を採用して長期ゴールを新版にする。
     /// </summary>
-    public Task RespondToSupervisorAsync(SupervisorResponseKind kind, string? note = null)
+    public async Task RespondToSupervisorAsync(SupervisorResponseKind kind, string? note = null)
     {
         var report = PendingAttentionReport
                      ?? throw new InvalidOperationException("確認待ちの報告がありません。");
@@ -1198,7 +1270,12 @@ public sealed class GoalCycleEngine
             _activeCycleNumber = 0;
         }
         SupervisorResponded?.Invoke(report, record);
-        return Task.CompletedTask;
+        if (kind != SupervisorResponseKind.Retry && report.ShortTermGoalId is not null)
+        {
+            // やり直し以外で閉じたゴールはもう再実行されないため、
+            // ワーカーの継続セッションを破棄する（やり直しの場合は引き継ぐ）
+            await _runner.DiscardWorkerSessionAsync(report.ShortTermGoalId);
+        }
     }
 
     /// <summary>

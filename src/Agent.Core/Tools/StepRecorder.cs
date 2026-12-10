@@ -30,6 +30,20 @@ public sealed class StepRecorder
     /// </summary>
     public Action<AttemptStep>? StepRecorded { get; set; }
 
+    /// <summary>
+    /// 新しい試行のために記録をリセットする。ワーカーの継続セッションでは
+    /// ツールがレコーダへの参照を保持したまま試行をまたぐため、試行の開始時に
+    /// 前の試行の記録を消してから使い直す（試行は逐次実行される前提）。
+    /// </summary>
+    public void BeginNewAttempt()
+    {
+        lock (_gate)
+        {
+            _steps.Clear();
+            _overflowNoted = false;
+        }
+    }
+
     /// <summary>記録済みステップのスナップショット。</summary>
     public IReadOnlyList<AttemptStep> Steps
     {

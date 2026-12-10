@@ -152,6 +152,17 @@ public sealed record RoadmapEvaluationResult(
     string? RevisionNote = null);
 
 /// <summary>
+/// 継続セッション（プランナー／ワーカー／窓口）の呼び出し中に文脈圧縮
+/// （要約圧縮）が発動したことの通知。SummaryInputTokens は要約生成呼び出しの
+/// 入力トークン数（≒圧縮前の履歴量）、PostCompactionInputTokens は圧縮後最初の
+/// 本体呼び出しの入力トークン数（≒圧縮後の履歴量）。取得できない場合は null。
+/// </summary>
+public sealed record CompactionDetectedInfo(
+    CompactionRole Role,
+    long? SummaryInputTokens,
+    long? PostCompactionInputTokens);
+
+/// <summary>
 /// 窓口エージェント（Phase C）の応答。表示する返答文と、解釈結果を分けて持つ。
 /// 状態への作用（確認応答・上司指示・中止など）は、窓口セッションの関数ツール
 /// （IFrontDeskActions ブリッジ）経由で行われるため、通常このレコードで運ぶのは
@@ -183,6 +194,16 @@ public interface IAgentRunner
     /// （画面のライブ更新用）。API を呼ばない実装では発火しなくてよい。
     /// </summary>
     event Action<TokenUsage>? ApiCallCompleted;
+
+    /// <summary>
+    /// 継続セッションの呼び出し中に文脈圧縮（要約圧縮）が発動したときに発火する
+    /// （圧縮の可視化用）。検出の仕組みを持たない実装では発火しなくてよい。
+    /// </summary>
+    event Action<CompactionDetectedInfo>? CompactionDetected
+    {
+        add { }
+        remove { }
+    }
 
     /// <summary>
     /// 長期ゴールをステップ列へ分解したロードマップと、長期ゴールの完了条件を作る。
@@ -217,6 +238,9 @@ public interface IAgentRunner
     /// verificationFeedback が渡された場合は、前回の検証で不合格になった基準の
     /// 「不足分」だけから組み立てた改善指示であり（検証者の参考意見は含まない）、
     /// その不足分を基準の範囲内で解消するよう改善して再実行する（検証基準自体は変わらない）。
+    /// 継続セッションを持つ実装では、同じ短期ゴールの再試行（改善リトライと
+    /// 上司応答の「やり直し」）は前回の作業文脈を引き継いで再開してよい
+    /// （読み直しや再抽出の繰り返しを避けるため）。ゴールが変われば文脈は引き継がない。
     /// </summary>
     Task<ExecutionResult> ExecuteAsync(
         ShortTermGoal goal, string? verificationFeedback, CancellationToken cancellationToken);
@@ -224,6 +248,16 @@ public interface IAgentRunner
     /// <summary>実行前に固定された検証基準と証拠だけで合否を判定する。</summary>
     Task<VerificationResult> VerifyAsync(
         ShortTermGoal goal, ExecutionResult result, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 短期ゴールが最終的に終了したときに、そのゴールに紐づくワーカーの
+    /// 継続セッションを破棄する（完了／中止／確認応答で閉じた場合）。
+    /// 検証不合格で確認待ちの間は、やり直しに備えて破棄しない。
+    /// 継続セッションを持たない実装では何もしなくてよい。
+    /// </summary>
+    Task DiscardWorkerSessionAsync(
+        string goalId, CancellationToken cancellationToken = default)
+        => Task.CompletedTask;
 
     /// <summary>
     /// 改善リトライ上限まで不合格だった場合に、試行履歴から「残る論点」と「推奨案」を作る。

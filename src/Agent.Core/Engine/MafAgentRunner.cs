@@ -20,8 +20,9 @@ namespace Agent.Core.Engine;
 /// Azure OpenAI の Responses クライアントをエージェント化して使う
 /// （GPT-6 Luna ではツールコールが Responses API 前提のため、Chat Completions は使わない）。
 /// 履歴管理は store=false のクライアント側方式に統一する（CreateAgent 参照）。
-/// Propose / Execute / Verify は毎回新しいセッションで実行し、状態を共有しない
+/// Propose / Verify は毎回新しいセッションで実行し、状態を共有しない
 /// （特に Verify は実行セッションと分離し、検証基準と証拠だけで判定させる）。
+/// Execute は短期ゴール単位の継続セッションで実行する（後述）。
 /// 認証は API キー（環境変数／.env の AZURE_OPENAI_API_KEY）があれば ApiKeyCredential、
 /// 無ければ DefaultAzureCredential（Entra ID）。ApiKeyCredential が api-key ヘッダを付与するため、
 /// ヘッダ付与はそちらに一本化し、ポリシー側では重ねない（RequestSettingsPolicy は
@@ -72,6 +73,23 @@ namespace Agent.Core.Engine;
 /// AgentSettings の AGENT_REASONING_EFFORT / AGENT_REASONING_EFFORT_＜役割＞ で変更可能）。
 /// 適用は ChatOptions.RawRepresentationFactory 経由で CreateResponseOptions の
 /// ReasoningOptions を土台に設定する方式（CreateReasoningFactory 参照）。
+/// ワーカーの文脈維持: Execute は短期ゴールの Id に紐づく継続セッションで実行し、
+/// 同じゴールの再試行（検証フィードバックループ、上司応答の「やり直し」）では
+/// 前回の作業文脈（読み込んだファイルや成果物の状態）を引き継いで再開する。
+/// 試行のたびに新規セッションで読み直し・再抽出を繰り返す無駄への対策。
+/// セッションは store=false＋CompactionProvider 付きで、AgentSettings の
+/// WorkerSessionFilePath へ永続化し、再起動をまたいでも未完了の同一ゴールなら
+/// 復元して継続できる。ゴールが変われば作り直し、ゴールが完了・最終不合格・
+/// 中止になったらエンジンからの通知（DiscardWorkerSessionAsync）で破棄する。
+/// スキル／ツール構成はゴール単位で固定（スキル名はゴールに付き、ツール台帳は
+/// 起動時に確定）なため、エージェントはゴールごとに1回だけ作る。
+/// 継続セッションが実行時エラーで使えない場合は、その回だけ従来の単発セッションへ
+/// フォールバックして止めない（プランナーと同じ流儀）。
+/// 文脈圧縮の検出: 継続セッション（プランナー／ワーカー／窓口）の呼び出し中に
+/// CompactionProvider の要約圧縮が発動したら、CompactionDetected イベントで通知する。
+/// 検出はセッションログ側で行う（スコープ内に要約プロンプトを含むリクエストが
+/// 流れたかを SessionLog が照合する。要約呼び出しがトランスポート層で観測できる
+/// ことは圧縮 usage の合算対応で実測済み）。
 /// 窓口（Phase C / Issue #13）: 上司役との会話専任の継続セッションを、プランナーとは
 /// 別に持つ（store=false＋CompactionProvider、AgentSettings.FrontSessionFilePath へ
 /// 永続化し、ゴールへの紐づけと復元・フォールバックの流儀はプランナーに揃える）。
@@ -112,6 +130,17 @@ public sealed class MafAgentRunner : IAgentRunner
     private string? _frontGoalId;
     private int _frontGoalVersion;
 
+    // ワーカーの継続セッション。短期ゴールの Id に紐づけ、同じゴールの再試行では
+    // 引き継ぐ。エージェント（指示＋ツール）はゴールごとに1回だけ作り、
+    // StepRecorder もエージェントと一緒に保持して試行ごとにリセットして使う
+    // （ツールはレコーダへの参照を保持するため）。
+    private readonly SemaphoreSlim _workerLock = new(1, 1);
+    private AIAgent? _workerAgent;
+    private AgentSession? _workerSession;
+    private string? _workerGoalId;
+    private StepRecorder? _workerRecorder;
+    private IReadOnlyList<string> _workerToolNotes = Array.Empty<string>();
+
     /// <summary>
     /// 窓口の関数ツールの作用先（枠組みへのブリッジ）。アプリ側がエンジン生成後に
     /// 設定する。設定されている場合だけ窓口セッションへツール一式を渡す。
@@ -130,6 +159,25 @@ public sealed class MafAgentRunner : IAgentRunner
 
     /// <summary>API 呼び出しが1回終わるたびに、その呼び出しの使用量で発火する（ライブ更新用）。</summary>
     public event Action<TokenUsage>? ApiCallCompleted;
+
+    /// <summary>継続セッションの呼び出し中に文脈圧縮が発動したときに発火する（圧縮の可視化用）。</summary>
+    public event Action<CompactionDetectedInfo>? CompactionDetected;
+
+    /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
+    private void RaiseCompactionDetected(CompactionRole role, SessionLog log)
+    {
+        try
+        {
+            CompactionDetected?.Invoke(new CompactionDetectedInfo(
+                role,
+                log.CompactionSummaryUsage?.InputTokens,
+                log.PostCompactionInputTokens));
+        }
+        catch
+        {
+            // 通知の失敗で実行を止めない
+        }
+    }
 
     /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
     private void RaiseStepRecorded(AttemptStep step)
@@ -496,11 +544,16 @@ public sealed class MafAgentRunner : IAgentRunner
             using var log = SessionLog.Begin(
                 _settings.LogDirectory, $"planner-{operationKind}", "Planner",
                 _settings.ResolvedAzureDeploymentName);
+            log.CompactionMarker = PlannerCompactionMarker;
             var response = await _plannerAgent!.RunAsync(
                 prompt, session, cancellationToken: cancellationToken);
             // 圧縮の要約呼び出しも含めたスコープ合計で確定する
             var usage = ResolveUsage(response.Usage, log, includeScopeTotal: true);
             RaiseApiCallCompleted(usage);
+            if (log.CompactionDetected)
+            {
+                RaiseCompactionDetected(CompactionRole.Planner, log);
+            }
             await SavePlannerSessionAsync(cancellationToken);
             return (response.Text, usage);
         }
@@ -671,11 +724,16 @@ public sealed class MafAgentRunner : IAgentRunner
             using var log = SessionLog.Begin(
                 _settings.LogDirectory, "front-chat", "FrontDesk",
                 _settings.ResolvedAzureDeploymentName);
+            log.CompactionMarker = FrontCompactionMarker;
             var response = await _frontAgent!.RunAsync(
                 prompt, session, cancellationToken: cancellationToken);
             // 圧縮の要約呼び出しも含めたスコープ合計で確定する
             var usage = ResolveUsage(response.Usage, log, includeScopeTotal: true);
             RaiseApiCallCompleted(usage);
+            if (log.CompactionDetected)
+            {
+                RaiseCompactionDetected(CompactionRole.FrontDesk, log);
+            }
             await SaveFrontSessionAsync(cancellationToken);
             return (response.Text, usage);
         }
@@ -1127,8 +1185,387 @@ public sealed class MafAgentRunner : IAgentRunner
         }
     }
 
+    /// <summary>
+    /// 短期ゴールを実行する。同じゴールの再試行ではワーカーの継続セッションを
+    /// 引き継ぎ、前回の作業文脈のまま不足分の解消から再開する。
+    /// 継続セッションが実行時エラーで使えない場合は、その回だけ従来の単発
+    /// セッション（ExecuteOneShotAsync）へフォールバックして止めない。
+    /// </summary>
     public async Task<ExecutionResult> ExecuteAsync(
         ShortTermGoal goal, string? verificationFeedback, CancellationToken cancellationToken)
+    {
+        await _workerLock.WaitAsync(cancellationToken);
+        try
+        {
+            return await ExecuteWithWorkerSessionAsync(goal, verificationFeedback, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            InvalidateWorkerSession();
+            DiagnosticLog?.Invoke(
+                $"ワーカーの継続セッションでエラーのため、この回は単発セッションで実行します: {ex.Message}");
+            return await ExecuteOneShotAsync(goal, verificationFeedback, cancellationToken);
+        }
+        finally
+        {
+            _workerLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// ワーカーの継続セッションで1試行を実行する。セッションがこのゴールの
+    /// ものとして新規なら初回ターンのフルプロンプト、引き継ぎなら継続
+    /// メッセージ（検証の不足分、またはやり直しの旨）で再開する。
+    /// 実行後はセッションを保存する。セッションログの種別は execute（初回）／
+    /// execute-continue（継続）とし、単発セッションと区別できるようにする。
+    /// </summary>
+    private async Task<ExecutionResult> ExecuteWithWorkerSessionAsync(
+        ShortTermGoal goal, string? verificationFeedback, CancellationToken cancellationToken)
+    {
+        var isNewSession = await EnsureWorkerSessionAsync(goal, cancellationToken);
+        var recorder = _workerRecorder!;
+        recorder.BeginNewAttempt();
+        using var log = SessionLog.Begin(
+            _settings.LogDirectory, isNewSession ? "execute" : "execute-continue",
+            "Executor", _settings.ResolvedAzureDeploymentName);
+        log.CompactionMarker = WorkerCompactionMarker;
+        var prompt = isNewSession
+            ? BuildWorkerFullPrompt(goal, _workerToolNotes, verificationFeedback)
+            : BuildWorkerContinuationPrompt(verificationFeedback);
+        AgentResponse response;
+        try
+        {
+            response = await _workerAgent!.RunAsync(
+                prompt, _workerSession!, cancellationToken: cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // 中断されたターンは履歴が中途半端になりうるため、メモリ上のセッションを
+            // 破棄して、次回は最後に保存できた状態から復元し直す（ファイルは残す）
+            InvalidateWorkerSession();
+            throw;
+        }
+        // 圧縮の要約呼び出しも含めたスコープ合計で確定する
+        var usage = ResolveUsage(response.Usage, log, includeScopeTotal: true);
+        RaiseApiCallCompleted(usage);
+        if (log.CompactionDetected)
+        {
+            RaiseCompactionDetected(CompactionRole.Worker, log);
+        }
+        await SaveWorkerSessionAsync(cancellationToken);
+        var steps = recorder.Steps.ToList();
+        if (log.CompactionDetected)
+        {
+            // 圧縮は呼び出しの冒頭で起きるため、ステップ列の先頭にマーカーを置く
+            steps.Insert(0, CompactionMarker.CreateStep(
+                log.CompactionSummaryUsage?.InputTokens, log.PostCompactionInputTokens));
+        }
+        return ParseExecutionResult(response.Text, usage, steps);
+    }
+
+    /// <summary>
+    /// 現在の短期ゴール（Id）に紐づくワーカーセッションを用意し、新規セッション
+    /// かどうかを返す。メモリ上にあればそれを使い、無ければエージェントを作って
+    /// 保存ファイルから復元し、復元できない場合は新規セッションを作る。
+    /// エージェント（指示＋ツール）はゴールごとに1回だけ作る。スキル／ツール構成は
+    /// ゴール単位で固定（スキル名はゴールに付き、台帳は起動時に確定）なため、
+    /// 試行をまたいで同じ構成を使い回せる。
+    /// </summary>
+    private async Task<bool> EnsureWorkerSessionAsync(
+        ShortTermGoal goal, CancellationToken cancellationToken)
+    {
+        if (_workerSession is not null && _workerAgent is not null && _workerGoalId == goal.Id)
+        {
+            return false;
+        }
+        // ゴールが変わった／初回: エージェントとセッションを作り直す
+        var recorder = new StepRecorder();
+        // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
+        recorder.StepRecorded = RaiseStepRecorded;
+        var (agent, toolNotes) = await CreateWorkerAgentAsync(goal, recorder, cancellationToken);
+        _workerAgent = agent;
+        _workerRecorder = recorder;
+        _workerToolNotes = toolNotes;
+        _workerGoalId = goal.Id;
+        var restored = await TryRestoreWorkerSessionAsync(goal.Id, cancellationToken);
+        _workerSession = restored ?? await agent.CreateSessionAsync(cancellationToken);
+        return restored is null;
+    }
+
+    /// <summary>
+    /// ワーカー用エージェントを作る。store=false 構成＋CompactionProvider
+    /// （要約圧縮）付き。指示とツールは単発実行（ExecuteOneShotAsync）と共通の
+    /// 組み立て（BuildWorkerAgentPartsAsync）を使う。
+    /// </summary>
+    private async Task<(AIAgent Agent, IReadOnlyList<string> ToolNotes)> CreateWorkerAgentAsync(
+        ShortTermGoal goal, StepRecorder stepRecorder, CancellationToken cancellationToken)
+    {
+        var (instructions, tools, toolNotes) = await BuildWorkerAgentPartsAsync(
+            goal, stepRecorder, cancellationToken);
+        var chatClient = CreateStoreDisabledChatClient();
+        var options = new ChatClientAgentOptions
+        {
+            Name = "Executor",
+            ChatOptions = new ChatOptions
+            {
+                Instructions = instructions,
+                Tools = tools,
+                RawRepresentationFactory = CreateReasoningFactory(
+                    _settings.ResolvedReasoningEffortWorker),
+            },
+            ChatHistoryProvider = new InMemoryChatHistoryProvider(),
+            AIContextProviders = new AIContextProvider[]
+            {
+                CreateCompactionProvider(chatClient, WorkerSummarizationPrompt),
+            },
+        };
+        return (chatClient.AsAIAgent(options), toolNotes);
+    }
+
+    /// <summary>
+    /// 保存ファイルからワーカーセッションを復元する。ファイルが無い、紐づけ
+    /// （短期ゴール Id）が違う、壊れている場合は null を返し、呼び出し側が
+    /// 新規セッションで続行する（落とさない）。
+    /// </summary>
+    private async Task<AgentSession?> TryRestoreWorkerSessionAsync(
+        string goalId, CancellationToken cancellationToken)
+    {
+        var path = _settings.WorkerSessionFilePath;
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+            var text = await File.ReadAllTextAsync(path, cancellationToken);
+            var wrapper = JsonNode.Parse(text) as JsonObject;
+            var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
+            if (savedGoalId != goalId)
+            {
+                // 別のゴールの文脈は引き継がない
+                return null;
+            }
+            if (wrapper?["session"] is not JsonNode sessionNode)
+            {
+                return null;
+            }
+            var sessionJson = JsonDocument.Parse(sessionNode.ToJsonString()).RootElement;
+            return await _workerAgent!.DeserializeSessionAsync(
+                sessionJson, null, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            DiagnosticLog?.Invoke(
+                $"ワーカーセッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// ワーカーセッションをシリアライズしてファイルへ保存する（短期ゴールへの
+    /// 紐づけ付き）。保存に失敗しても処理は止めず、診断として通知する
+    /// （文脈はプロセス内では継続する）。
+    /// </summary>
+    private async Task SaveWorkerSessionAsync(CancellationToken cancellationToken)
+    {
+        if (_workerAgent is null || _workerSession is null)
+        {
+            return;
+        }
+        try
+        {
+            var sessionJson = await _workerAgent.SerializeSessionAsync(
+                _workerSession, null, cancellationToken);
+            var wrapper = new JsonObject
+            {
+                ["goalId"] = _workerGoalId ?? string.Empty,
+                ["savedAt"] = DateTimeOffset.Now.ToString("o"),
+                ["session"] = JsonFormatting.ToFreshNode(sessionJson),
+            };
+            var dir = Path.GetDirectoryName(_settings.WorkerSessionFilePath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            await File.WriteAllTextAsync(
+                _settings.WorkerSessionFilePath,
+                wrapper.ToJsonString(JsonFormatting.ReadableOptions), cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            DiagnosticLog?.Invoke(
+                $"ワーカーセッションの保存に失敗しました（文脈はこのプロセス内でのみ継続します）: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 継続セッションを無効化する。保存ファイルは最後に成功した状態のまま残るため、
+    /// 同じゴールなら次回はそこから復元して再開できる。
+    /// </summary>
+    private void InvalidateWorkerSession()
+    {
+        _workerAgent = null;
+        _workerSession = null;
+        _workerGoalId = null;
+        _workerRecorder = null;
+        _workerToolNotes = Array.Empty<string>();
+    }
+
+    /// <summary>
+    /// 短期ゴールが最終的に終了したときに、そのゴールのワーカーセッションを
+    /// 破棄する（メモリと保存ファイルの両方）。別のゴールに紐づくセッションは
+    /// 触らない。検証不合格で確認待ちの間は呼ばれない（やり直しに備えて残す）。
+    /// </summary>
+    public async Task DiscardWorkerSessionAsync(
+        string goalId, CancellationToken cancellationToken = default)
+    {
+        await _workerLock.WaitAsync(cancellationToken);
+        try
+        {
+            var ownedInMemory = _workerGoalId is not null && _workerGoalId == goalId;
+            if (ownedInMemory)
+            {
+                InvalidateWorkerSession();
+            }
+            DeleteWorkerSessionFileIfOwned(goalId, ownedInMemory);
+        }
+        finally
+        {
+            _workerLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// 保存ファイルがそのゴールのものなら削除する。メモリ上の紐づけが一致して
+    /// いた場合はファイルも同じゴールのものとして消す。読み取り・削除の失敗は
+    /// 診断に留め、処理は止めない。
+    /// </summary>
+    private void DeleteWorkerSessionFileIfOwned(string goalId, bool ownedInMemory)
+    {
+        var path = _settings.WorkerSessionFilePath;
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return;
+            }
+            if (!ownedInMemory)
+            {
+                var wrapper = JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
+                if (wrapper?["goalId"]?.GetValue<string>() != goalId)
+                {
+                    // 別のゴールのセッションファイルは消さない
+                    return;
+                }
+            }
+            File.Delete(path);
+        }
+        catch (Exception ex)
+        {
+            DiagnosticLog?.Invoke($"ワーカーセッションの破棄に失敗しました: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// ワーカーの初回ターン用フルプロンプト。ゴールの内容・検証基準・ツールの
+    /// 注意書きをすべて含む（継続ターンでは履歴側に残っているため送らない）。
+    /// </summary>
+    private string BuildWorkerFullPrompt(
+        ShortTermGoal goal, IReadOnlyList<string> toolNotes, string? verificationFeedback) =>
+        $"""
+            次の短期ゴールを実行してください。
+            - 件名: {goal.Title}
+            - 狙い: {goal.Rationale}
+            - 期待する成果物: {goal.ExpectedArtifact}
+            - 検証基準（実行前に固定済み。事後に緩めないこと）:
+            {string.Join("\n", goal.Criteria.Select(c => $"- {c}"))}
+            - 使うスキル: {goal.SkillName ?? "（指定なし）"}
+            - 予算ステップ数: {goal.BudgetSteps}
+            - 作業ルート: {_settings.ResolvedWorkRoot}（対象フォルダや成果物はこの配下に置くこと。ファイルツールのパスはこの配下の相対パス）
+            {(toolNotes.Count == 0 ? string.Empty : "- ツールに関する注意:\n" + string.Join("\n", toolNotes.Select(n => $"  - {n}")))}
+            {(string.IsNullOrWhiteSpace(verificationFeedback) ? string.Empty : $"""
+            - 前回の検証で不合格になった基準と不足分（再実行にあたっての改善指示）:
+            {verificationFeedback}
+            検証基準は前回から変更されていません。対応は各基準の範囲内で行ってください。
+            不足分への対応として、対象を広げる・確認項目や情報を追加する方向で解決しないで
+            ください（基準自体がそれを求めている場合を除く）。指摘された基準について、
+            検証担当が証拠だけから確認できる形で、成果物と証拠を整え直してください。
+            """)}
+            """;
+
+    /// <summary>
+    /// ワーカーの継続ターン用メッセージ。前回の作業内容・読み込んだファイル・
+    /// 成果物はセッションの文脈に残っている前提で、不足分の解消（またはやり直し）
+    /// だけを伝える。読み直しや再抽出を繰り返させないことも明記する。
+    /// </summary>
+    private static string BuildWorkerContinuationPrompt(string? verificationFeedback) =>
+        string.IsNullOrWhiteSpace(verificationFeedback)
+            ? """
+                上司役の応答により、この短期ゴールを再実行します。
+                前回の作業内容・読み込んだファイル・作成した成果物は、このセッションの
+                文脈に残っています。最初からやり直したり、同じファイルの読み直しや
+                再抽出を繰り返したりせず、現状を確認したうえで必要な作業だけを行って
+                ください。作業が終わったら、結果を所定のJSON形式で返してください。
+                """
+            : $"""
+                前回の実行は自己検証で不合格になりました。検証基準は前回から変更されて
+                いません。不合格になった基準と不足分（改善指示）:
+                {verificationFeedback}
+                対応は各基準の範囲内で行ってください。不足分への対応として、対象を
+                広げる・確認項目や情報を追加する方向で解決しないでください（基準自体が
+                それを求めている場合を除く）。
+                前回の作業内容・読み込んだファイル・作成した成果物は、このセッションの
+                文脈に残っています。読み直しや再抽出は繰り返さず、不足分の解消に必要な
+                作業だけを行ってください。指摘された基準について、検証担当が証拠だけから
+                確認できる形で、成果物と証拠を整え直してください。
+                作業が終わったら、結果を所定のJSON形式で返してください。
+                """;
+
+    /// <summary>実行応答（JSON）を ExecutionResult へ変換する。解釈できない場合は失敗として返す。</summary>
+    private static ExecutionResult ParseExecutionResult(
+        string text, TokenUsage usage, IReadOnlyList<AttemptStep> steps)
+    {
+        var dto = ParseJson<ExecutionDto>(text);
+        if (dto is null)
+        {
+            // パース不能な実行結果は「失敗」として返し、検証フェーズで不合格→エスカレーションに倒す
+            return new ExecutionResult(
+                Succeeded: false,
+                Summary: $"実行結果の応答をJSONとして解釈できませんでした: {Truncate(text)}",
+                Evidence: Array.Empty<string>(),
+                Usage: usage,
+                Steps: steps);
+        }
+        return new ExecutionResult(dto.Succeeded, dto.Summary, dto.Evidence, usage, steps);
+    }
+
+    /// <summary>
+    /// 従来の単発実行。継続セッションが使えない場合のフォールバックとして残す。
+    /// 毎回新しいセッションで、フルプロンプトから実行する。
+    /// </summary>
+    private async Task<ExecutionResult> ExecuteOneShotAsync(
+        ShortTermGoal goal, string? verificationFeedback, CancellationToken cancellationToken)
+    {
+        var stepRecorder = new StepRecorder();
+        // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
+        stepRecorder.StepRecorded = RaiseStepRecorded;
+        var (instructions, tools, toolNotes) = await BuildWorkerAgentPartsAsync(
+            goal, stepRecorder, cancellationToken);
+        var prompt = BuildWorkerFullPrompt(goal, toolNotes, verificationFeedback);
+        var (text, usage) = await RunOnceAsync(
+            "execute", "Executor", instructions, prompt, cancellationToken,
+            _settings.ResolvedReasoningEffortWorker, tools);
+        return ParseExecutionResult(text, usage, stepRecorder.Steps);
+    }
+
+    /// <summary>
+    /// ワーカーの指示とツール一式を組み立てる（単発実行と継続セッションで共通）。
+    /// 構成はゴールから決定的に決まる（スキル名はゴールに付き、ツール台帳は
+    /// 起動時に確定）ため、継続セッションではゴールごとに1回だけ組み立てる。
+    /// </summary>
+    private async Task<(string Instructions, IList<AITool>? Tools, IReadOnlyList<string> ToolNotes)>
+        BuildWorkerAgentPartsAsync(
+            ShortTermGoal goal, StepRecorder stepRecorder, CancellationToken cancellationToken)
     {
         var workRoot = _settings.ResolvedWorkRoot;
         var instructions = ExecuteInstructions;
@@ -1140,9 +1577,6 @@ public sealed class MafAgentRunner : IAgentRunner
         // ツール呼び出しは StepRecorder でトレースし、実行結果に載せて試行記録へ残す。
         var skill = FindSkill(goal.SkillName);
         var fileTools = new FileTools(workRoot);
-        var stepRecorder = new StepRecorder();
-        // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
-        stepRecorder.StepRecorded = RaiseStepRecorded;
         var includedCliToolIds = new List<string>();
         var built = ExecuteToolBuilder.Build(
             skill?.Tools ?? Array.Empty<string>(), fileTools, _toolSetup, toolNotes,
@@ -1200,42 +1634,7 @@ public sealed class MafAgentRunner : IAgentRunner
             }
         }
 
-        var prompt = $"""
-            次の短期ゴールを実行してください。
-            - 件名: {goal.Title}
-            - 狙い: {goal.Rationale}
-            - 期待する成果物: {goal.ExpectedArtifact}
-            - 検証基準（実行前に固定済み。事後に緩めないこと）:
-            {string.Join("\n", goal.Criteria.Select(c => $"- {c}"))}
-            - 使うスキル: {goal.SkillName ?? "（指定なし）"}
-            - 予算ステップ数: {goal.BudgetSteps}
-            - 作業ルート: {workRoot}（対象フォルダや成果物はこの配下に置くこと。ファイルツールのパスはこの配下の相対パス）
-            {(toolNotes.Count == 0 ? string.Empty : "- ツールに関する注意:\n" + string.Join("\n", toolNotes.Select(n => $"  - {n}")))}
-            {(string.IsNullOrWhiteSpace(verificationFeedback) ? string.Empty : $"""
-            - 前回の検証で不合格になった基準と不足分（再実行にあたっての改善指示）:
-            {verificationFeedback}
-            検証基準は前回から変更されていません。対応は各基準の範囲内で行ってください。
-            不足分への対応として、対象を広げる・確認項目や情報を追加する方向で解決しないで
-            ください（基準自体がそれを求めている場合を除く）。指摘された基準について、
-            検証担当が証拠だけから確認できる形で、成果物と証拠を整え直してください。
-            """)}
-            """;
-        var (text, usage) = await RunOnceAsync(
-            "execute", "Executor", instructions, prompt, cancellationToken,
-            _settings.ResolvedReasoningEffortWorker, tools);
-        var steps = stepRecorder.Steps;
-        var dto = ParseJson<ExecutionDto>(text);
-        if (dto is null)
-        {
-            // パース不能な実行結果は「失敗」として返し、検証フェーズで不合格→エスカレーションに倒す
-            return new ExecutionResult(
-                Succeeded: false,
-                Summary: $"実行結果の応答をJSONとして解釈できませんでした: {Truncate(text)}",
-                Evidence: Array.Empty<string>(),
-                Usage: usage,
-                Steps: steps);
-        }
-        return new ExecutionResult(dto.Succeeded, dto.Summary, dto.Evidence, usage, steps);
+        return (instructions, tools, toolNotes);
     }
 
     public async Task<VerificationResult> VerifyAsync(
@@ -1504,6 +1903,21 @@ public sealed class MafAgentRunner : IAgentRunner
         申し送りは具体的に残してください。決定事項や指示の正本は状態ストア側に記録されている
         ため、ここでは会話の流れと上司役の意図が分かる形で、事実関係を保って簡潔にまとめて
         ください。冗長な逐語の再掲は避けてください。
+        """;
+
+    // 文脈圧縮の検出マーカー。各役割の要約プロンプトに含まれる固有の一節で、
+    // 要約リクエストのボディ照合に使う（SessionLog.CompactionMarker 参照）。
+    // 要約プロンプトを編集する場合は、対応するマーカーも一緒に更新すること。
+    private const string PlannerCompactionMarker = "プランナーの会話履歴を";
+    private const string FrontCompactionMarker = "窓口エージェントと上司役の会話履歴を";
+    private const string WorkerCompactionMarker = "実行担当の作業履歴を";
+
+    /// <summary>ワーカーの文脈圧縮（要約戦略）で使う要約プロンプト。同じゴールの残作業に必要な事実を残すよう指示する。</summary>
+    private const string WorkerSummarizationPrompt = """
+        これまでの実行担当の作業履歴を、同じ短期ゴールの残りの作業に必要な情報が失われないよう
+        要約してください。対象ファイルの棚卸し結果、読み込んだファイルの要点、作成・変更した
+        成果物とその状態（ファイルパスを含む）、検証で指摘された不足分と対応状況、残りの作業は
+        具体的に残してください。冗長な逐語の再掲は避け、事実関係を保って簡潔にまとめてください。
         """;
 
     /// <summary>文脈圧縮（要約戦略）で使う要約プロンプト。計画判断に必要な事実を落とさないよう指示する。</summary>

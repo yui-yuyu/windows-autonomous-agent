@@ -191,6 +191,16 @@ public sealed class AgentSettings
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "WindowsAutonomousAgent", "sessions", "front-session.json");
 
+    /// <summary>
+    /// ワーカー（実行担当）の継続セッション（シリアライズ済み JSON）の保存先。
+    /// 既定は %AppData%/WindowsAutonomousAgent/sessions/worker-session.json。
+    /// ワーカーのセッションは短期ゴール単位で持ち、同じゴールの再試行では
+    /// 読み直しを避けるために引き継ぐ。ゴールが終了したら破棄する。
+    /// </summary>
+    public string WorkerSessionFilePath { get; set; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "WindowsAutonomousAgent", "sessions", "worker-session.json");
+
     /// <summary>プランナー文脈圧縮トリガーの安全な既定値（推定トークン数）。</summary>
     public const int DefaultPlannerCompactionTriggerTokens = 200000;
 

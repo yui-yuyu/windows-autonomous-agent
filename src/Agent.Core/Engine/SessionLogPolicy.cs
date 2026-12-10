@@ -99,6 +99,7 @@ internal sealed class SessionLogPolicy : PipelinePolicy
                 ? response.Content.ToString()
                 : null;
 
+            // 圧縮検出用に、切り詰め前の生リクエストボディも併せて渡す
             session.Append(new SessionLogEntry(
                 Timestamp: DateTimeOffset.Now,
                 Session: session.SessionName,
@@ -113,7 +114,7 @@ internal sealed class SessionLogPolicy : PipelinePolicy
                     : SnapshotHeaders(response.Headers),
                 ResponseBody: ToLogBody(responseBody),
                 Usage: ExtractUsage(responseBody),
-                Error: error?.Message));
+                Error: error?.Message), requestBody);
         }
         catch
         {

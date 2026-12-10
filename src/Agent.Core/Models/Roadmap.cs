@@ -47,6 +47,11 @@ public sealed class Roadmap
     /// <summary>ロードマップ自体の版（再生成のたびに上がる想定。現状は生成時に 1）。</summary>
     public int Version { get; set; } = 1;
     public List<RoadmapStep> Steps { get; set; } = new();
+    /// <summary>
+    /// プランナーが自律適用した軽微な改訂の記録（理由と変更概要）。
+    /// 旧 state.json では空で、改訂が適用されるたびに追記される。
+    /// </summary>
+    public List<RoadmapRevisionRecord> Revisions { get; set; } = new();
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.Now;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.Now;
 
@@ -62,4 +67,22 @@ public sealed class Roadmap
     /// <summary>全ステップが完了しているか。</summary>
     public bool AllStepsCompleted =>
         Steps.Count > 0 && Steps.All(s => s.Status == RoadmapStepStatus.Completed);
+}
+
+/// <summary>
+/// ロードマップへ自律適用された軽微な改訂の記録。適用のたびに版が上がり、
+/// ここへ理由と変更概要が残る（報告と教訓にも同じ内容が残る）。
+/// 大幅な組み替え（完了済みステップの変更、長期ゴールの完了条件の変更など）は
+/// 自律適用せず、上司役の確認待ちフローへ回すため、ここには残らない。
+/// </summary>
+public sealed class RoadmapRevisionRecord
+{
+    /// <summary>改訂が適用された日時。</summary>
+    public DateTimeOffset AppliedAt { get; set; } = DateTimeOffset.Now;
+    /// <summary>改訂の理由（プランナーの申告）。</summary>
+    public string Reason { get; set; } = string.Empty;
+    /// <summary>適用した変更の概要（人間可読な箇条書きテキスト）。</summary>
+    public string Summary { get; set; } = string.Empty;
+    /// <summary>適用後のロードマップの版。</summary>
+    public int RoadmapVersion { get; set; }
 }

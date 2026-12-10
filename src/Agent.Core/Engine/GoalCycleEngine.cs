@@ -28,6 +28,10 @@ public enum CyclePhase
 /// 短期ゴールはロードマップのステップに紐づけて切り出す。振り返りではステップ状態を
 /// 評価・更新し、全ステップ完了かつ完了条件を満たせば長期ゴールを達成（Achieved）と
 /// して完了報告を出し、連続実行を止める。
+/// プランナーへの申し送り: 提案にロードマップ改訂案が含まれていた場合は、軽微な改訂を
+/// 理由つきで自律適用し（版と改訂記録を更新）、範囲を超える改訂は適用せず長期ゴール
+/// 変更提案として確認待ちへ回す。サイクルの最後には結果をプランナーへ報告し、
+/// 次の提案の前に文脈へ蓄積させる（Phase A）。
 /// </summary>
 public sealed class GoalCycleEngine
 {
@@ -98,6 +102,9 @@ public sealed class GoalCycleEngine
 
         ShortTermGoal goal;
         ProposalsResult? proposalsResult = null;
+        // ロードマップ改訂の処理結果（報告へ残すメモと、確認待ちへ回す却下テキスト）
+        string? roadmapRevisionNote = null;
+        string? blockedRevisionText = null;
 
         if (_state.PendingRetryGoalId is { } retryGoalId)
         {
@@ -123,6 +130,27 @@ public sealed class GoalCycleEngine
             if (proposals.Count == 0)
             {
                 throw new InvalidOperationException("短期ゴール候補が生成されませんでした。");
+            }
+
+            // ロードマップ改訂案の処理: 軽微な改訂は理由つきで自律適用し、版と改訂記録を
+            // 更新する。自動適用の範囲を超える改訂（完了済みステップの変更、長期ゴールの
+            // 完了条件の変更など）は適用せず、長期ゴール変更提案として確認待ちへ回す。
+            if (proposalsResult.RoadmapRevision is { Revisions.Count: > 0 } revision
+                && _state.Roadmap is { } currentRoadmap)
+            {
+                if (IsMinorRevision(currentRoadmap, revision, out var blockedReason))
+                {
+                    roadmapRevisionNote = ApplyRoadmapRevision(
+                        currentRoadmap, revision, cycleNumber);
+                }
+                else
+                {
+                    blockedRevisionText =
+                        $"ロードマップの見直し提案がありましたが、自動適用の範囲を超えるため確認が必要です。" +
+                        $"理由: {revision.Reason} / 適用できない理由: {blockedReason} / " +
+                        $"内容: {SummarizeRevision(currentRoadmap, revision)}";
+                    Log?.Invoke($"[cycle {cycleNumber}] ロードマップ改訂案を適用せず確認待ちへ回します: {blockedReason}");
+                }
             }
 
             var chosen = proposals[0];
@@ -253,7 +281,8 @@ public sealed class GoalCycleEngine
             escalationReasons.Add(BuildVerificationEscalation(attempts, escalationSummary));
             goal.Status = ShortTermGoalStatus.Escalated;
         }
-        var goalChangeProposal = proposalsResult?.LongTermGoalChangeProposal;
+        // 適用できなかったロードマップ改訂案は、長期ゴール変更提案として確認待ちへ回す
+        var goalChangeProposal = proposalsResult?.LongTermGoalChangeProposal ?? blockedRevisionText;
         if (goalChangeProposal is not null)
         {
             escalationReasons.Add("長期ゴールの変更提案があります。承認の可否を確認してください。");
@@ -339,6 +368,35 @@ public sealed class GoalCycleEngine
             report.TotalTokens = cycleUsage.TotalTokens;
             report.CachedReadTokens = cycleUsage.CachedReadTokens;
             report.CacheWriteTokens = cycleUsage.CacheWriteTokens;
+        }
+
+        // 自律適用したロードマップ改訂があれば、報告のロードマップ欄へ併記する
+        if (roadmapRevisionNote is not null)
+        {
+            report.RoadmapNote = report.RoadmapNote is null
+                ? roadmapRevisionNote
+                : roadmapRevisionNote + "\n" + report.RoadmapNote;
+        }
+
+        // サイクル結果をプランナーへ報告し、次の提案の前に文脈へ蓄積させる（Phase A）。
+        // 報告に失敗してもサイクルは止めない（事実は状態側にも残っている）。
+        try
+        {
+            var feedUsage = await _runner.ReportCycleResultAsync(_state, report, cancellationToken);
+            if (feedUsage.TotalTokens > 0 || feedUsage.InputTokens > 0 || feedUsage.OutputTokens > 0)
+            {
+                cycleUsage = cycleUsage.Add(feedUsage).Normalized();
+                report.InputTokens = cycleUsage.InputTokens;
+                report.OutputTokens = cycleUsage.OutputTokens;
+                report.TotalTokens = cycleUsage.TotalTokens;
+                report.CachedReadTokens = cycleUsage.CachedReadTokens;
+                report.CacheWriteTokens = cycleUsage.CacheWriteTokens;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log?.Invoke($"[cycle {cycleNumber}] プランナーへのサイクル結果報告に失敗しました" +
+                        $"（この回の文脈蓄積はスキップします）: {ex.Message}");
         }
 
         // トークン消費の累計を状態へ反映する（ロードマップ評価分を含む最終値で）
@@ -513,6 +571,228 @@ public sealed class GoalCycleEngine
         }
         report.RoadmapNote = string.Join("\n", noteLines);
     }
+
+    /// <summary>
+    /// ロードマップ改訂案が「軽微な改訂」として自律適用できるかを分類する。
+    /// 軽微な改訂 = 未完了ステップの完了条件の具体化、未完了ステップの分割、
+    /// ステップの追加、完了済みステップの位置を変えない範囲での順序変更。
+    /// 完了済みステップの変更、長期ゴールの完了条件の変更、参照が解決できない変更が
+    /// 1件でも含まれる場合は全体を適用せず、blockedReason に理由を返す。
+    /// </summary>
+    private static bool IsMinorRevision(
+        Roadmap roadmap, RoadmapRevisionProposal revision, out string blockedReason)
+    {
+        foreach (var item in revision.Revisions)
+        {
+            switch (item.Kind)
+            {
+                case RoadmapRevisionKind.RefineCriteria:
+                {
+                    var step = FindStep(roadmap, item.StepId);
+                    if (step is null)
+                    {
+                        blockedReason = "完了条件の具体化の対象ステップが見つかりません。";
+                        return false;
+                    }
+                    if (step.Status == RoadmapStepStatus.Completed)
+                    {
+                        blockedReason = $"完了済みステップ『{step.Title}』の完了条件は変更できません。";
+                        return false;
+                    }
+                    if (item.CompletionCriteria is null || item.CompletionCriteria.Count == 0)
+                    {
+                        blockedReason = "完了条件の具体化に新しい完了条件が含まれていません。";
+                        return false;
+                    }
+                    break;
+                }
+                case RoadmapRevisionKind.SplitStep:
+                {
+                    var step = FindStep(roadmap, item.StepId);
+                    if (step is null)
+                    {
+                        blockedReason = "分割の対象ステップが見つかりません。";
+                        return false;
+                    }
+                    if (step.Status == RoadmapStepStatus.Completed)
+                    {
+                        blockedReason = $"完了済みステップ『{step.Title}』は分割できません。";
+                        return false;
+                    }
+                    if (item.NewSteps is null || item.NewSteps.Count == 0
+                        || item.NewSteps.Any(s => string.IsNullOrWhiteSpace(s.Title)))
+                    {
+                        blockedReason = "分割先のステップが正しく含まれていません。";
+                        return false;
+                    }
+                    break;
+                }
+                case RoadmapRevisionKind.AddStep:
+                {
+                    if (item.StepId is not null && FindStep(roadmap, item.StepId) is null)
+                    {
+                        blockedReason = "ステップ追加の挿入位置が見つかりません。";
+                        return false;
+                    }
+                    if (item.NewSteps is null || item.NewSteps.Count == 0
+                        || item.NewSteps.Any(s => string.IsNullOrWhiteSpace(s.Title)))
+                    {
+                        blockedReason = "追加するステップが正しく含まれていません。";
+                        return false;
+                    }
+                    break;
+                }
+                case RoadmapRevisionKind.ReorderSteps:
+                {
+                    if (item.StepOrder is null
+                        || item.StepOrder.Count != roadmap.Steps.Count
+                        || item.StepOrder.Distinct().Count() != roadmap.Steps.Count
+                        || roadmap.Steps.Any(s => !item.StepOrder.Contains(s.Id)))
+                    {
+                        blockedReason = "順序変更のステップ並びが現在のロードマップと一致しません。";
+                        return false;
+                    }
+                    // 完了済みステップは同じ位置にいなければならない（履歴を動かさない）
+                    var ordered = roadmap.Steps.OrderBy(s => s.Order).ToList();
+                    for (var i = 0; i < ordered.Count; i++)
+                    {
+                        if (ordered[i].Status == RoadmapStepStatus.Completed
+                            && item.StepOrder[i] != ordered[i].Id)
+                        {
+                            blockedReason = $"完了済みステップ『{ordered[i].Title}』の位置は変更できません。";
+                            return false;
+                        }
+                    }
+                    break;
+                }
+                case RoadmapRevisionKind.ChangeCompletedStep:
+                    blockedReason = "完了済みステップの変更が含まれています。";
+                    return false;
+                case RoadmapRevisionKind.ChangeGoalCriteria:
+                    blockedReason = "長期ゴールの完了条件の変更が含まれています。";
+                    return false;
+                default:
+                    blockedReason = $"未知の改訂種別（{item.Kind}）が含まれています。";
+                    return false;
+            }
+        }
+        blockedReason = string.Empty;
+        return revision.Revisions.Count > 0;
+    }
+
+    private static RoadmapStep? FindStep(Roadmap roadmap, string? stepId) =>
+        stepId is null ? null : roadmap.Steps.FirstOrDefault(s => s.Id == stepId);
+
+    /// <summary>
+    /// 軽微なロードマップ改訂を適用する。ステップの変更・順序の振り直し・版の更新を行い、
+    /// 改訂記録（ロードマップ本体・教訓）へ残して、報告へ載せるメモを返す。
+    /// IsMinorRevision で軽微と分類された改訂だけがここへ来る前提。
+    /// </summary>
+    private string ApplyRoadmapRevision(
+        Roadmap roadmap, RoadmapRevisionProposal revision, int cycleNumber)
+    {
+        var summaryLines = new List<string>();
+        foreach (var item in revision.Revisions)
+        {
+            switch (item.Kind)
+            {
+                case RoadmapRevisionKind.RefineCriteria:
+                {
+                    var step = FindStep(roadmap, item.StepId)!;
+                    step.CompletionCriteria = item.CompletionCriteria!
+                        .Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim()).ToList();
+                    summaryLines.Add($"ステップ{step.Order}『{step.Title}』の完了条件を具体化");
+                    break;
+                }
+                case RoadmapRevisionKind.SplitStep:
+                {
+                    var step = FindStep(roadmap, item.StepId)!;
+                    var index = roadmap.Steps.IndexOf(step);
+                    var drafts = item.NewSteps!;
+                    roadmap.Steps.RemoveAt(index);
+                    for (var i = drafts.Count - 1; i >= 0; i--)
+                    {
+                        roadmap.Steps.Insert(index, new RoadmapStep
+                        {
+                            Title = drafts[i].Title.Trim(),
+                            CompletionCriteria = drafts[i].CompletionCriteria
+                                .Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim()).ToList(),
+                            // 先頭の分割先だけ元の状態（進行中など）を引き継ぐ
+                            Status = i == 0 ? step.Status : RoadmapStepStatus.NotStarted,
+                        });
+                    }
+                    summaryLines.Add(
+                        $"ステップ{step.Order}『{step.Title}』を {drafts.Count} 件へ分割" +
+                        $"（{string.Join("／", drafts.Select(d => d.Title.Trim()))}）");
+                    break;
+                }
+                case RoadmapRevisionKind.AddStep:
+                {
+                    var drafts = item.NewSteps!;
+                    var insertAt = item.StepId is null
+                        ? roadmap.Steps.Count
+                        : roadmap.Steps.IndexOf(FindStep(roadmap, item.StepId)!) + 1;
+                    for (var i = drafts.Count - 1; i >= 0; i--)
+                    {
+                        roadmap.Steps.Insert(insertAt, new RoadmapStep
+                        {
+                            Title = drafts[i].Title.Trim(),
+                            CompletionCriteria = drafts[i].CompletionCriteria
+                                .Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim()).ToList(),
+                        });
+                    }
+                    summaryLines.Add(
+                        $"ステップを追加（{string.Join("／", drafts.Select(d => d.Title.Trim()))}）");
+                    break;
+                }
+                case RoadmapRevisionKind.ReorderSteps:
+                {
+                    var byId = roadmap.Steps.ToDictionary(s => s.Id);
+                    roadmap.Steps = item.StepOrder!.Select(id => byId[id]).ToList();
+                    summaryLines.Add("未着手ステップの順序を変更");
+                    break;
+                }
+            }
+        }
+        // 順序を振り直し、版と改訂記録を更新する
+        for (var i = 0; i < roadmap.Steps.Count; i++)
+        {
+            roadmap.Steps[i].Order = i + 1;
+        }
+        roadmap.Version++;
+        roadmap.UpdatedAt = DateTimeOffset.Now;
+        var summary = string.Join("／", summaryLines);
+        roadmap.Revisions.Add(new RoadmapRevisionRecord
+        {
+            AppliedAt = DateTimeOffset.Now,
+            Reason = revision.Reason,
+            Summary = summary,
+            RoadmapVersion = roadmap.Version,
+        });
+        _state.Lessons.Add(
+            $"[ロードマップ改訂 サイクル {cycleNumber}] 理由: {revision.Reason} / 変更: {summary}");
+        Log?.Invoke($"[cycle {cycleNumber}] ロードマップ改訂を自律適用しました" +
+                    $"（v{roadmap.Version}）: {summary}（理由: {revision.Reason}）");
+        return $"ロードマップ改訂を適用しました（v{roadmap.Version}）: {summary}（理由: {revision.Reason}）";
+    }
+
+    /// <summary>適用できなかった改訂案を、確認事項向けに短く要約する。</summary>
+    private static string SummarizeRevision(Roadmap roadmap, RoadmapRevisionProposal revision) =>
+        string.Join("／", revision.Revisions.Select(item =>
+        {
+            var target = FindStep(roadmap, item.StepId);
+            var targetText = target is not null ? $"『{target.Title}』" : string.Empty;
+            return item.Kind switch
+            {
+                RoadmapRevisionKind.RefineCriteria => $"完了条件の具体化{targetText}",
+                RoadmapRevisionKind.SplitStep => $"ステップ分割{targetText}",
+                RoadmapRevisionKind.AddStep => "ステップ追加",
+                RoadmapRevisionKind.ReorderSteps => "ステップ順序変更",
+                RoadmapRevisionKind.ChangeCompletedStep => $"完了済みステップの変更{targetText}",
+                RoadmapRevisionKind.ChangeGoalCriteria => "長期ゴールの完了条件の変更",
+                _ => item.Kind.ToString(),
+            };
+        }));
 
     /// <summary>
     /// 検証不合格時の確認事項を「提案形式」で組み立てる。

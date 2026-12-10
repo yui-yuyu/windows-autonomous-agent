@@ -8,7 +8,11 @@ public sealed class ToolDefinition
 {
     public string Id { get; set; } = string.Empty;
     public string DisplayName { get; set; } = string.Empty;
-    /// <summary>exeのフルパス。</summary>
+    /// <summary>
+    /// exe のパス。ファイル名だけでもよく、その場合は実行ファイルのフォルダと
+    /// 環境変数 PATH から探す（絶対パス指定も可）。台帳には読み込み時に
+    /// 解決済みのフルパスが入る。
+    /// </summary>
     public string Path { get; set; } = string.Empty;
     public string Description { get; set; } = string.Empty;
     /// <summary>

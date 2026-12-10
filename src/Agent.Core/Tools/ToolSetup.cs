@@ -23,9 +23,11 @@ public sealed record ToolValidationResult(
     string ResolvedPath);
 
 /// <summary>
-/// ツールのセットアップ一式（Issue #6）。セットアップ方針は「手動配置＋tools.json への
-/// パス登録」で、同梱・自動ダウンロードはしない。tools.json を探索して読み込み、
-/// 相対パスを解決した台帳と、起動時検証の結果を保持する。
+/// ツールのセットアップ一式（Issue #6）。セットアップ方針は「手動配置のみ」で、
+/// 同梱・自動ダウンロードはしない。tools.json の path はファイル名だけでよく、
+/// 実行ファイルは「設定パス → 実行ファイルのフォルダ／tools.json のフォルダ →
+/// 環境変数 PATH」の順に探索して解決する（絶対パス指定も後方互換で使える）。
+/// tools.json を探索して読み込み、解決済みパスの台帳と、起動時検証の結果を保持する。
 /// 検証OKなツールだけがエージェントのセッションに渡る（対応形式はツール依存になる）。
 /// </summary>
 public sealed class ToolSetup
@@ -85,9 +87,10 @@ public sealed class ToolSetup
         try
         {
             var registry = ToolRegistry.LoadFromFile(path);
-            var baseDir = Path.GetDirectoryName(Path.GetFullPath(path))!;
-            // 相対パスは tools.json のあるフォルダ基準で解決する
-            var resolved = registry.All.Select(def => ResolveDefinition(def, baseDir)).ToList();
+            var configDir = Path.GetDirectoryName(Path.GetFullPath(path))!;
+            // 実行ファイルの探索先: 実行ファイルのフォルダと tools.json のフォルダ
+            var appFolders = new List<string> { AppContext.BaseDirectory, configDir };
+            var resolved = registry.All.Select(def => ResolveDefinition(def, appFolders)).ToList();
             return new ToolSetup(new ToolRegistry(resolved), path, null);
         }
         catch (Exception ex)
@@ -99,23 +102,124 @@ public sealed class ToolSetup
         }
     }
 
-    private static ToolDefinition ResolveDefinition(ToolDefinition def, string baseDir)
+    private static ToolDefinition ResolveDefinition(
+        ToolDefinition def, IReadOnlyList<string> appFolders)
     {
-        if (string.IsNullOrWhiteSpace(def.Path) || Path.IsPathRooted(def.Path))
+        var resolved = ResolveExecutablePath(def.Path, def.Id, appFolders);
+        if (resolved is null || string.Equals(resolved, def.Path, StringComparison.OrdinalIgnoreCase))
         {
+            // 見つからない場合は設定値をそのまま残す（検証で「未配置」として表示される）
             return def;
         }
         return new ToolDefinition
         {
             Id = def.Id,
             DisplayName = def.DisplayName,
-            Path = Path.GetFullPath(Path.Combine(baseDir, def.Path)),
+            Path = resolved,
             Description = def.Description,
             AllowedArguments = def.AllowedArguments,
             VersionArgs = def.VersionArgs,
             TimeoutSeconds = def.TimeoutSeconds,
             RequiresApproval = def.RequiresApproval,
         };
+    }
+
+    /// <summary>
+    /// ツールの実行ファイルを解決する。探索順:
+    /// 1. tools.json の path が実在すればそれを使う（絶対パス、または相対パスを
+    ///    tools.json のフォルダ→実行ファイルのフォルダの順に当てはめる。後方互換）
+    /// 2. path のファイル名部分（path 未設定ならツール ID から導いた名前）で、
+    ///    実行ファイルのフォルダと tools.json のフォルダを探す
+    /// 3. 同じファイル名で、環境変数 PATH の各フォルダを探す（where コマンド相当。
+    ///    拡張子が無ければ .exe を補う）
+    /// 見つかれば解決したフルパス、見つからなければ null を返す。
+    /// </summary>
+    public static string? ResolveExecutablePath(
+        string? configuredPath, string toolId,
+        IReadOnlyList<string> appFolders, string? pathEnvironment = null)
+    {
+        var configured = configuredPath?.Trim() ?? string.Empty;
+
+        // 1. 設定パスそのもの
+        if (configured.Length > 0)
+        {
+            if (Path.IsPathRooted(configured))
+            {
+                if (File.Exists(configured))
+                {
+                    return Path.GetFullPath(configured);
+                }
+            }
+            else
+            {
+                // 相対パスは tools.json のフォルダ（appFolders の末尾）を先に当てる
+                for (var i = appFolders.Count - 1; i >= 0; i--)
+                {
+                    var combined = Path.GetFullPath(Path.Combine(appFolders[i], configured));
+                    if (File.Exists(combined))
+                    {
+                        return combined;
+                    }
+                }
+            }
+        }
+
+        // 候補ファイル名: 設定パスのファイル名部分と、ツール ID 由来の名前
+        var names = new List<string>();
+        void AddName(string name)
+        {
+            if (name.Length == 0)
+            {
+                return;
+            }
+            if (!names.Contains(name, StringComparer.OrdinalIgnoreCase))
+            {
+                names.Add(name);
+            }
+            if (!Path.HasExtension(name))
+            {
+                var withExe = name + ".exe";
+                if (!names.Contains(withExe, StringComparer.OrdinalIgnoreCase))
+                {
+                    names.Add(withExe);
+                }
+            }
+        }
+        if (configured.Length > 0)
+        {
+            AddName(Path.GetFileName(configured));
+        }
+        AddName(toolId);
+
+        // 2. 実行ファイルのフォルダと tools.json のフォルダ
+        foreach (var folder in appFolders)
+        {
+            foreach (var name in names)
+            {
+                var candidate = Path.Combine(folder, name);
+                if (File.Exists(candidate))
+                {
+                    return Path.GetFullPath(candidate);
+                }
+            }
+        }
+
+        // 3. 環境変数 PATH
+        var pathEnv = pathEnvironment ?? Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (var dir in pathEnv.Split(
+                     Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            foreach (var name in names)
+            {
+                var candidate = Path.Combine(dir.Trim('"'), name);
+                if (File.Exists(candidate))
+                {
+                    return Path.GetFullPath(candidate);
+                }
+            }
+        }
+
+        return null;
     }
 
     /// <summary>全ツールの検証を行う（ファイル存在＋versionArgs があれば疎通確認）。</summary>
@@ -135,7 +239,8 @@ public sealed class ToolSetup
         if (string.IsNullOrWhiteSpace(def.Path) || !File.Exists(def.Path))
         {
             return new ToolValidationResult(
-                def.Id, ToolStatus.Missing, $"ファイルが見つかりません: {def.Path}", def.Path);
+                def.Id, ToolStatus.Missing,
+                $"ファイルが見つかりません（実行ファイルの隣・PATH も探索しました）: {def.Path}", def.Path);
         }
         if (def.VersionArgs.Count == 0)
         {

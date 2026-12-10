@@ -344,7 +344,7 @@ public partial class MainWindow : System.Windows.Window
         }
         var parts = _toolSetup.AllStatuses.Select(s => s.Status switch
         {
-            ToolStatus.Ok => $"{s.ToolId} OK",
+            ToolStatus.Ok => $"{s.ToolId} OK（{s.ResolvedPath}）",
             ToolStatus.Missing => $"{s.ToolId} 未配置",
             ToolStatus.Error => $"{s.ToolId} エラー（{s.Detail}）",
             _ => $"{s.ToolId} 未検証",

@@ -43,7 +43,7 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         var framework = _engine.AddFramework(title, description, purpose);
         var isActive = State.ActiveFrameworkId == framework.Id;
         var purposeNote = framework.Purpose.IsEmpty
-            ? "目的は未記録です。深掘りで聞き取れたら、改めて伝えてください。"
+            ? "目的は未記録です。深掘りで聞き取れたら update_goal_purpose で記録してください。"
             : "目的も枠組みに記録しました（プランナー・ワーカー・検証者が共有します）。";
         return Task.FromResult(isActive
             ? $"新しい長期ゴール『{framework.Goal.Title}』を登録し、アクティブにして開始しました。{purposeNote}"
@@ -87,6 +87,36 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         catch (InvalidOperationException ex)
         {
             return $"アーカイブできませんでした: {ex.Message}";
+        }
+    }
+
+    public Task<string> UpdateGoalPurposeAsync(
+        string? frameworkIdOrTitle, GoalPurpose purpose,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var (framework, changed) = _engine.UpdateFrameworkPurpose(
+                frameworkIdOrTitle, purpose);
+            if (changed.Count == 0)
+            {
+                return Task.FromResult(
+                    $"枠組み『{framework.Goal.Title}』の目的に変更はありませんでした" +
+                    "（新しい内容が無いか、既に同じ内容が記録されています）。");
+            }
+            var missing = framework.Purpose.MissingFieldLabels();
+            var missingNote = missing.Count == 0
+                ? "目的の主要項目はそろいました。"
+                : $"まだ未記録の項目: {string.Join("／", missing)}" +
+                  "（聞き取れたら update_goal_purpose で足してください）。";
+            return Task.FromResult(
+                $"枠組み『{framework.Goal.Title}』の目的を更新しました" +
+                $"（{string.Join("／", changed)}）。" +
+                "次回以降の提案・実行・検証の文脈へ反映されます。" + missingNote);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Task.FromResult($"目的を更新できませんでした: {ex.Message}");
         }
     }
 

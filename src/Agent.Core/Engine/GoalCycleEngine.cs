@@ -1518,6 +1518,38 @@ public sealed class GoalCycleEngine
     }
 
     /// <summary>
+    /// 既存の枠組みの目的を部分更新する（窓口の update_goal_purpose 用）。
+    /// 対象は Id／タイトル指定、未指定ならアクティブな枠組み。値のある項目だけを
+    /// 上書きし、既存の記録は消さない。移行直後や画面から追加した枠組みのように
+    /// 目的が空の枠組みへ、後から深掘りした内容を記録するための口。
+    /// 更新は介入履歴に残し、次回以降の提案・実行・検証の文脈へ目的が反映される。
+    /// 実際に変わった項目のラベル一覧を返す（対象が無ければ例外）。
+    /// </summary>
+    public (GoalFramework Framework, List<string> ChangedLabels) UpdateFrameworkPurpose(
+        string? frameworkIdOrTitle, GoalPurpose purpose)
+    {
+        var target = string.IsNullOrWhiteSpace(frameworkIdOrTitle)
+            ? _state.ActiveFramework
+            : FindFramework(frameworkIdOrTitle);
+        if (target is null)
+        {
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(frameworkIdOrTitle)
+                ? "アクティブな枠組み（長期ゴール）が無いため、目的を記録できません。先に add_goal でゴールを登録してください。"
+                : $"枠組みが見つかりません: {frameworkIdOrTitle}");
+        }
+        var changed = target.Purpose.MergeFrom(purpose ?? new GoalPurpose());
+        if (changed.Count > 0)
+        {
+            target.UpdatedAt = DateTimeOffset.Now;
+            RecordIntervention(target, SupervisorInterventionKind.GoalPurposeUpdated,
+                $"枠組み『{target.Goal.Title}』の目的を更新しました（{string.Join("／", changed)}）。");
+            _state.LastUpdatedAt = DateTimeOffset.Now;
+            FrameworkChanged?.Invoke();
+        }
+        return (target, changed);
+    }
+
+    /// <summary>
     /// アクティブな枠組みを切り替える。実行中のサイクルがあれば、まず現在の活動を
     /// 中止（介入として記録）し、サイクルが閉じるのを待ってから切り替える。
     /// 今の枠組みは進捗ごと保存されて休止し、切り替え先が起きる。確認待ちは

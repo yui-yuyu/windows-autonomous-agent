@@ -32,6 +32,50 @@ public sealed class GoalPurpose
         && NonGoals.All(n => string.IsNullOrWhiteSpace(n));
 
     /// <summary>
+    /// 目的の部分更新を取り込む（update_goal_purpose 用）。更新側で値のある項目だけを
+    /// 上書きし、空の項目は既存の記録を保持する（聞き取れた分だけを足せるようにする）。
+    /// 実際に値が変わった項目のラベル一覧を返す（変化が無ければ空）。
+    /// </summary>
+    public List<string> MergeFrom(GoalPurpose update)
+    {
+        var changed = new List<string>();
+        void MergeText(string label, string incoming, Func<string> get, Action<string> set)
+        {
+            var value = (incoming ?? string.Empty).Trim();
+            if (value.Length > 0 && value != get().Trim())
+            {
+                set(value);
+                changed.Add(label);
+            }
+        }
+        MergeText("何のため", update.Why, () => Why, v => Why = v);
+        MergeText("背景", update.Background, () => Background, v => Background = v);
+        MergeText("成果物の受け手", update.Audience, () => Audience, v => Audience = v);
+        MergeText("成功の定義", update.SuccessDefinition,
+            () => SuccessDefinition, v => SuccessDefinition = v);
+        var nonGoals = update.NonGoals
+            .Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => n.Trim()).ToList();
+        if (nonGoals.Count > 0 && !nonGoals.SequenceEqual(
+                NonGoals.Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => n.Trim())))
+        {
+            NonGoals = nonGoals;
+            changed.Add("やらなくていいこと");
+        }
+        return changed;
+    }
+
+    /// <summary>まだ記録されていない目的項目のラベル一覧（深掘りの残りを示す用）。</summary>
+    public List<string> MissingFieldLabels()
+    {
+        var missing = new List<string>();
+        if (string.IsNullOrWhiteSpace(Why)) missing.Add("何のため");
+        if (string.IsNullOrWhiteSpace(Audience)) missing.Add("成果物の受け手");
+        if (string.IsNullOrWhiteSpace(SuccessDefinition)) missing.Add("成功の定義");
+        if (NonGoals.All(n => string.IsNullOrWhiteSpace(n))) missing.Add("やらなくていいこと");
+        return missing;
+    }
+
+    /// <summary>
     /// プロンプトへ埋め込む目的の行一覧。未記録の項目は出さない。
     /// 目的が空の場合は空リストを返す（呼び出し側で「未記録」と明示するか決める）。
     /// </summary>

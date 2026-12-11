@@ -19,6 +19,8 @@ public enum SupervisorInterventionKind
     GoalSwitched,
     /// <summary>枠組みのアーカイブ（archive_goal）。</summary>
     GoalArchived,
+    /// <summary>既存枠組みの目的の更新（update_goal_purpose）。</summary>
+    GoalPurposeUpdated,
 }
 
 /// <summary>

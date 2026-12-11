@@ -126,7 +126,7 @@
                         </Grid.ColumnDefinitions>
                         <TextBox Grid.Column="0" x:Name="ChatInputBox" Margin="0,0,8,0"
                                  KeyDown="ChatInputBox_KeyDown"
-                                 ToolTip="窓口エージェントへの発話（Enterで送信）。状況の質問、ゴールの追加（目的の深掘り付き）・切り替え、確認待ちへの応答、上司指示ができます" />
+                                 ToolTip="窓口エージェントへの発話（Enterで送信）。状況の質問、ゴールの追加（目的の深掘り付き）・切り替え、既存ゴールの目的の深掘り・記録、確認待ちへの応答、上司指示ができます" />
                         <Button Grid.Column="1" x:Name="ChatSendButton" Content="送信"
                                 Click="ChatSendButton_Click" />
                     </Grid>

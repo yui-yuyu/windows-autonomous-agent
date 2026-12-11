@@ -5,7 +5,7 @@ namespace Agent.Core.Engine;
 /// <summary>
 /// 窓口エージェントが「長期ゴールの枠組み」へ作用するためのツールブリッジ。
 /// 窓口セッションの関数ツール（get_status／list_goals／add_goal／switch_goal／
-/// archive_goal／inject_directive／cancel_current_activity／pause_framework／
+/// archive_goal／update_goal_purpose／inject_directive／cancel_current_activity／pause_framework／
 /// resume_framework／respond_attention）はこのインターフェース越しにだけ状態へ
 /// 作用し、実装側はすべての作用をエンジン／状態ストア経由で行う
 /// （窓口が状態を直接書き換えることはない）。
@@ -37,6 +37,15 @@ public interface IFrontDeskActions
 
     /// <summary>達成／中止した枠組みをアーカイブする（Id またはタイトルで指定）。</summary>
     Task<string> ArchiveGoalAsync(string frameworkIdOrTitle, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 既存の枠組みの目的を部分更新する。対象は Id／タイトル指定、未指定なら
+    /// アクティブな枠組み。目的が空／不足している枠組みへ、後から深掘りした
+    /// 内容を記録するための口で、値のある項目だけを上書きし既存の記録は消さない。
+    /// </summary>
+    Task<string> UpdateGoalPurposeAsync(
+        string? frameworkIdOrTitle, GoalPurpose purpose,
+        CancellationToken cancellationToken);
 
     /// <summary>上司指示をアクティブな枠組みへ差し込む（状態ストアへ記録し、プランナーが参照する）。</summary>
     Task<string> InjectDirectiveAsync(string directive, CancellationToken cancellationToken);

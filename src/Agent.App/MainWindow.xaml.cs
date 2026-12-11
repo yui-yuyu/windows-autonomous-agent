@@ -510,6 +510,7 @@ public partial class MainWindow : System.Windows.Window
         SupervisorInterventionKind.GoalAdded => "ゴール登録",
         SupervisorInterventionKind.GoalSwitched => "切り替え",
         SupervisorInterventionKind.GoalArchived => "アーカイブ",
+        SupervisorInterventionKind.GoalPurposeUpdated => "目的更新",
         _ => kind.ToString(),
     };
 

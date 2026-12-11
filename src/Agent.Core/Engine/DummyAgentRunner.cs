@@ -338,7 +338,8 @@ public sealed class DummyAgentRunner : IAgentRunner
     /// ブリッジが設定されている場合は、中止（「中止／止めて」）・一時停止・再開に加え、
     /// 登録簿の操作も決定的キーワードでブリッジ経由で作用させる:
     /// 「ゴール一覧」→ 一覧、「ゴール追加: タイトル（目的: 〜）」→ 追加、
-    /// 「切り替え: タイトル」→ 切り替え、「アーカイブ: タイトル」→ アーカイブ。
+    /// 「切り替え: タイトル」→ 切り替え、「アーカイブ: タイトル」→ アーカイブ、
+    /// 「目的更新: 〜」→ アクティブな枠組みの目的（Why）を部分更新。
     /// </summary>
     public async Task<FrontDeskReply> ChatWithFrontDeskAsync(
         AgentState state, string userMessage, CyclePhase currentPhase,
@@ -399,6 +400,12 @@ public sealed class DummyAgentRunner : IAgentRunner
             else if (TryParseRegistryCommand(text, "アーカイブ") is { } archiveTitle)
             {
                 toolResult = await bridge.ArchiveGoalAsync(archiveTitle, cancellationToken);
+            }
+            else if (TryParseRegistryCommand(text, "目的更新") is { } purposeWhy)
+            {
+                // アクティブな枠組みの目的（Why）を部分更新する（深掘りの再現は本物の窓口が担う）
+                toolResult = await bridge.UpdateGoalPurposeAsync(
+                    null, new GoalPurpose { Why = purposeWhy }, cancellationToken);
             }
             else if (action is { } kind)
             {

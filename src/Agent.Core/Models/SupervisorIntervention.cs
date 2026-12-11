@@ -13,6 +13,12 @@ public enum SupervisorInterventionKind
     Resume,
     /// <summary>確認待ちへの応答（respond_attention）。</summary>
     AttentionResponse,
+    /// <summary>新しい長期ゴール（枠組み）の登録（add_goal）。</summary>
+    GoalAdded,
+    /// <summary>アクティブな枠組みの切り替え（switch_goal）。</summary>
+    GoalSwitched,
+    /// <summary>枠組みのアーカイブ（archive_goal）。</summary>
+    GoalArchived,
 }
 
 /// <summary>

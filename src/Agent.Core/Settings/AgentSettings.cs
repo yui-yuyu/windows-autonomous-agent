@@ -201,6 +201,36 @@ public sealed class AgentSettings
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "WindowsAutonomousAgent", "sessions", "worker-session.json");
 
+    /// <summary>
+    /// 枠組み単位のプランナーセッションの保存先。枠組みの一般化により、プランナーの
+    /// 継続セッションは枠組みごとに別ファイルで持つ（切り替えで文脈が混ざらない）。
+    /// 旧形式の単一ファイル（PlannerSessionFilePath）は移行時の読み込み元として残す。
+    /// </summary>
+    public string PlannerSessionFilePathFor(string frameworkId) =>
+        Path.Combine(SessionDirectoryOf(PlannerSessionFilePath),
+            $"planner-{SanitizeFileNamePart(frameworkId)}.json");
+
+    /// <summary>
+    /// 枠組み単位のワーカーセッションの保存先。ワーカーの継続セッションは
+    /// 枠組み＋短期ゴール単位で持ち、ファイルは枠組みごとに分ける。
+    /// 旧形式の単一ファイル（WorkerSessionFilePath）は移行時の読み込み元として残す。
+    /// </summary>
+    public string WorkerSessionFilePathFor(string frameworkId) =>
+        Path.Combine(SessionDirectoryOf(WorkerSessionFilePath),
+            $"worker-{SanitizeFileNamePart(frameworkId)}.json");
+
+    private static string SessionDirectoryOf(string sessionFilePath) =>
+        Path.GetDirectoryName(sessionFilePath) is { Length: > 0 } dir ? dir : ".";
+
+    /// <summary>枠組み Id をファイル名に使える形へ整える（通常は GUID の16進表記）。</summary>
+    private static string SanitizeFileNamePart(string value)
+    {
+        var chars = (value ?? string.Empty)
+            .Where(c => char.IsLetterOrDigit(c) || c is '-' or '_')
+            .ToArray();
+        return chars.Length == 0 ? "unknown" : new string(chars);
+    }
+
     /// <summary>プランナー文脈圧縮トリガーの安全な既定値（推定トークン数）。</summary>
     public const int DefaultPlannerCompactionTriggerTokens = 200000;
 

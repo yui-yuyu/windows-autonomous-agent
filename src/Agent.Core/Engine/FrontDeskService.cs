@@ -7,21 +7,25 @@ namespace Agent.Core.Engine;
 /// <param name="AppliedResponse">このターンで確認応答が適用された場合、その種別（状態の変化から検出）。無ければ null。</param>
 /// <param name="RespondedReport">応答が適用された確認待ち報告。画面の再表示用。無ければ null。</param>
 /// <param name="InstructionRecorded">このターンで上司指示が状態ストアへ記録されたか（状態の変化から検出）。</param>
+/// <param name="FrameworkChanged">このターンで枠組みの登録簿が変わったか（追加・切り替え・アーカイブ。状態の変化から検出）。</param>
 /// <param name="Usage">このターンで消費したトークン（窓口分）。</param>
 public sealed record FrontDeskTurnResult(
     string ReplyText,
     SupervisorResponseKind? AppliedResponse,
     CycleReport? RespondedReport,
     bool InstructionRecorded,
+    bool FrameworkChanged,
     TokenUsage Usage);
 
 /// <summary>
 /// 窓口チャット（Phase C / Issue #13）の仲介役。
 /// 会話履歴は状態ストア（AgentState.ChatHistory）へ記録する。
-/// 状態への作用（確認応答・上司指示・中止・一時停止/再開）は、窓口セッションの
-/// 関数ツールが IFrontDeskActions ブリッジ経由でエンジン／状態ストアを通して
-/// 行うため、このサービス自体は作用の解釈も適用もしない。ターン前後の状態の
-/// 変化（確認待ちの解除、上司指示の増加）を検出して画面側の後処理へ伝えるだけである。
+/// 状態への作用（ゴール登録・切り替え・アーカイブ・確認応答・上司指示・中止・
+/// 一時停止/再開）は、窓口セッションの関数ツールが IFrontDeskActions ブリッジ
+/// 経由でエンジン／状態ストアを通して行うため、このサービス自体は作用の解釈も
+/// 適用もしない。ターン前後の状態の変化（確認待ちの解除、上司指示の増加、
+/// 登録簿の変化）を検出して画面側の後処理へ伝えるだけである。
+/// 会話履歴は枠組み横断で1つに保ち、切り替えで消えない。
 /// エンジンがサイクル実行中でもチャットは使える（スナップショットはその時点の状態）。
 /// </summary>
 public sealed class FrontDeskService
@@ -55,8 +59,11 @@ public sealed class FrontDeskService
         try
         {
             var state = _engine.State;
-            var pendingBefore = state.PendingAttentionCycleNumber;
-            var instructionsBefore = state.SupervisorInstructions.Count;
+            var activeBefore = state.ActiveFramework;
+            var pendingBefore = activeBefore?.PendingAttentionCycleNumber;
+            var instructionsBefore = activeBefore?.SupervisorInstructions.Count ?? 0;
+            var frameworksBefore = state.Frameworks.Count;
+            var activeIdBefore = state.ActiveFrameworkId;
             AppendChatMessage(state, ChatRole.Supervisor, text);
 
             var reply = await _runner.ChatWithFrontDeskAsync(
@@ -67,26 +74,30 @@ public sealed class FrontDeskService
             // 状態の変化から、このターンで起きた作用を検出する（画面の再表示用）
             CycleReport? respondedReport = null;
             SupervisorResponseKind? applied = null;
-            if (pendingBefore is { } cycleNumber && state.PendingAttentionCycleNumber is null)
+            if (pendingBefore is { } cycleNumber
+                && activeBefore is not null
+                && activeBefore.PendingAttentionCycleNumber is null)
             {
-                respondedReport = state.Reports.FirstOrDefault(r => r.CycleNumber == cycleNumber);
+                respondedReport = activeBefore.Reports
+                    .FirstOrDefault(r => r.CycleNumber == cycleNumber);
                 applied = respondedReport?.SupervisorResponses.LastOrDefault()?.Kind;
             }
-            var instructionRecorded = state.SupervisorInstructions.Count > instructionsBefore;
+            var instructionRecorded =
+                (state.ActiveFramework?.SupervisorInstructions.Count ?? 0) > instructionsBefore;
+            var frameworkChanged = state.Frameworks.Count != frameworksBefore
+                                   || state.ActiveFrameworkId != activeIdBefore;
 
-            // チャットの消費トークンも状態の累計へ反映する（サイクル外の消費も漏らさない）
+            // チャットの消費トークンも全体の累計へ反映する（サイクル外の消費も漏らさない。
+            // 窓口は枠組み横断のため、枠組み単位の累計には積まない）
             if (totalUsage.InputTokens > 0 || totalUsage.OutputTokens > 0 || totalUsage.TotalTokens > 0)
             {
-                state.TotalInputTokens += totalUsage.InputTokens;
-                state.TotalOutputTokens += totalUsage.OutputTokens;
-                state.TotalTokens += totalUsage.TotalTokens;
-                state.TotalCachedReadTokens += totalUsage.CachedReadTokens;
-                state.TotalCacheWriteTokens += totalUsage.CacheWriteTokens;
+                state.AddUsage(totalUsage);
             }
 
             AppendChatMessage(state, ChatRole.Front, replyText);
             return new FrontDeskTurnResult(
-                replyText, applied, respondedReport, instructionRecorded, totalUsage.Normalized());
+                replyText, applied, respondedReport, instructionRecorded, frameworkChanged,
+                totalUsage.Normalized());
         }
         finally
         {

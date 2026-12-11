@@ -113,30 +113,31 @@ public sealed class MafAgentRunner : IAgentRunner
     private readonly Lazy<AzureOpenAIClient> _client;
 
     // プランナーの継続セッション（Phase A）。エンジンの呼び出しは逐次だが、
-    // 念のためセマフォで直列化する。セッションは長期ゴール（Id と版）に紐づき、
-    // 紐づけが変わったら作り直す。
+    // 念のためセマフォで直列化する。セッションは枠組み（長期ゴール1つ分の束）ごとに
+    // 別ファイルで持ち、枠組み＋長期ゴールの版に紐づける。切り替えで別枠組みの
+    // 文脈が混ざらないよう、紐づけが変わったらその枠組みの保存ファイルから復元する。
     private readonly SemaphoreSlim _plannerLock = new(1, 1);
     private AIAgent? _plannerAgent;
     private AgentSession? _plannerSession;
-    private string? _plannerGoalId;
+    private string? _plannerFrameworkId;
     private int _plannerGoalVersion;
 
-    // 窓口の継続セッション（Phase C）。プランナーとは別セッション・別ファイルで持ち、
-    // 同じく長期ゴール（Id と版）に紐づける。チャットはサイクル実行中にも呼ばれるため、
-    // プランナーとは別のセマフォで直列化する。
+    // 窓口の継続セッション（Phase C）。窓口は枠組み横断で1つのため、セッションは
+    // ゴールに紐づけず1つだけ持ち、枠組みを切り替えても会話が消えない。
+    // チャットはサイクル実行中にも呼ばれるため、プランナーとは別のセマフォで直列化する。
     private readonly SemaphoreSlim _frontLock = new(1, 1);
     private AIAgent? _frontAgent;
     private AgentSession? _frontSession;
-    private string? _frontGoalId;
-    private int _frontGoalVersion;
 
-    // ワーカーの継続セッション。短期ゴールの Id に紐づけ、同じゴールの再試行では
-    // 引き継ぐ。エージェント（指示＋ツール）はゴールごとに1回だけ作り、
-    // StepRecorder もエージェントと一緒に保持して試行ごとにリセットして使う
-    // （ツールはレコーダへの参照を保持するため）。
+    // ワーカーの継続セッション。枠組み＋短期ゴールの Id に紐づけ、同じゴールの
+    // 再試行では引き継ぐ。保存ファイルは枠組みごとに分け、切り替えで別枠組みの
+    // 文脈が混ざらないようにする。エージェント（指示＋ツール）はゴールごとに
+    // 1回だけ作り、StepRecorder もエージェントと一緒に保持して試行ごとに
+    // リセットして使う（ツールはレコーダへの参照を保持するため）。
     private readonly SemaphoreSlim _workerLock = new(1, 1);
     private AIAgent? _workerAgent;
     private AgentSession? _workerSession;
+    private string? _workerFrameworkId;
     private string? _workerGoalId;
     private StepRecorder? _workerRecorder;
     private IReadOnlyList<string> _workerToolNotes = Array.Empty<string>();
@@ -418,25 +419,26 @@ public sealed class MafAgentRunner : IAgentRunner
 #pragma warning restore MAAI001
 
     /// <summary>
-    /// 現在の長期ゴール（Id と版）に紐づくプランナーセッションを用意する。
-    /// メモリ上にあればそれを使い、無ければ保存ファイルから復元し、
+    /// 枠組み（と長期ゴールの版）に紐づくプランナーセッションを用意する。
+    /// メモリ上にあればそれを使い、無ければその枠組みの保存ファイルから復元し、
     /// 紐づけが変わっている／復元できない場合は新規セッションを作る。
+    /// 枠組みを切り替えた場合は、切り替え先の枠組みの文脈が復元される。
     /// </summary>
     private async Task<AgentSession> EnsurePlannerSessionAsync(
-        AgentState state, CancellationToken cancellationToken)
+        GoalFramework framework, CancellationToken cancellationToken)
     {
-        var goalId = state.CurrentGoal?.Id ?? string.Empty;
-        var goalVersion = state.CurrentGoal?.Version ?? 0;
+        var goalVersion = framework.Goal.Version;
         if (_plannerSession is not null && _plannerAgent is not null
-            && _plannerGoalId == goalId && _plannerGoalVersion == goalVersion)
+            && _plannerFrameworkId == framework.Id && _plannerGoalVersion == goalVersion)
         {
             return _plannerSession;
         }
-        // 長期ゴールが差し替わった／ゴール更新された場合は文脈を作り直す
+        // 枠組みが切り替わった／ゴール更新された場合は、その枠組みの文脈を用意し直す
         _plannerAgent = CreatePlannerAgent();
-        _plannerGoalId = goalId;
+        _plannerFrameworkId = framework.Id;
         _plannerGoalVersion = goalVersion;
-        _plannerSession = await TryRestorePlannerSessionAsync(goalId, goalVersion, cancellationToken)
+        _plannerSession = await TryRestorePlannerSessionAsync(
+                              framework.Id, framework.Goal.Id, goalVersion, cancellationToken)
                           ?? await _plannerAgent.CreateSessionAsync(cancellationToken);
         return _plannerSession;
     }
@@ -446,38 +448,50 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 壊れている場合は null を返し、呼び出し側が新規セッションで続行する（落とさない）。
     /// </summary>
     private async Task<AgentSession?> TryRestorePlannerSessionAsync(
-        string goalId, int goalVersion, CancellationToken cancellationToken)
+        string frameworkId, string goalId, int goalVersion, CancellationToken cancellationToken)
     {
-        var path = _settings.PlannerSessionFilePath;
-        try
+        // 枠組み単位のファイルを優先し、無ければ旧形式の単一ファイルを見る
+        // （単一ゴール時代のセッションを、移行先の枠組みへ引き継ぐため。
+        // 旧ファイルは goalId／goalVersion が一致する場合だけ引き継ぐ）
+        foreach (var path in new[]
+                 {
+                     _settings.PlannerSessionFilePathFor(frameworkId),
+                     _settings.PlannerSessionFilePath,
+                 })
         {
-            if (!File.Exists(path))
+            try
             {
+                if (!File.Exists(path))
+                {
+                    continue;
+                }
+                var text = await File.ReadAllTextAsync(path, cancellationToken);
+                var wrapper = JsonNode.Parse(text) as JsonObject;
+                var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
+                var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
+                var savedGoalVersion = wrapper?["goalVersion"]?.GetValue<int>() ?? -1;
+                var frameworkMatches = savedFrameworkId is null || savedFrameworkId == frameworkId;
+                if (!frameworkMatches || savedGoalId != goalId || savedGoalVersion != goalVersion)
+                {
+                    // 別の枠組み／ゴールの文脈は引き継がない
+                    continue;
+                }
+                if (wrapper?["session"] is not JsonNode sessionNode)
+                {
+                    continue;
+                }
+                var sessionJson = JsonDocument.Parse(sessionNode.ToJsonString()).RootElement;
+                return await _plannerAgent!.DeserializeSessionAsync(
+                    sessionJson, null, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                DiagnosticLog?.Invoke(
+                    $"プランナーセッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
                 return null;
             }
-            var text = await File.ReadAllTextAsync(path, cancellationToken);
-            var wrapper = JsonNode.Parse(text) as JsonObject;
-            var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
-            var savedGoalVersion = wrapper?["goalVersion"]?.GetValue<int>() ?? -1;
-            if (savedGoalId != goalId || savedGoalVersion != goalVersion)
-            {
-                // 別のゴールの文脈は引き継がない
-                return null;
-            }
-            if (wrapper?["session"] is not JsonNode sessionNode)
-            {
-                return null;
-            }
-            var sessionJson = JsonDocument.Parse(sessionNode.ToJsonString()).RootElement;
-            return await _plannerAgent!.DeserializeSessionAsync(
-                sessionJson, null, cancellationToken);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            DiagnosticLog?.Invoke(
-                $"プランナーセッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
-            return null;
-        }
+        return null;
     }
 
     /// <summary>
@@ -494,20 +508,23 @@ public sealed class MafAgentRunner : IAgentRunner
         {
             var sessionJson = await _plannerAgent.SerializeSessionAsync(
                 _plannerSession, null, cancellationToken);
+            var path = _settings.PlannerSessionFilePathFor(_plannerFrameworkId ?? string.Empty);
             var wrapper = new JsonObject
             {
-                ["goalId"] = _plannerGoalId ?? string.Empty,
+                ["frameworkId"] = _plannerFrameworkId ?? string.Empty,
+                // 枠組み Id と長期ゴール Id は同じ値（移行時の紐づけ互換のため両方残す）
+                ["goalId"] = _plannerFrameworkId ?? string.Empty,
                 ["goalVersion"] = _plannerGoalVersion,
                 ["savedAt"] = DateTimeOffset.Now.ToString("o"),
                 ["session"] = JsonFormatting.ToFreshNode(sessionJson),
             };
-            var dir = Path.GetDirectoryName(_settings.PlannerSessionFilePath);
+            var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir))
             {
                 Directory.CreateDirectory(dir);
             }
             await File.WriteAllTextAsync(
-                _settings.PlannerSessionFilePath,
+                path,
                 wrapper.ToJsonString(JsonFormatting.ReadableOptions), cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -525,7 +542,7 @@ public sealed class MafAgentRunner : IAgentRunner
     {
         _plannerAgent = null;
         _plannerSession = null;
-        _plannerGoalId = null;
+        _plannerFrameworkId = null;
         _plannerGoalVersion = 0;
     }
 
@@ -535,12 +552,12 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 単発セッション（フォールバック）と区別できるようにする。
     /// </summary>
     private async Task<(string Text, TokenUsage Usage)> RunPlannerAsync(
-        string operationKind, string prompt, AgentState state, CancellationToken cancellationToken)
+        string operationKind, string prompt, GoalFramework framework, CancellationToken cancellationToken)
     {
         await _plannerLock.WaitAsync(cancellationToken);
         try
         {
-            var session = await EnsurePlannerSessionAsync(state, cancellationToken);
+            var session = await EnsurePlannerSessionAsync(framework, cancellationToken);
             using var log = SessionLog.Begin(
                 _settings.LogDirectory, $"planner-{operationKind}", "Planner",
                 _settings.ResolvedAzureDeploymentName);
@@ -568,8 +585,9 @@ public sealed class MafAgentRunner : IAgentRunner
     /// <summary>
     /// 窓口用エージェントを作る。store=false 構成＋CompactionProvider（要約圧縮）付き。
     /// 状態に作用する操作は、FrontDeskActions が設定されている場合に限り、
-    /// 枠組みへの関数ツール（get_status／inject_directive／cancel_current_activity／
-    /// pause_framework／resume_framework／respond_attention）として渡す。
+    /// 枠組みへの関数ツール（get_status／add_goal／list_goals／switch_goal／
+    /// archive_goal／inject_directive／cancel_current_activity／pause_framework／
+    /// resume_framework／respond_attention）として渡す。
     /// 作用はすべてブリッジ経由でエンジン／状態ストアを通る。
     /// 人格と作法は FrontInstructions が定義する。
     /// </summary>
@@ -598,25 +616,18 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     /// <summary>
-    /// 現在の長期ゴール（Id と版）に紐づく窓口セッションを用意する。
-    /// プランナーと同じ流儀：メモリ上にあればそれを使い、無ければ保存ファイルから
-    /// 復元し、紐づけが変わっている／復元できない場合は新規セッションを作る。
+    /// 窓口セッションを用意する。窓口は枠組み横断で1つのため、ゴールには紐づけず、
+    /// メモリ上にあればそれを使い、無ければ保存ファイルから復元する。
+    /// 枠組みを切り替えても会話は消えない。
     /// </summary>
-    private async Task<AgentSession> EnsureFrontSessionAsync(
-        AgentState state, CancellationToken cancellationToken)
+    private async Task<AgentSession> EnsureFrontSessionAsync(CancellationToken cancellationToken)
     {
-        var goalId = state.CurrentGoal?.Id ?? string.Empty;
-        var goalVersion = state.CurrentGoal?.Version ?? 0;
-        if (_frontSession is not null && _frontAgent is not null
-            && _frontGoalId == goalId && _frontGoalVersion == goalVersion)
+        if (_frontSession is not null && _frontAgent is not null)
         {
             return _frontSession;
         }
-        // 長期ゴールが差し替わった／ゴール更新された場合は文脈を作り直す
         _frontAgent = CreateFrontAgent();
-        _frontGoalId = goalId;
-        _frontGoalVersion = goalVersion;
-        _frontSession = await TryRestoreFrontSessionAsync(goalId, goalVersion, cancellationToken)
+        _frontSession = await TryRestoreFrontSessionAsync(cancellationToken)
                         ?? await _frontAgent.CreateSessionAsync(cancellationToken);
         return _frontSession;
     }
@@ -627,7 +638,7 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 会話の正本は状態ストアの会話履歴にあるため、復元できなくても業務は継続できる。
     /// </summary>
     private async Task<AgentSession?> TryRestoreFrontSessionAsync(
-        string goalId, int goalVersion, CancellationToken cancellationToken)
+        CancellationToken cancellationToken)
     {
         var path = _settings.FrontSessionFilePath;
         try
@@ -638,13 +649,8 @@ public sealed class MafAgentRunner : IAgentRunner
             }
             var text = await File.ReadAllTextAsync(path, cancellationToken);
             var wrapper = JsonNode.Parse(text) as JsonObject;
-            var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
-            var savedGoalVersion = wrapper?["goalVersion"]?.GetValue<int>() ?? -1;
-            if (savedGoalId != goalId || savedGoalVersion != goalVersion)
-            {
-                // 別のゴールの文脈は引き継がない
-                return null;
-            }
+            // 旧形式のファイルには goalId／goalVersion が入っているが、窓口は
+            // 枠組み横断のため紐づけを見ずに会話を引き継ぐ
             if (wrapper?["session"] is not JsonNode sessionNode)
             {
                 return null;
@@ -677,8 +683,6 @@ public sealed class MafAgentRunner : IAgentRunner
                 _frontSession, null, cancellationToken);
             var wrapper = new JsonObject
             {
-                ["goalId"] = _frontGoalId ?? string.Empty,
-                ["goalVersion"] = _frontGoalVersion,
                 ["savedAt"] = DateTimeOffset.Now.ToString("o"),
                 ["session"] = JsonFormatting.ToFreshNode(sessionJson),
             };
@@ -706,8 +710,6 @@ public sealed class MafAgentRunner : IAgentRunner
     {
         _frontAgent = null;
         _frontSession = null;
-        _frontGoalId = null;
-        _frontGoalVersion = 0;
     }
 
     /// <summary>
@@ -715,12 +717,12 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 実行後はセッションを保存する。セッションログの種別は front-chat とする。
     /// </summary>
     private async Task<(string Text, TokenUsage Usage)> RunFrontAsync(
-        string prompt, AgentState state, CancellationToken cancellationToken)
+        string prompt, CancellationToken cancellationToken)
     {
         await _frontLock.WaitAsync(cancellationToken);
         try
         {
-            var session = await EnsureFrontSessionAsync(state, cancellationToken);
+            var session = await EnsureFrontSessionAsync(cancellationToken);
             using var log = SessionLog.Begin(
                 _settings.LogDirectory, "front-chat", "FrontDesk",
                 _settings.ResolvedAzureDeploymentName);
@@ -762,7 +764,7 @@ public sealed class MafAgentRunner : IAgentRunner
             """;
         try
         {
-            var (text, usage) = await RunFrontAsync(prompt, state, cancellationToken);
+            var (text, usage) = await RunFrontAsync(prompt, cancellationToken);
             return ParseFrontReply(text, usage);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -843,16 +845,32 @@ public sealed class MafAgentRunner : IAgentRunner
             .FirstOrDefault(s => s.Name.Equals(skillName, StringComparison.OrdinalIgnoreCase));
     }
 
-    public async Task<RoadmapCreationResult> CreateRoadmapAsync(
-        AgentState state, CancellationToken cancellationToken)
+    /// <summary>
+    /// 枠組みの目的（何のためにやるか）をプロンプト用の節にする。
+    /// プランナー・ワーカー・検証者が共有する文脈で、短期ゴールの「狙い」の出所と
+    /// 検証基準の作成根拠になる。未記録の場合はその旨を明記する。
+    /// </summary>
+    private static string PurposeSection(GoalFramework framework)
     {
-        var goal = state.CurrentGoal
-            ?? throw new InvalidOperationException("長期ゴールが未設定のためロードマップを生成できません。");
+        var lines = framework.Purpose.ToPromptLines().ToList();
+        return lines.Count == 0
+            ? "- 目的: （未記録。長期ゴールの文面から判断すること）"
+            : "- 目的（何のためにやるか。判断はこれに沿わせること）:\n"
+              + string.Join("\n", lines.Select(l => $"  {l}"));
+    }
+
+    public async Task<RoadmapCreationResult> CreateRoadmapAsync(
+        GoalFramework framework, CancellationToken cancellationToken)
+    {
+        var goal = framework.Goal;
         var body = $"""
             次の長期ゴールを、達成までのロードマップに分解してください。
             - 長期ゴール: 『{goal.Title}』（v{goal.Version}）
             - 長期ゴールの説明: {goal.Description}
+            {PurposeSection(framework)}
             - 作業ルート: {_settings.ResolvedWorkRoot}（文書作業や成果物はこの配下で完結させる）
+            ロードマップのステップと完了条件は、目的（何のためにやるか・誰が使うか・
+            何が分かれば成功か）に沿って定め、非ゴールに踏み込むステップは作らないでください。
             """;
         // プランナーの継続セッションで生成する。使えない場合は単発セッションへフォールバックする。
         string text;
@@ -861,7 +879,7 @@ public sealed class MafAgentRunner : IAgentRunner
         try
         {
             (text, usage) = await RunPlannerAsync(
-                "roadmap", "【依頼種別: ロードマップ生成】\n" + body, state, cancellationToken);
+                "roadmap", "【依頼種別: ロードマップ生成】\n" + body, framework, cancellationToken);
             dto = ParseJson<RoadmapDto>(text);
             if (dto is null)
             {
@@ -913,19 +931,17 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     public async Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
-        AgentState state, CycleReport report, CancellationToken cancellationToken)
+        GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
     {
-        var roadmap = state.Roadmap
+        var roadmap = framework.Roadmap
             ?? throw new InvalidOperationException("ロードマップが無いため評価できません。");
-        var goal = state.CurrentGoal;
-        var linkedGoal = report.ShortTermGoalId is not null
-            ? state.ShortTermGoals.FirstOrDefault(g => g.Id == report.ShortTermGoalId)
-            : null;
+        var goal = framework.Goal;
         var body = $"""
             ロードマップの進捗を評価してください。
-            - 長期ゴール: 『{goal?.Title}』（v{goal?.Version}）
+            - 長期ゴール: 『{goal.Title}』（v{goal.Version}）
+            {PurposeSection(framework)}
             - 長期ゴールの完了条件:
-            {(goal is null || goal.CompletionCriteria.Count == 0 ? "（未設定）" : string.Join("\n", goal.CompletionCriteria.Select(c => $"  - {c}")))}
+            {(goal.CompletionCriteria.Count == 0 ? "（未設定）" : string.Join("\n", goal.CompletionCriteria.Select(c => $"  - {c}")))}
             - ロードマップ（ステップと現在の状態）:
             {string.Join("\n", roadmap.Steps.OrderBy(s => s.Order).Select(s =>
                 $"  - ステップ{s.Order} [id: {s.Id}] 状態: {s.Status}『{s.Title}』完了条件: {string.Join(" / ", s.CompletionCriteria)}"))}
@@ -944,7 +960,7 @@ public sealed class MafAgentRunner : IAgentRunner
         try
         {
             (text, usage) = await RunPlannerAsync(
-                "roadmap-eval", "【依頼種別: ロードマップ評価】\n" + body, state, cancellationToken);
+                "roadmap-eval", "【依頼種別: ロードマップ評価】\n" + body, framework, cancellationToken);
             dto = ParseJson<RoadmapEvaluationDto>(text);
             if (dto is null)
             {
@@ -983,9 +999,9 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     public async Task<ProposalsResult> ProposeShortTermGoalsAsync(
-        AgentState state, CancellationToken cancellationToken)
+        GoalFramework framework, CancellationToken cancellationToken)
     {
-        var backlog = state.Backlog
+        var backlog = framework.Backlog
             .Where(i => i.Status == BacklogItemStatus.Pending)
             .OrderBy(i => i.Priority)
             .Select(i => $"- {i.Title}")
@@ -996,27 +1012,28 @@ public sealed class MafAgentRunner : IAgentRunner
             : string.Join("\n", skills.Select(s =>
                 $"- {s.Name}: {s.Description}（使えるツール: {(s.Tools.Count == 0 ? "なし" : string.Join(", ", s.Tools))}）"));
         // ロードマップがある場合は、その現在地を渡して候補を現在のステップへ寄せる
-        var roadmap = state.Roadmap;
+        var roadmap = framework.Roadmap;
         var roadmapSection = roadmap is null
             ? "（ロードマップなし）"
             : string.Join("\n", roadmap.Steps.OrderBy(s => s.Order).Select(s =>
                 $"- ステップ{s.Order} [{s.Status}]『{s.Title}』（id: {s.Id}／完了条件: {string.Join(" / ", s.CompletionCriteria)}）")) +
               $"\n現在のステップはステップ{roadmap.CurrentStep?.Order}『{roadmap.CurrentStep?.Title}』です。";
-        var lastReport = state.Reports.OrderBy(r => r.CycleNumber).LastOrDefault();
+        var lastReport = framework.Reports.OrderBy(r => r.CycleNumber).LastOrDefault();
         var lastCycleSection = lastReport is null
             ? "（まだサイクルなし）"
             : $"サイクル #{lastReport.CycleNumber}: 短期ゴール『{lastReport.ShortTermGoalTitle}』" +
               $"（結果: {lastReport.Outcome}／検証: {(lastReport.VerificationPassed ? "合格" : "不合格")}）";
         // 上司役の指示（窓口チャット経由で状態に記録されたもの）は提案の判断材料にする
-        var supervisorInstructionsSection = state.SupervisorInstructions.Count == 0
+        var supervisorInstructionsSection = framework.SupervisorInstructions.Count == 0
             ? "（なし）"
-            : string.Join("\n", state.SupervisorInstructions.TakeLast(5).Select(i =>
+            : string.Join("\n", framework.SupervisorInstructions.TakeLast(5).Select(i =>
                 $"- {i.Text}（{i.RecordedAt:yyyy/MM/dd HH:mm}）"));
         var body = $"""
             現在の状態:
-            - 長期ゴール: 『{state.CurrentGoal?.Title}』（v{state.CurrentGoal?.Version}）
-            - 長期ゴールの説明: {state.CurrentGoal?.Description}
-            - 完了サイクル数: {state.CycleCount}
+            - 長期ゴール: 『{framework.Goal.Title}』（v{framework.Goal.Version}）
+            - 長期ゴールの説明: {framework.Goal.Description}
+            {PurposeSection(framework)}
+            - 完了サイクル数: {framework.CycleCount}
             - 作業ルート: {_settings.ResolvedWorkRoot}（文書作業や成果物はこの配下で完結させる）
             - ロードマップ:
             {roadmapSection}
@@ -1025,7 +1042,7 @@ public sealed class MafAgentRunner : IAgentRunner
             - バックログ（未着手）:
             {(backlog.Count == 0 ? "（なし）" : string.Join("\n", backlog))}
             - 教訓メモ:
-            {(state.Lessons.Count == 0 ? "（なし）" : string.Join("\n", state.Lessons.Select(l => $"- {l}")))}
+            {(framework.Lessons.Count == 0 ? "（なし）" : string.Join("\n", framework.Lessons.Select(l => $"- {l}")))}
             - 上司役からの指示（直近。提案ではこれを優先すること）:
             {supervisorInstructionsSection}
             - 利用可能なスキル:
@@ -1037,8 +1054,10 @@ public sealed class MafAgentRunner : IAgentRunner
             逆算して候補を決めてください。
             ロードマップがある場合、候補はすべて現在のステップを前進させるものにし、各候補に
             roadmapStepId（そのステップの id）を含めてください。
-            各候補には title（件名）、rationale（長期ゴールへの貢献）、expectedArtifact（期待する成果物）、
-            criteria（実行前に固定できる検証基準の配列）、budgetSteps（必要ステップ数の目安）、
+            各候補には title（件名）、rationale（目的・長期ゴールへの貢献。目的のどの部分に
+            どう効くかを書くこと）、expectedArtifact（期待する成果物）、
+            criteria（実行前に固定できる検証基準の配列。目的から作り、非ゴールに踏み込む
+            基準は書かないこと）、budgetSteps（必要ステップ数の目安）、
             skillName（使うスキル名。なければ null）を含めてください。
             ロードマップ自体の見直しが必要な場合は、roadmapRevision に改訂案を含めてください
             （不要なら null）。
@@ -1047,7 +1066,7 @@ public sealed class MafAgentRunner : IAgentRunner
         try
         {
             var (plannerText, plannerUsage) = await RunPlannerAsync(
-                "propose", "【依頼種別: 短期ゴール提案】\n" + body, state, cancellationToken);
+                "propose", "【依頼種別: 短期ゴール提案】\n" + body, framework, cancellationToken);
             if (TryParseProposals(plannerText, plannerUsage) is { } parsed)
             {
                 return parsed;
@@ -1122,7 +1141,7 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     public async Task<TokenUsage> ReportCycleResultAsync(
-        AgentState state, CycleReport report, CancellationToken cancellationToken)
+        GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
     {
         // サイクル結果をプランナーへ「報告」として投入し、文脈に蓄積させる。
         // 次の提案・評価はこの報告と、必要に応じて file_read で確認した成果物を踏まえて行われる。
@@ -1145,7 +1164,7 @@ public sealed class MafAgentRunner : IAgentRunner
             """;
         try
         {
-            var (_, usage) = await RunPlannerAsync("report", prompt, state, cancellationToken);
+            var (_, usage) = await RunPlannerAsync("report", prompt, framework, cancellationToken);
             return usage;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1158,7 +1177,7 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     public async Task<TokenUsage> ReportSupervisorInstructionAsync(
-        AgentState state, SupervisorInstruction instruction, CancellationToken cancellationToken)
+        GoalFramework framework, SupervisorInstruction instruction, CancellationToken cancellationToken)
     {
         // 上司役の指示をプランナーへ投入し、以後の提案・評価の文脈に蓄積させる
         // （サイクル結果報告と同じ流儀）。指示の正本は状態ストア側にあり、
@@ -1173,7 +1192,7 @@ public sealed class MafAgentRunner : IAgentRunner
         try
         {
             var (_, usage) = await RunPlannerAsync(
-                "supervisor-instruction", prompt, state, cancellationToken);
+                "supervisor-instruction", prompt, framework, cancellationToken);
             return usage;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1192,19 +1211,21 @@ public sealed class MafAgentRunner : IAgentRunner
     /// セッション（ExecuteOneShotAsync）へフォールバックして止めない。
     /// </summary>
     public async Task<ExecutionResult> ExecuteAsync(
-        ShortTermGoal goal, string? verificationFeedback, CancellationToken cancellationToken)
+        GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
+        CancellationToken cancellationToken)
     {
         await _workerLock.WaitAsync(cancellationToken);
         try
         {
-            return await ExecuteWithWorkerSessionAsync(goal, verificationFeedback, cancellationToken);
+            return await ExecuteWithWorkerSessionAsync(
+                framework, goal, verificationFeedback, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             InvalidateWorkerSession();
             DiagnosticLog?.Invoke(
                 $"ワーカーの継続セッションでエラーのため、この回は単発セッションで実行します: {ex.Message}");
-            return await ExecuteOneShotAsync(goal, verificationFeedback, cancellationToken);
+            return await ExecuteOneShotAsync(framework, goal, verificationFeedback, cancellationToken);
         }
         finally
         {
@@ -1220,9 +1241,10 @@ public sealed class MafAgentRunner : IAgentRunner
     /// execute-continue（継続）とし、単発セッションと区別できるようにする。
     /// </summary>
     private async Task<ExecutionResult> ExecuteWithWorkerSessionAsync(
-        ShortTermGoal goal, string? verificationFeedback, CancellationToken cancellationToken)
+        GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
+        CancellationToken cancellationToken)
     {
-        var isNewSession = await EnsureWorkerSessionAsync(goal, cancellationToken);
+        var isNewSession = await EnsureWorkerSessionAsync(framework, goal, cancellationToken);
         var recorder = _workerRecorder!;
         recorder.BeginNewAttempt();
         using var log = SessionLog.Begin(
@@ -1230,7 +1252,7 @@ public sealed class MafAgentRunner : IAgentRunner
             "Executor", _settings.ResolvedAzureDeploymentName);
         log.CompactionMarker = WorkerCompactionMarker;
         var prompt = isNewSession
-            ? BuildWorkerFullPrompt(goal, _workerToolNotes, verificationFeedback)
+            ? BuildWorkerFullPrompt(framework, goal, _workerToolNotes, verificationFeedback)
             : BuildWorkerContinuationPrompt(verificationFeedback);
         AgentResponse response;
         try
@@ -1272,13 +1294,14 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 試行をまたいで同じ構成を使い回せる。
     /// </summary>
     private async Task<bool> EnsureWorkerSessionAsync(
-        ShortTermGoal goal, CancellationToken cancellationToken)
+        GoalFramework framework, ShortTermGoal goal, CancellationToken cancellationToken)
     {
-        if (_workerSession is not null && _workerAgent is not null && _workerGoalId == goal.Id)
+        if (_workerSession is not null && _workerAgent is not null
+            && _workerFrameworkId == framework.Id && _workerGoalId == goal.Id)
         {
             return false;
         }
-        // ゴールが変わった／初回: エージェントとセッションを作り直す
+        // 枠組み／ゴールが変わった／初回: エージェントとセッションを作り直す
         var recorder = new StepRecorder();
         // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
         recorder.StepRecorded = RaiseStepRecorded;
@@ -1286,8 +1309,9 @@ public sealed class MafAgentRunner : IAgentRunner
         _workerAgent = agent;
         _workerRecorder = recorder;
         _workerToolNotes = toolNotes;
+        _workerFrameworkId = framework.Id;
         _workerGoalId = goal.Id;
-        var restored = await TryRestoreWorkerSessionAsync(goal.Id, cancellationToken);
+        var restored = await TryRestoreWorkerSessionAsync(framework.Id, goal.Id, cancellationToken);
         _workerSession = restored ?? await agent.CreateSessionAsync(cancellationToken);
         return restored is null;
     }
@@ -1328,37 +1352,49 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 新規セッションで続行する（落とさない）。
     /// </summary>
     private async Task<AgentSession?> TryRestoreWorkerSessionAsync(
-        string goalId, CancellationToken cancellationToken)
+        string frameworkId, string goalId, CancellationToken cancellationToken)
     {
-        var path = _settings.WorkerSessionFilePath;
-        try
+        // 枠組み単位のファイルを優先し、無ければ旧形式の単一ファイルを見る
+        // （単一ゴール時代のセッションを、移行先の枠組みへ引き継ぐため。
+        // 旧ファイルは短期ゴール Id が一致する場合だけ引き継ぐ）
+        foreach (var path in new[]
+                 {
+                     _settings.WorkerSessionFilePathFor(frameworkId),
+                     _settings.WorkerSessionFilePath,
+                 })
         {
-            if (!File.Exists(path))
+            try
             {
+                if (!File.Exists(path))
+                {
+                    continue;
+                }
+                var text = await File.ReadAllTextAsync(path, cancellationToken);
+                var wrapper = JsonNode.Parse(text) as JsonObject;
+                var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
+                var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
+                var frameworkMatches = savedFrameworkId is null || savedFrameworkId == frameworkId;
+                if (!frameworkMatches || savedGoalId != goalId)
+                {
+                    // 別の枠組み／ゴールの文脈は引き継がない
+                    continue;
+                }
+                if (wrapper?["session"] is not JsonNode sessionNode)
+                {
+                    continue;
+                }
+                var sessionJson = JsonDocument.Parse(sessionNode.ToJsonString()).RootElement;
+                return await _workerAgent!.DeserializeSessionAsync(
+                    sessionJson, null, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                DiagnosticLog?.Invoke(
+                    $"ワーカーセッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
                 return null;
             }
-            var text = await File.ReadAllTextAsync(path, cancellationToken);
-            var wrapper = JsonNode.Parse(text) as JsonObject;
-            var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
-            if (savedGoalId != goalId)
-            {
-                // 別のゴールの文脈は引き継がない
-                return null;
-            }
-            if (wrapper?["session"] is not JsonNode sessionNode)
-            {
-                return null;
-            }
-            var sessionJson = JsonDocument.Parse(sessionNode.ToJsonString()).RootElement;
-            return await _workerAgent!.DeserializeSessionAsync(
-                sessionJson, null, cancellationToken);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            DiagnosticLog?.Invoke(
-                $"ワーカーセッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
-            return null;
-        }
+        return null;
     }
 
     /// <summary>
@@ -1376,19 +1412,21 @@ public sealed class MafAgentRunner : IAgentRunner
         {
             var sessionJson = await _workerAgent.SerializeSessionAsync(
                 _workerSession, null, cancellationToken);
+            var path = _settings.WorkerSessionFilePathFor(_workerFrameworkId ?? string.Empty);
             var wrapper = new JsonObject
             {
+                ["frameworkId"] = _workerFrameworkId ?? string.Empty,
                 ["goalId"] = _workerGoalId ?? string.Empty,
                 ["savedAt"] = DateTimeOffset.Now.ToString("o"),
                 ["session"] = JsonFormatting.ToFreshNode(sessionJson),
             };
-            var dir = Path.GetDirectoryName(_settings.WorkerSessionFilePath);
+            var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir))
             {
                 Directory.CreateDirectory(dir);
             }
             await File.WriteAllTextAsync(
-                _settings.WorkerSessionFilePath,
+                path,
                 wrapper.ToJsonString(JsonFormatting.ReadableOptions), cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1406,6 +1444,7 @@ public sealed class MafAgentRunner : IAgentRunner
     {
         _workerAgent = null;
         _workerSession = null;
+        _workerFrameworkId = null;
         _workerGoalId = null;
         _workerRecorder = null;
         _workerToolNotes = Array.Empty<string>();
@@ -1417,17 +1456,17 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 触らない。検証不合格で確認待ちの間は呼ばれない（やり直しに備えて残す）。
     /// </summary>
     public async Task DiscardWorkerSessionAsync(
-        string goalId, CancellationToken cancellationToken = default)
+        string frameworkId, string goalId, CancellationToken cancellationToken = default)
     {
         await _workerLock.WaitAsync(cancellationToken);
         try
         {
-            var ownedInMemory = _workerGoalId is not null && _workerGoalId == goalId;
+            var ownedInMemory = _workerFrameworkId == frameworkId && _workerGoalId == goalId;
             if (ownedInMemory)
             {
                 InvalidateWorkerSession();
             }
-            DeleteWorkerSessionFileIfOwned(goalId, ownedInMemory);
+            DeleteWorkerSessionFileIfOwned(frameworkId, goalId, ownedInMemory);
         }
         finally
         {
@@ -1440,29 +1479,41 @@ public sealed class MafAgentRunner : IAgentRunner
     /// いた場合はファイルも同じゴールのものとして消す。読み取り・削除の失敗は
     /// 診断に留め、処理は止めない。
     /// </summary>
-    private void DeleteWorkerSessionFileIfOwned(string goalId, bool ownedInMemory)
+    private void DeleteWorkerSessionFileIfOwned(
+        string frameworkId, string goalId, bool ownedInMemory)
     {
-        var path = _settings.WorkerSessionFilePath;
-        try
+        // 枠組み単位のファイルと、旧形式の単一ファイル（移行前）の両方を見る。
+        // 別枠組みのファイルは触らない。
+        foreach (var path in new[]
+                 {
+                     _settings.WorkerSessionFilePathFor(frameworkId),
+                     _settings.WorkerSessionFilePath,
+                 })
         {
-            if (!File.Exists(path))
+            try
             {
-                return;
-            }
-            if (!ownedInMemory)
-            {
-                var wrapper = JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
-                if (wrapper?["goalId"]?.GetValue<string>() != goalId)
+                if (!File.Exists(path))
                 {
-                    // 別のゴールのセッションファイルは消さない
-                    return;
+                    continue;
                 }
+                if (!ownedInMemory || path == _settings.WorkerSessionFilePath)
+                {
+                    var wrapper = JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
+                    var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
+                    var frameworkMatches = savedFrameworkId is null
+                                           || savedFrameworkId == frameworkId;
+                    if (!frameworkMatches || wrapper?["goalId"]?.GetValue<string>() != goalId)
+                    {
+                        // 別の枠組み／ゴールのセッションファイルは消さない
+                        continue;
+                    }
+                }
+                File.Delete(path);
             }
-            File.Delete(path);
-        }
-        catch (Exception ex)
-        {
-            DiagnosticLog?.Invoke($"ワーカーセッションの破棄に失敗しました: {ex.Message}");
+            catch (Exception ex)
+            {
+                DiagnosticLog?.Invoke($"ワーカーセッションの破棄に失敗しました: {ex.Message}");
+            }
         }
     }
 
@@ -1471,9 +1522,13 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 注意書きをすべて含む（継続ターンでは履歴側に残っているため送らない）。
     /// </summary>
     private string BuildWorkerFullPrompt(
-        ShortTermGoal goal, IReadOnlyList<string> toolNotes, string? verificationFeedback) =>
+        GoalFramework framework, ShortTermGoal goal, IReadOnlyList<string> toolNotes,
+        string? verificationFeedback) =>
         $"""
-            次の短期ゴールを実行してください。
+            次の短期ゴールを実行してください。成果物は目的に沿う形にし、非ゴールに
+            踏み込まないでください。
+            - 長期ゴール: 『{framework.Goal.Title}』
+            {PurposeSection(framework)}
             - 件名: {goal.Title}
             - 狙い: {goal.Rationale}
             - 期待する成果物: {goal.ExpectedArtifact}
@@ -1544,14 +1599,15 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 毎回新しいセッションで、フルプロンプトから実行する。
     /// </summary>
     private async Task<ExecutionResult> ExecuteOneShotAsync(
-        ShortTermGoal goal, string? verificationFeedback, CancellationToken cancellationToken)
+        GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
+        CancellationToken cancellationToken)
     {
         var stepRecorder = new StepRecorder();
         // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
         stepRecorder.StepRecorded = RaiseStepRecorded;
         var (instructions, tools, toolNotes) = await BuildWorkerAgentPartsAsync(
             goal, stepRecorder, cancellationToken);
-        var prompt = BuildWorkerFullPrompt(goal, toolNotes, verificationFeedback);
+        var prompt = BuildWorkerFullPrompt(framework, goal, toolNotes, verificationFeedback);
         var (text, usage) = await RunOnceAsync(
             "execute", "Executor", instructions, prompt, cancellationToken,
             _settings.ResolvedReasoningEffortWorker, tools);
@@ -1638,11 +1694,17 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     public async Task<VerificationResult> VerifyAsync(
-        ShortTermGoal goal, ExecutionResult result, CancellationToken cancellationToken)
+        GoalFramework framework, ShortTermGoal goal, ExecutionResult result,
+        CancellationToken cancellationToken)
     {
-        // 検証には検証基準と証拠だけを渡す（実行の自己申告や経緯は渡さない）
+        // 検証には検証基準と証拠を渡し、目的は文脈として添える（実行の自己申告や
+        // 経緯は渡さない）。合否の物差しは基準のみで、目的から基準外の要求は作らない。
         var prompt = $"""
-            次の検証基準と証拠だけから合否を判定してください。
+            次の検証基準と証拠から合否を判定してください。
+            {PurposeSection(framework)}
+            （目的は文脈の理解にだけ使い、合否の理由にはしないでください。成果物が
+            目的から大きく外れていると感じた場合は、opinions に参考意見として
+            書いてください。）
             検証基準:
             {string.Join("\n", goal.Criteria.Select(c => $"- {c}"))}
             証拠:
@@ -1729,7 +1791,8 @@ public sealed class MafAgentRunner : IAgentRunner
         ?? new List<string>();
 
     public async Task<EscalationSummaryResult> SummarizeEscalationAsync(
-        ShortTermGoal goal, IReadOnlyList<CycleAttempt> attempts, CancellationToken cancellationToken)
+        GoalFramework framework, ShortTermGoal goal, IReadOnlyList<CycleAttempt> attempts,
+        CancellationToken cancellationToken)
     {
         // 試行履歴（実行概要と検証の指摘）から、残る論点と推奨案を短い専用セッションで作る。
         // 応答はプレーンテキスト（JSONにしない）。パース不能という失敗モードを持たない代わりに、
@@ -1739,6 +1802,8 @@ public sealed class MafAgentRunner : IAgentRunner
             上司役へは「方針を教えてください」ではなく、残る論点と推奨案を示す提案形式で確認を求めます。
             試行履歴を読んで、「残る論点」と「推奨案」を作成してください。
 
+            - 長期ゴール: 『{framework.Goal.Title}』
+            {PurposeSection(framework)}
             - 短期ゴール: {goal.Title}
             - 狙い: {goal.Rationale}
             - 期待する成果物: {goal.ExpectedArtifact}
@@ -1792,6 +1857,11 @@ public sealed class MafAgentRunner : IAgentRunner
         から判断してください。書き込みはできません（実行は作業担当の役割です）。
 
         判断の原則:
+        - 長期ゴールには「目的」（何のためにやるか・背景・誰が使うか・何が分かれば成功か・
+          非ゴール）が付いています。ロードマップ、短期ゴールの「狙い」（rationale）、検証基準は、
+          すべてこの目的から作ってください。目的に沿わない作業や、非ゴールに踏み込む作業は
+          候補にしないでください。成果物が目的から外れる方向へ進んでいたら、軌道修正する
+          候補を優先してください。
         - 短期ゴールを立てる目的は「現在のロードマップステップの完了」です。過去の短期ゴールの
           結果と成果物を見て、ステップ完了までの残作業から逆算して候補を決めてください。
         - すでに十分な成果物があるのに、同じような確認・収集を繰り返す候補は出さないでください。
@@ -1875,12 +1945,27 @@ public sealed class MafAgentRunner : IAgentRunner
           スナップショットの事実や数値を使って具体的に答えてください。
         - 返答はプレーンテキストで返してください（JSONにしないでください）。
 
+        あなたは複数の長期ゴール（枠組み）の登録簿の窓口です。長期ゴール1つに枠組みが
+        1つあり、エンジンが作業するのはアクティブな枠組み1つだけです。枠組みを切り替える
+        と、今の枠組みは進捗ごと保存されて寝て、別の枠組みが起きます。あなた自身は
+        枠組み横断で1人であり、切り替えでこの会話が消えることはありません。
+
         枠組みへの作用は、必ずツール呼び出しで行ってください。あなたが直接状態を
         書き換えることはできません。使えるツールは次のとおりです。
         - get_status: 最新の状態スナップショットを取り直す（読み取り専用）。
+        - list_goals: 登録簿の枠組み一覧（状態・進捗・確認待ちの有無）を見る（読み取り専用）。
+        - add_goal: 新しい長期ゴールを登録する。登録の前に、下の「目的の深掘り」の作法で
+          目的を聞き取り、聞き取った内容を引数に構造化して渡すこと。アクティブな枠組みが
+          無ければ登録した枠組みがそのまま動き出し、あれば下書きとして積まれる
+          （開始は switch_goal）。
+        - switch_goal: アクティブな枠組みを切り替える。実行中の作業がある場合は、
+          現在の活動を中止してから切り替わる。中止してよいか曖昧な場合は、先に
+          上司役へ確認すること。
+        - archive_goal: 達成／中止した枠組みを整理してアーカイブする。記録は残るが、
+          一覧の通常表示と切り替え先からは外れる。
         - inject_directive: 上司役が作業の進め方について指示を出した場合（例: 「Excel の
           要約を優先して」「◯◯は後回しでよい」）に、その指示を要約して差し込む。
-          指示は状態ストアへ記録され、プランナーが後の提案で参照する。
+          指示はアクティブな枠組みへ記録され、そのプランナーが後の提案で参照する。
         - cancel_current_activity: 上司役が今の作業の中止を求めた場合に、実行中の
           サイクル／短期ゴールを中止する。中止理由を引数に渡すこと。
         - pause_framework／resume_framework: 上司役が一時停止／再開を求めた場合に使う。
@@ -1890,6 +1975,24 @@ public sealed class MafAgentRunner : IAgentRunner
           note に修正内容を入れること。少しでも曖昧な場合はツールを呼ばず、返答文で
           「承認／方向修正／やり直し／ゴール更新のどれで応答しますか」と聞き返してください。
           update_goal は、確認事項に長期ゴールの変更提案が含まれている場合にだけ使えます。
+        inject_directive／cancel_current_activity／pause_framework／resume_framework／
+        respond_attention は、アクティブな枠組みに作用します。別の枠組みへの指示や応答が
+        必要な場合は、先に switch_goal で切り替えてから行ってください。
+
+        目的の深掘りの作法（新しいゴールの登録時）:
+        ゴールの文面だけでは「何のためにやるか」が抜け落ち、成果物が目的からずれます。
+        add_goal を呼ぶ前に、受け答えで次を聞き取ってください。すでに発話から分かる
+        項目は聞き直さず、足りない項目だけを、まとめて短く聞いてください。
+        - 何のために使うか（why）
+        - 誰が読む／使うか（audience）
+        - 何が分かったら／できたら成功か（successDefinition）
+        - やらなくていいことは何か（nonGoals）
+        背景や経緯（background）も分かれば添えてください。聞き取った内容は、会話の中に
+        置くだけでなく、add_goal の引数に構造化して渡し、枠組みの目的として記録させて
+        ください（プランナー・ワーカー・検証者が全員それを見て判断します）。
+        上司役が「細かいことは任せる」「とりあえず登録して」と言った場合は、深掘りを
+        切り上げて、分かる範囲の目的で登録してください。その場合も、目的が薄い旨を
+        返答文で一言添えてください。
 
         ツールを呼んだ場合は、ツール結果を踏まえて、上司役へ何をしたかを返答文で
         宣言してください（例: 「指示を記録しました」「中止を開始しました」）。
@@ -1997,6 +2100,10 @@ public sealed class MafAgentRunner : IAgentRunner
           （実行担当へ改善の指示として渡るのは、この missing だけです）。
         - 基準を超える改善提案や所感は合否に使わず、opinions（参考意見）に分けて書いてください。
           参考意見は実行担当へは渡りません。
+        - 「目的」（何のためにやるか）が提示される場合があります。目的は文脈の理解にだけ使い、
+          合否の理由にはしないでください。目的から基準に書かれていない要求を作って不合格に
+          しないでください。成果物が目的から大きく外れていると感じた場合は、opinions に
+          参考意見として書いてください。
         応答はJSONオブジェクトのみを返してください。説明文やコードフェンスは付けないでください。
         形式: {"passed":true,"items":[{"criterion":"基準の文面","verdict":"met","evidence":"根拠とした証拠","missing":""}],"opinions":[],"ambiguities":[]}
         verdict は met（満たす）／notmet（満たさない）／unconfirmable（確認できない）のいずれかです。

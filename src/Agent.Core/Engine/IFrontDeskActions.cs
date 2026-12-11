@@ -1,20 +1,44 @@
+using Agent.Core.Models;
+
 namespace Agent.Core.Engine;
 
 /// <summary>
 /// 窓口エージェントが「長期ゴールの枠組み」へ作用するためのツールブリッジ。
-/// 窓口セッションの関数ツール（get_status／inject_directive／
-/// cancel_current_activity／pause_framework／resume_framework／
-/// respond_attention）はこのインターフェース越しにだけ状態へ作用し、
-/// 実装側はすべての作用をエンジン／状態ストア経由で行う
+/// 窓口セッションの関数ツール（get_status／list_goals／add_goal／switch_goal／
+/// archive_goal／inject_directive／cancel_current_activity／pause_framework／
+/// resume_framework／respond_attention）はこのインターフェース越しにだけ状態へ
+/// 作用し、実装側はすべての作用をエンジン／状態ストア経由で行う
 /// （窓口が状態を直接書き換えることはない）。
-/// 各メソッドは、ツール結果としてモデルへ返す短い結果文を返す。
+/// 既存の作用系（指示・中止・一時停止／再開・確認応答）はアクティブな枠組みに
+/// 作用する。各メソッドは、ツール結果としてモデルへ返す短い結果文を返す。
 /// </summary>
 public interface IFrontDeskActions
 {
     /// <summary>現在の状態スナップショットを取得する（読み取り専用）。</summary>
     Task<string> GetStatusAsync(CancellationToken cancellationToken);
 
-    /// <summary>上司指示を枠組みへ差し込む（状態ストアへ記録し、プランナーが参照する）。</summary>
+    /// <summary>登録簿の枠組み一覧を取得する（読み取り専用）。</summary>
+    Task<string> ListGoalsAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 新しい長期ゴールの枠組みを登録する。目的は窓口が深掘りで聞き取った内容を
+    /// 構造化して渡す。アクティブな枠組みが無ければ登録した枠組みが動き出し、
+    /// あれば下書きとして積まれる。
+    /// </summary>
+    Task<string> AddGoalAsync(
+        string title, string? description, GoalPurpose purpose,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// アクティブな枠組みを切り替える（Id またはタイトルで指定）。
+    /// 実行中の作業がある場合は中止してから切り替える。
+    /// </summary>
+    Task<string> SwitchGoalAsync(string frameworkIdOrTitle, CancellationToken cancellationToken);
+
+    /// <summary>達成／中止した枠組みをアーカイブする（Id またはタイトルで指定）。</summary>
+    Task<string> ArchiveGoalAsync(string frameworkIdOrTitle, CancellationToken cancellationToken);
+
+    /// <summary>上司指示をアクティブな枠組みへ差し込む（状態ストアへ記録し、プランナーが参照する）。</summary>
     Task<string> InjectDirectiveAsync(string directive, CancellationToken cancellationToken);
 
     /// <summary>実行中のサイクル／短期ゴールを協調的に中止する。実行中でなければ何もしない。</summary>
@@ -27,9 +51,10 @@ public interface IFrontDeskActions
     Task<string> ResumeFrameworkAsync(CancellationToken cancellationToken);
 
     /// <summary>
-    /// 確認待ちへの応答を適用する。action は approve／redirect／retry／update_goal。
-    /// 前提条件（確認待ちがあること、update_goal は変更提案があること）を満たさない
-    /// 場合は適用せず、その旨の結果文を返す。
+    /// アクティブな枠組みの確認待ちへの応答を適用する。action は
+    /// approve／redirect／retry／update_goal。前提条件（確認待ちがあること、
+    /// update_goal は変更提案があること）を満たさない場合は適用せず、
+    /// その旨の結果文を返す。
     /// </summary>
     Task<string> RespondAttentionAsync(string action, string? note, CancellationToken cancellationToken);
 }

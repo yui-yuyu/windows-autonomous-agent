@@ -4,9 +4,10 @@ namespace Agent.Core.Engine;
 
 /// <summary>
 /// 窓口へ渡す状態スナップショットを組み立てる共通部品。
-/// 窓口のプロンプト（毎ターンの文脈）と get_status ツールの両方から使う。
+/// 窓口のプロンプト（毎ターンの文脈）と get_status／list_goals ツールの両方から使う。
 /// 窓口が現況の質問（進捗・次にやること・止まっている理由・トークン消費）に
 /// 根拠を持って答えられる材料をここへ集約する。正本は状態ストアであり、これはその写し。
+/// 枠組みの一般化により、登録簿全体の一覧と、アクティブな枠組みの詳細を載せる。
 /// </summary>
 public static class FrontStatusSnapshot
 {
@@ -16,89 +17,145 @@ public static class FrontStatusSnapshot
         {
             $"- 現在のフェーズ: {PhaseDisplayName(phase)}",
         };
-        var goal = state.CurrentGoal;
-        if (goal is null)
+        lines.AddRange(BuildFrameworkListLines(state));
+
+        var framework = state.ActiveFramework;
+        if (framework is null)
         {
-            lines.Add("- 長期ゴール: （未設定）");
+            lines.Add("- アクティブな枠組み: （なし。add_goal で新しい長期ゴールを登録するか、" +
+                      "switch_goal で下書き・休止中の枠組みを選ぶと作業が始まります）");
         }
         else
         {
-            lines.Add($"- 長期ゴール: 『{goal.Title}』（v{goal.Version}／状態: {goal.Status}）");
+            var goal = framework.Goal;
+            lines.Add($"- アクティブな枠組み: 『{goal.Title}』（v{goal.Version}／状態: {FrameworkStatusLabel(framework.Status)}）");
             if (!string.IsNullOrWhiteSpace(goal.Description))
             {
                 lines.Add($"  - 説明: {goal.Description}");
+            }
+            var purposeLines = framework.Purpose.ToPromptLines().ToList();
+            if (purposeLines.Count == 0)
+            {
+                lines.Add("  - 目的: （未記録）");
+            }
+            else
+            {
+                lines.Add("  - 目的:");
+                lines.AddRange(purposeLines.Select(l => $"  {l}"));
             }
             if (goal.CompletionCriteria.Count > 0)
             {
                 lines.Add($"  - 完了条件: {string.Join(" / ", goal.CompletionCriteria)}");
             }
-        }
-        if (state.Roadmap is { } roadmap)
-        {
-            lines.Add($"- ロードマップ: ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
-                      (roadmap.CurrentStep is { } current
-                          ? $"（現在のステップ: ステップ{current.Order}『{current.Title}』）"
-                          : "（全ステップ完了）"));
-            lines.AddRange(roadmap.Steps.OrderBy(s => s.Order).Select(s =>
-                $"  - ステップ{s.Order} [{s.Status}]『{s.Title}』"));
-        }
-        else
-        {
-            lines.Add("- ロードマップ: （未生成）");
-        }
-        lines.Add($"- 完了サイクル数: {state.CycleCount}");
-        var lastReport = state.Reports.OrderBy(r => r.CycleNumber).LastOrDefault();
-        if (lastReport is not null)
-        {
-            lines.Add($"- 直近の報告: サイクル #{lastReport.CycleNumber}『{lastReport.ShortTermGoalTitle}』" +
-                      $"結果: {lastReport.Outcome}／自己検証: {(lastReport.VerificationPassed ? "合格" : "不合格")}");
-            lines.Add($"  - 完了内容: {Truncate(lastReport.CompletedSummary)}");
-            lines.Add($"  - 次の短期ゴール案: {lastReport.NextProposal}");
-            if (lastReport.InterventionNote is not null)
+            if (framework.Roadmap is { } roadmap)
             {
-                lines.Add($"  - 上司の介入: {lastReport.InterventionNote}");
+                lines.Add($"- ロードマップ: ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
+                          (roadmap.CurrentStep is { } current
+                              ? $"（現在のステップ: ステップ{current.Order}『{current.Title}』）"
+                              : "（全ステップ完了）"));
+                lines.AddRange(roadmap.Steps.OrderBy(s => s.Order).Select(s =>
+                    $"  - ステップ{s.Order} [{s.Status}]『{s.Title}』"));
             }
-        }
-        if (state.PendingAttentionCycleNumber is { } pendingCycle
-            && state.Reports.FirstOrDefault(r => r.CycleNumber == pendingCycle) is { } pending)
-        {
-            lines.Add($"- 確認待ち: あり（サイクル #{pendingCycle}『{pending.ShortTermGoalTitle}』）");
-            lines.Add($"  - 確認事項: {pending.EscalationReason}");
-            if (pending.LongTermGoalChangeProposal is not null)
+            else
             {
-                lines.Add($"  - 長期ゴールの変更提案: {pending.LongTermGoalChangeProposal}");
-                if (!string.IsNullOrWhiteSpace(pending.ProposedGoalTitle))
+                lines.Add("- ロードマップ: （未生成）");
+            }
+            lines.Add($"- 完了サイクル数: {framework.CycleCount}");
+            var lastReport = framework.Reports.OrderBy(r => r.CycleNumber).LastOrDefault();
+            if (lastReport is not null)
+            {
+                lines.Add($"- 直近の報告: サイクル #{lastReport.CycleNumber}『{lastReport.ShortTermGoalTitle}』" +
+                          $"結果: {lastReport.Outcome}／自己検証: {(lastReport.VerificationPassed ? "合格" : "不合格")}");
+                lines.Add($"  - 完了内容: {Truncate(lastReport.CompletedSummary)}");
+                lines.Add($"  - 次の短期ゴール案: {lastReport.NextProposal}");
+                if (lastReport.InterventionNote is not null)
                 {
-                    lines.Add($"  - 新しいタイトル案: {pending.ProposedGoalTitle}");
+                    lines.Add($"  - 上司の介入: {lastReport.InterventionNote}");
                 }
             }
+            if (framework.PendingAttentionReport is { } pending)
+            {
+                lines.Add($"- 確認待ち: あり（サイクル #{pending.CycleNumber}『{pending.ShortTermGoalTitle}』）");
+                lines.Add($"  - 確認事項: {pending.EscalationReason}");
+                if (pending.LongTermGoalChangeProposal is not null)
+                {
+                    lines.Add($"  - 長期ゴールの変更提案: {pending.LongTermGoalChangeProposal}");
+                    if (!string.IsNullOrWhiteSpace(pending.ProposedGoalTitle))
+                    {
+                        lines.Add($"  - 新しいタイトル案: {pending.ProposedGoalTitle}");
+                    }
+                }
+            }
+            else
+            {
+                lines.Add("- 確認待ち: なし");
+            }
+            lines.Add($"- この枠組みの累計トークン: 入力 {framework.TotalInputTokens:N0}" +
+                      $"（読 {framework.TotalCachedReadTokens:N0}／書 {framework.TotalCacheWriteTokens:N0}）" +
+                      $" / 出力 {framework.TotalOutputTokens:N0} / 合計 {framework.TotalTokens:N0}");
+            if (framework.SupervisorInstructions.Count > 0)
+            {
+                lines.Add("- 上司役の指示（直近）:");
+                lines.AddRange(framework.SupervisorInstructions.TakeLast(5).Select(i =>
+                    $"  - {i.Text}（{i.RecordedAt:yyyy/MM/dd HH:mm}）"));
+            }
+            if (framework.Interventions.Count > 0)
+            {
+                lines.Add("- 上司の介入履歴（直近）:");
+                lines.AddRange(framework.Interventions.TakeLast(5).Select(i =>
+                    $"  - [{i.Kind}] {i.Detail}（{i.OccurredAt:yyyy/MM/dd HH:mm}）"));
+            }
+            if (framework.Lessons.Count > 0)
+            {
+                lines.Add("- 教訓（直近）:");
+                lines.AddRange(framework.Lessons.TakeLast(3).Select(l => $"  - {l}"));
+            }
         }
-        else
-        {
-            lines.Add("- 確認待ち: なし");
-        }
-        lines.Add($"- 累計トークン: 入力 {state.TotalInputTokens:N0}" +
+        lines.Add($"- 全体の累計トークン: 入力 {state.TotalInputTokens:N0}" +
                   $"（読 {state.TotalCachedReadTokens:N0}／書 {state.TotalCacheWriteTokens:N0}）" +
                   $" / 出力 {state.TotalOutputTokens:N0} / 合計 {state.TotalTokens:N0}");
-        if (state.SupervisorInstructions.Count > 0)
-        {
-            lines.Add("- 上司役の指示（直近）:");
-            lines.AddRange(state.SupervisorInstructions.TakeLast(5).Select(i =>
-                $"  - {i.Text}（{i.RecordedAt:yyyy/MM/dd HH:mm}）"));
-        }
-        if (state.Interventions.Count > 0)
-        {
-            lines.Add("- 上司の介入履歴（直近）:");
-            lines.AddRange(state.Interventions.TakeLast(5).Select(i =>
-                $"  - [{i.Kind}] {i.Detail}（{i.OccurredAt:yyyy/MM/dd HH:mm}）"));
-        }
-        if (state.Lessons.Count > 0)
-        {
-            lines.Add("- 教訓（直近）:");
-            lines.AddRange(state.Lessons.TakeLast(3).Select(l => $"  - {l}"));
-        }
         return string.Join("\n", lines);
     }
+
+    /// <summary>登録簿の枠組み一覧（list_goals ツール用）。</summary>
+    public static string BuildFrameworkList(AgentState state) =>
+        string.Join("\n", BuildFrameworkListLines(state));
+
+    private static List<string> BuildFrameworkListLines(AgentState state)
+    {
+        var lines = new List<string>();
+        if (state.Frameworks.Count == 0)
+        {
+            lines.Add("- 枠組みの登録簿: （まだ登録なし）");
+            return lines;
+        }
+        lines.Add($"- 枠組みの登録簿（{state.Frameworks.Count} 件）:");
+        foreach (var framework in state.Frameworks)
+        {
+            var activeMark = state.ActiveFrameworkId == framework.Id ? "【アクティブ】" : string.Empty;
+            var roadmapNote = framework.Roadmap is { } roadmap
+                ? $"ロードマップ {roadmap.CompletedCount}/{roadmap.Steps.Count}"
+                : "ロードマップ未生成";
+            var pendingNote = framework.PendingAttentionReport is { } pending
+                ? $"／確認待ちあり（サイクル #{pending.CycleNumber}）"
+                : string.Empty;
+            lines.Add($"  - {activeMark}『{framework.Goal.Title}』（v{framework.Goal.Version}／" +
+                      $"{FrameworkStatusLabel(framework.Status)}／完了サイクル {framework.CycleCount}／" +
+                      $"{roadmapNote}{pendingNote}／id: {framework.Id}）");
+        }
+        return lines;
+    }
+
+    /// <summary>枠組みの状態の日本語表示。</summary>
+    public static string FrameworkStatusLabel(GoalFrameworkStatus status) => status switch
+    {
+        GoalFrameworkStatus.Draft => "下書き",
+        GoalFrameworkStatus.Active => "作業中",
+        GoalFrameworkStatus.Achieved => "達成",
+        GoalFrameworkStatus.Suspended => "休止中",
+        GoalFrameworkStatus.Archived => "アーカイブ済み",
+        _ => status.ToString(),
+    };
 
     /// <summary>スナップショット向けに長い文を丸める（全文は状態側に残っている）。</summary>
     private static string Truncate(string text) =>

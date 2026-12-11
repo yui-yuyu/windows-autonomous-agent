@@ -4,9 +4,9 @@ namespace Agent.Core.Engine;
 
 /// <summary>
 /// IFrontDeskActions の実装。窓口のツール呼び出しを受け、エンジン／状態ストア
-/// 経由で作用させる。作用系のツール呼び出しはすべて状態へ介入履歴
-/// （AgentState.Interventions）として残し、報告／ゴールツリーで
-/// 「上司の介入」として見えるようにする。
+/// 経由で作用させる。作用系のツール呼び出しはすべて対象の枠組みへ介入履歴
+/// （GoalFramework.Interventions）として残し、報告／ゴールツリーで
+/// 「上司の介入」として見えるようにする。既存の作用系はアクティブな枠組みに作用する。
 /// プランナーへの指示投入は、サイクル結果報告と同じ流儀でランナー経由に行う。
 /// </summary>
 public sealed class FrontDeskActionBridge : IFrontDeskActions
@@ -27,6 +27,69 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         return Task.FromResult(FrontStatusSnapshot.Build(State, _engine.Phase));
     }
 
+    public Task<string> ListGoalsAsync(CancellationToken cancellationToken)
+    {
+        return Task.FromResult(FrontStatusSnapshot.BuildFrameworkList(State));
+    }
+
+    public Task<string> AddGoalAsync(
+        string title, string? description, GoalPurpose purpose,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return Task.FromResult("長期ゴールのタイトルが空だったため、登録しませんでした。");
+        }
+        var framework = _engine.AddFramework(title, description, purpose);
+        var isActive = State.ActiveFrameworkId == framework.Id;
+        var purposeNote = framework.Purpose.IsEmpty
+            ? "目的は未記録です。深掘りで聞き取れたら、改めて伝えてください。"
+            : "目的も枠組みに記録しました（プランナー・ワーカー・検証者が共有します）。";
+        return Task.FromResult(isActive
+            ? $"新しい長期ゴール『{framework.Goal.Title}』を登録し、アクティブにして開始しました。{purposeNote}"
+            : $"新しい長期ゴール『{framework.Goal.Title}』を下書きとして登録しました。開始するには switch_goal で切り替えてください。{purposeNote}");
+    }
+
+    public async Task<string> SwitchGoalAsync(
+        string frameworkIdOrTitle, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var wasRunning = _engine.IsCycleRunning;
+            var framework = await _engine.SwitchFrameworkAsync(
+                frameworkIdOrTitle, cancellationToken);
+            var pendingNote = framework.PendingAttentionReport is { } pending
+                ? $"この枠組みにはサイクル #{pending.CycleNumber} の確認待ちが残っています。"
+                : string.Empty;
+            return (wasRunning
+                       ? "実行中の活動を中止してから、"
+                       : string.Empty)
+                   + $"アクティブな枠組みを『{framework.Goal.Title}』へ切り替えました。{pendingNote}";
+        }
+        catch (InvalidOperationException ex)
+        {
+            return $"切り替えられませんでした: {ex.Message}";
+        }
+    }
+
+    public async Task<string> ArchiveGoalAsync(
+        string frameworkIdOrTitle, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var framework = await _engine.ArchiveFrameworkAsync(
+                frameworkIdOrTitle, cancellationToken);
+            var activeNote = State.ActiveFramework is null
+                ? "アクティブな枠組みは無くなりました。次に作業する枠組みを switch_goal で選んでください。"
+                : $"現在のアクティブな枠組みは『{State.ActiveFramework.Goal.Title}』です。";
+            return $"枠組み『{framework.Goal.Title}』をアーカイブしました。記録は残ります。{activeNote}";
+        }
+        catch (InvalidOperationException ex)
+        {
+            return $"アーカイブできませんでした: {ex.Message}";
+        }
+    }
+
     public async Task<string> InjectDirectiveAsync(
         string directive, CancellationToken cancellationToken)
     {
@@ -36,21 +99,27 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
             return "指示の内容が空だったため、記録しませんでした。";
         }
 
+        var framework = State.ActiveFramework;
+        if (framework is null)
+        {
+            return "アクティブな枠組み（長期ゴール）が無いため、指示を記録できませんでした。" +
+                   "先に add_goal でゴールを登録してください。";
+        }
         var instruction = _engine.RecordSupervisorInstruction(text, "窓口チャット（ツール）");
         _engine.RecordIntervention(SupervisorInterventionKind.Directive, text);
 
-        // プランナーの継続セッションへも投入し、次回以降の提案で参照させる
+        // その枠組みのプランナーの継続セッションへも投入し、次回以降の提案で参照させる
         // （サイクル結果報告と同じ流儀）。失敗しても記録自体は状態に残るため止めない。
         try
         {
-            await _runner.ReportSupervisorInstructionAsync(State, instruction, cancellationToken);
+            await _runner.ReportSupervisorInstructionAsync(framework, instruction, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _engine.LogForDiagnostics($"上司指示のプランナー投入に失敗しました（記録は状態に残っています）: {ex.Message}");
         }
 
-        return $"指示を記録しました: {text}（状態ストアに残し、プランナーが今後の提案で参照します）";
+        return $"指示を記録しました: {text}（枠組み『{framework.Goal.Title}』に残し、そのプランナーが今後の提案で参照します）";
     }
 
     public Task<string> CancelCurrentActivityAsync(

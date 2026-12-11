@@ -14,9 +14,9 @@ namespace Agent.Core.Engine;
 /// </summary>
 public sealed class DummyAgentRunner : IAgentRunner
 {
-    private int _proposeCallCount;
-    private string? _feedbackDemoGoalTitle;
-    private bool _feedbackDemoArmed;
+    private readonly HashSet<string> _proposedFrameworkIds = new();
+    private readonly Dictionary<string, string> _feedbackDemoGoalTitles = new();
+    private readonly HashSet<string> _feedbackDemoArmedFrameworkIds = new();
     private readonly Dictionary<string, int> _executionCounts = new();
 
     /// <summary>Execute 中にダミーステップが記録されるたびに発火する（ライブ更新用）。</summary>
@@ -39,13 +39,13 @@ public sealed class DummyAgentRunner : IAgentRunner
     }
 
     public Task<RoadmapCreationResult> CreateRoadmapAsync(
-        AgentState state, CancellationToken cancellationToken)
+        GoalFramework framework, CancellationToken cancellationToken)
     {
-        var goal = state.CurrentGoal;
+        var goal = framework.Goal;
         var roadmap = new Roadmap
         {
-            GoalId = goal?.Id ?? string.Empty,
-            GoalVersion = goal?.Version ?? 1,
+            GoalId = goal.Id,
+            GoalVersion = goal.Version,
             Version = 1,
             Steps = new List<RoadmapStep>
             {
@@ -90,9 +90,9 @@ public sealed class DummyAgentRunner : IAgentRunner
     }
 
     public Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
-        AgentState state, CycleReport report, CancellationToken cancellationToken)
+        GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
     {
-        var roadmap = state.Roadmap;
+        var roadmap = framework.Roadmap;
         if (roadmap is null)
         {
             return Task.FromResult(new RoadmapEvaluationResult(
@@ -103,7 +103,7 @@ public sealed class DummyAgentRunner : IAgentRunner
         // 不合格なら進行中のままにする。他のステップは据え置き。
         var evaluations = new List<RoadmapStepEvaluation>();
         var linkedGoal = report.ShortTermGoalId is not null
-            ? state.ShortTermGoals.FirstOrDefault(g => g.Id == report.ShortTermGoalId)
+            ? framework.ShortTermGoals.FirstOrDefault(g => g.Id == report.ShortTermGoalId)
             : null;
         if (linkedGoal?.RoadmapStepId is { } stepId
             && roadmap.Steps.FirstOrDefault(s => s.Id == stepId) is { } step)
@@ -128,13 +128,12 @@ public sealed class DummyAgentRunner : IAgentRunner
     }
 
     public Task<ProposalsResult> ProposeShortTermGoalsAsync(
-        AgentState state, CancellationToken cancellationToken)
+        GoalFramework framework, CancellationToken cancellationToken)
     {
-        _proposeCallCount++;
-        var goalTitle = state.CurrentGoal?.Title ?? "（長期ゴール未設定）";
+        var goalTitle = framework.Goal.Title;
         // ロードマップがある場合は、候補をステップへ位置順に紐づける
         // （エンジン側で完了済みステップへのリンクは現在のステップへ倒される）。
-        var steps = state.Roadmap?.Steps.OrderBy(s => s.Order).ToList();
+        var steps = framework.Roadmap?.Steps.OrderBy(s => s.Order).ToList();
         string? StepIdAt(int index) => steps is not null && index < steps.Count ? steps[index].Id : null;
         IReadOnlyList<ShortTermGoalProposal> proposals = new[]
         {
@@ -154,20 +153,21 @@ public sealed class DummyAgentRunner : IAgentRunner
                 SkillName: "doc-summary",
                 RoadmapStepId: StepIdAt(1)),
         };
-        if (_proposeCallCount == 1)
+        if (_proposedFrameworkIds.Add(framework.Id))
         {
-            // 検証フィードバックループの再現対象は、最初のサイクルで選ばれる短期ゴール。
-            // 同じタイトルのゴールが次サイクル以降も提案されるため、再現は初回の一度きりにする。
-            _feedbackDemoGoalTitle = proposals[0].Title;
-            _feedbackDemoArmed = true;
+            // 検証フィードバックループの再現対象は、その枠組みの最初のサイクルで
+            // 選ばれる短期ゴール。同じタイトルのゴールが次サイクル以降も提案される
+            // ため、再現は枠組みごとに初回の一度きりにする。
+            _feedbackDemoGoalTitles[framework.Id] = proposals[0].Title;
+            _feedbackDemoArmedFrameworkIds.Add(framework.Id);
         }
         // ダミーは API を呼ばないためトークン消費は 0
         // 決定的ルール: 3の倍数のサイクルでは長期ゴール変更提案を出し、確認型報告（確認待ち）を再現する。
         // それ以外のサイクルは通常報告として止まらず流れる。
-        var nextCycle = state.CycleCount + 1;
-        if (nextCycle % 3 == 0 && state.CurrentGoal is not null)
+        var nextCycle = framework.CycleCount + 1;
+        if (nextCycle % 3 == 0)
         {
-            var currentTitle = state.CurrentGoal.Title;
+            var currentTitle = framework.Goal.Title;
             return Task.FromResult(new ProposalsResult(
                 proposals,
                 TokenUsage.Zero,
@@ -181,14 +181,15 @@ public sealed class DummyAgentRunner : IAgentRunner
     }
 
     public Task<TokenUsage> ReportCycleResultAsync(
-        AgentState state, CycleReport report, CancellationToken cancellationToken)
+        GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
     {
         // ダミーは継続文脈を持たないため、報告の投入は行わない（決定的な再現を保つ）
         return Task.FromResult(TokenUsage.Zero);
     }
 
     public Task<ExecutionResult> ExecuteAsync(
-        ShortTermGoal goal, string? verificationFeedback, CancellationToken cancellationToken)
+        GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
+        CancellationToken cancellationToken)
     {
         _executionCounts[goal.Id] = _executionCounts.GetValueOrDefault(goal.Id) + 1;
         if (verificationFeedback is not null)
@@ -252,16 +253,18 @@ public sealed class DummyAgentRunner : IAgentRunner
     }
 
     public Task<VerificationResult> VerifyAsync(
-        ShortTermGoal goal, ExecutionResult result, CancellationToken cancellationToken)
+        GoalFramework framework, ShortTermGoal goal, ExecutionResult result,
+        CancellationToken cancellationToken)
     {
         // 検証フィードバックループの決定的再現: 再現対象ゴールは初回実行の証拠だけでは
         // 「棚卸しメモが作成されている」を確認できないとして落とし、再実行後は合格にする。
         // 構造化判定で返し、参考意見はリトライ指示へ渡らないことも再現に含める。
-        if (_feedbackDemoArmed
-            && goal.Title == _feedbackDemoGoalTitle
+        if (_feedbackDemoArmedFrameworkIds.Contains(framework.Id)
+            && _feedbackDemoGoalTitles.TryGetValue(framework.Id, out var demoTitle)
+            && goal.Title == demoTitle
             && _executionCounts.GetValueOrDefault(goal.Id) <= 1)
         {
-            _feedbackDemoArmed = false;
+            _feedbackDemoArmedFrameworkIds.Remove(framework.Id);
             var demoItems = goal.Criteria.Select((criterion, index) => new VerificationItem
             {
                 Criterion = criterion,
@@ -304,7 +307,8 @@ public sealed class DummyAgentRunner : IAgentRunner
     }
 
     public Task<EscalationSummaryResult> SummarizeEscalationAsync(
-        ShortTermGoal goal, IReadOnlyList<CycleAttempt> attempts, CancellationToken cancellationToken)
+        GoalFramework framework, ShortTermGoal goal, IReadOnlyList<CycleAttempt> attempts,
+        CancellationToken cancellationToken)
     {
         var result = new EscalationSummaryResult(
             RemainingIssues:
@@ -331,17 +335,17 @@ public sealed class DummyAgentRunner : IAgentRunner
     /// 「承認」を含む／「そのまま進めて」→ Approve。どれにも当たらなければ応答としては
     /// 解釈しない（曖昧な発話ではエンジンへ渡らない）。
     /// 指示の記録は「指示:／指示：」で始まるか「優先して」を含む発話を対象にする。
-    /// ブリッジが設定されている場合は、中止（「中止／止めて」）・一時停止・再開も
-    /// ブリッジ経由で作用させる。
+    /// ブリッジが設定されている場合は、中止（「中止／止めて」）・一時停止・再開に加え、
+    /// 登録簿の操作も決定的キーワードでブリッジ経由で作用させる:
+    /// 「ゴール一覧」→ 一覧、「ゴール追加: タイトル（目的: 〜）」→ 追加、
+    /// 「切り替え: タイトル」→ 切り替え、「アーカイブ: タイトル」→ アーカイブ。
     /// </summary>
     public async Task<FrontDeskReply> ChatWithFrontDeskAsync(
         AgentState state, string userMessage, CyclePhase currentPhase,
         CancellationToken cancellationToken)
     {
         var text = userMessage.Trim();
-        var pending = state.PendingAttentionCycleNumber is { } cycle
-            ? state.Reports.FirstOrDefault(r => r.CycleNumber == cycle)
-            : null;
+        var pending = state.ActiveFramework?.PendingAttentionReport;
 
         SupervisorResponseKind? action = null;
         string? note = null;
@@ -378,7 +382,25 @@ public sealed class DummyAgentRunner : IAgentRunner
         if (FrontDeskActions is { } bridge)
         {
             string? toolResult = null;
-            if (action is { } kind)
+            if (text.Contains("ゴール一覧"))
+            {
+                toolResult = await bridge.ListGoalsAsync(cancellationToken);
+            }
+            else if (TryParseRegistryCommand(text, "ゴール追加") is { } addTitle)
+            {
+                var (title, purpose) = SplitDummyGoalTitleAndPurpose(addTitle);
+                toolResult = await bridge.AddGoalAsync(
+                    title, null, purpose, cancellationToken);
+            }
+            else if (TryParseRegistryCommand(text, "切り替え") is { } switchTitle)
+            {
+                toolResult = await bridge.SwitchGoalAsync(switchTitle, cancellationToken);
+            }
+            else if (TryParseRegistryCommand(text, "アーカイブ") is { } archiveTitle)
+            {
+                toolResult = await bridge.ArchiveGoalAsync(archiveTitle, cancellationToken);
+            }
+            else if (action is { } kind)
             {
                 var actionKey = kind switch
                 {
@@ -446,19 +468,22 @@ public sealed class DummyAgentRunner : IAgentRunner
             lines.Add("（ダミー窓口）指示として記録しました。プランナーが今後の提案で参照します。");
         }
 
-        var goal = state.CurrentGoal;
-        lines.Add(goal is null
-            ? "長期ゴールはまだ設定されていません。"
-            : $"長期ゴールは『{goal.Title}』（v{goal.Version}／{goal.Status}）です。");
-        if (state.Roadmap is { } roadmap)
+        var framework = state.ActiveFramework;
+        lines.Add(framework is null
+            ? $"アクティブな枠組みはありません（登録簿 {state.Frameworks.Count} 件）。" +
+              "「ゴール追加: タイトル」で登録できます。"
+            : $"アクティブな枠組みは『{framework.Goal.Title}』" +
+              $"（v{framework.Goal.Version}／{FrontStatusSnapshot.FrameworkStatusLabel(framework.Status)}、" +
+              $"登録簿 {state.Frameworks.Count} 件）です。");
+        if (framework?.Roadmap is { } roadmap)
         {
             lines.Add($"ロードマップはステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
                       (roadmap.CurrentStep is { } current
                           ? $"、現在はステップ{current.Order}『{current.Title}』です。"
                           : "しています。"));
         }
-        lines.Add($"完了サイクルは {state.CycleCount} 件、現在のフェーズは {phase} です。" +
-                  $"累計トークンは合計 {state.TotalTokens:N0} です。");
+        lines.Add($"完了サイクルは {framework?.CycleCount ?? 0} 件、現在のフェーズは {phase} です。" +
+                  $"全体の累計トークンは合計 {state.TotalTokens:N0} です。");
         if (pending is not null && action is null)
         {
             lines.Add($"サイクル #{pending.CycleNumber} の報告が確認待ちです。" +
@@ -472,9 +497,43 @@ public sealed class DummyAgentRunner : IAgentRunner
     }
 
     public Task<TokenUsage> ReportSupervisorInstructionAsync(
-        AgentState state, SupervisorInstruction instruction, CancellationToken cancellationToken)
+        GoalFramework framework, SupervisorInstruction instruction, CancellationToken cancellationToken)
     {
         // ダミーは継続文脈を持たないため、プランナーへの投入は行わない（状態には記録済み）
         return Task.FromResult(TokenUsage.Zero);
+    }
+
+    /// <summary>「キーワード: 値」形式の登録簿コマンドを解析する（当たらなければ null）。</summary>
+    private static string? TryParseRegistryCommand(string text, string keyword)
+    {
+        foreach (var separator in new[] { ":", "：" })
+        {
+            var prefix = keyword + separator;
+            if (text.StartsWith(prefix))
+            {
+                var value = text[prefix.Length..].Trim();
+                return value.Length == 0 ? null : value;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// ダミー窓口のゴール追加で「タイトル（目的: 〜）」形式を分ける。
+    /// 目的部分は Why として記録する（深掘りの再現は本物の窓口が担う）。
+    /// </summary>
+    private static (string Title, GoalPurpose Purpose) SplitDummyGoalTitleAndPurpose(string text)
+    {
+        foreach (var marker in new[] { "（目的:", "（目的：", "(目的:", "(目的：" })
+        {
+            var index = text.IndexOf(marker, StringComparison.Ordinal);
+            if (index > 0)
+            {
+                var title = text[..index].Trim();
+                var why = text[(index + marker.Length)..].Trim().TrimEnd('）', ')').Trim();
+                return (title, new GoalPurpose { Why = why });
+            }
+        }
+        return (text.Trim(), new GoalPurpose());
     }
 }

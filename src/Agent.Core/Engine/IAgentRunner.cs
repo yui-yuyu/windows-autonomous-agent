@@ -210,18 +210,18 @@ public interface IAgentRunner
     /// 長期ゴールが有効でロードマップが無い（または陳腐化した）場合にエンジンが呼ぶ。
     /// </summary>
     Task<RoadmapCreationResult> CreateRoadmapAsync(
-        AgentState state, CancellationToken cancellationToken);
+        GoalFramework framework, CancellationToken cancellationToken);
 
     /// <summary>
     /// 直近のサイクル報告と証拠から、ロードマップのステップ状態と長期ゴールの
     /// 達成可否を評価する。サイクルの振り返り（Updating）でエンジンが呼ぶ。
     /// </summary>
     Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
-        AgentState state, CycleReport report, CancellationToken cancellationToken);
+        GoalFramework framework, CycleReport report, CancellationToken cancellationToken);
 
-    /// <summary>現状（状態ファイル相当）から短期ゴール候補を複数提案する。</summary>
+    /// <summary>枠組みの現状（長期ゴール・目的・ロードマップ・進捗）から短期ゴール候補を複数提案する。</summary>
     Task<ProposalsResult> ProposeShortTermGoalsAsync(
-        AgentState state, CancellationToken cancellationToken);
+        GoalFramework framework, CancellationToken cancellationToken);
 
     /// <summary>
     /// 1サイクルの結果（短期ゴールの完了内容・証拠・検証結果・ステップ評価の要約）を
@@ -231,7 +231,7 @@ public interface IAgentRunner
     /// 何もせず TokenUsage.Zero を返してよい。戻り値は消費トークン量。
     /// </summary>
     Task<TokenUsage> ReportCycleResultAsync(
-        AgentState state, CycleReport report, CancellationToken cancellationToken);
+        GoalFramework framework, CycleReport report, CancellationToken cancellationToken);
 
     /// <summary>
     /// 短期ゴールを実行する（中位ループの内側）。
@@ -243,11 +243,17 @@ public interface IAgentRunner
     /// （読み直しや再抽出の繰り返しを避けるため）。ゴールが変われば文脈は引き継がない。
     /// </summary>
     Task<ExecutionResult> ExecuteAsync(
-        ShortTermGoal goal, string? verificationFeedback, CancellationToken cancellationToken);
+        GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
+        CancellationToken cancellationToken);
 
-    /// <summary>実行前に固定された検証基準と証拠だけで合否を判定する。</summary>
+    /// <summary>
+    /// 実行前に固定された検証基準と証拠で合否を判定する。枠組みの目的も文脈として
+    /// 渡し、成果物が目的から大きくずれていないかの判定材料にする（合否の物差しは
+    /// 基準のまま）。
+    /// </summary>
     Task<VerificationResult> VerifyAsync(
-        ShortTermGoal goal, ExecutionResult result, CancellationToken cancellationToken);
+        GoalFramework framework, ShortTermGoal goal, ExecutionResult result,
+        CancellationToken cancellationToken);
 
     /// <summary>
     /// 短期ゴールが最終的に終了したときに、そのゴールに紐づくワーカーの
@@ -256,7 +262,7 @@ public interface IAgentRunner
     /// 継続セッションを持たない実装では何もしなくてよい。
     /// </summary>
     Task DiscardWorkerSessionAsync(
-        string goalId, CancellationToken cancellationToken = default)
+        string frameworkId, string goalId, CancellationToken cancellationToken = default)
         => Task.CompletedTask;
 
     /// <summary>
@@ -264,7 +270,8 @@ public interface IAgentRunner
     /// 上司役への確認は質問形式ではなく、この提案形式で出す。
     /// </summary>
     Task<EscalationSummaryResult> SummarizeEscalationAsync(
-        ShortTermGoal goal, IReadOnlyList<CycleAttempt> attempts, CancellationToken cancellationToken);
+        GoalFramework framework, ShortTermGoal goal, IReadOnlyList<CycleAttempt> attempts,
+        CancellationToken cancellationToken);
 
     /// <summary>
     /// 窓口エージェント（Phase C）と1ターン会話する。呼び出し側（FrontDeskService）が
@@ -277,11 +284,11 @@ public interface IAgentRunner
         CancellationToken cancellationToken);
 
     /// <summary>
-    /// 上司役の自由文の指示をプランナーへ投入し、文脈へ蓄積させる
+    /// 上司役の自由文の指示を、その枠組みのプランナーへ投入し、文脈へ蓄積させる
     /// （サイクル結果報告と同じ流儀）。指示の正本は状態ストア側
-    /// （AgentState.SupervisorInstructions）にあり、継続文脈を持たない実装では
+    /// （GoalFramework.SupervisorInstructions）にあり、継続文脈を持たない実装では
     /// 何もせず TokenUsage.Zero を返してよい。戻り値は消費トークン量。
     /// </summary>
     Task<TokenUsage> ReportSupervisorInstructionAsync(
-        AgentState state, SupervisorInstruction instruction, CancellationToken cancellationToken);
+        GoalFramework framework, SupervisorInstruction instruction, CancellationToken cancellationToken);
 }

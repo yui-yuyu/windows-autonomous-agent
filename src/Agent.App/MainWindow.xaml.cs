@@ -18,6 +18,8 @@ public partial class MainWindow : System.Windows.Window
     private readonly FrontDeskService _frontDesk;
     private readonly string _runnerName;
     private bool _chatSending;
+    private bool _refreshingFrameworkCombo;
+    private System.Windows.Controls.TreeViewItem? _activeFrameworkNode;
     private readonly System.Windows.Forms.NotifyIcon _trayIcon;
     private CancellationTokenSource? _runCts;
     private bool _exitRequested;
@@ -84,6 +86,8 @@ public partial class MainWindow : System.Windows.Window
         _engine.PhaseRecorded += info => Dispatcher.BeginInvoke(() => OnPhaseRecorded(info));
         _engine.TokenUsageUpdated += info => Dispatcher.BeginInvoke(() => OnTokenUsageProgress(info));
         _engine.CompactionRecorded += info => Dispatcher.BeginInvoke(() => OnCompactionRecorded(info));
+        // 枠組みの登録簿が変わったら（窓口ツール・画面操作のどちらでも）一覧と表示を揃える
+        _engine.FrameworkChanged += () => Dispatcher.BeginInvoke(RefreshFrameworkViews);
         // 経過時間の定期更新（イベントが無い間も固まって見えないようにする）
         _elapsedTimer = new System.Windows.Threading.DispatcherTimer
         {
@@ -131,9 +135,7 @@ public partial class MainWindow : System.Windows.Window
         {
             var loaded = await _store.LoadAsync();
             CopyStateInto(_state, loaded);
-            _stateRestored = loaded.CurrentGoal is not null
-                             || loaded.CycleCount > 0
-                             || loaded.Reports.Count > 0;
+            _stateRestored = loaded.Frameworks.Count > 0;
         }
         catch (JsonException)
         {
@@ -150,45 +152,27 @@ public partial class MainWindow : System.Windows.Window
 
     private static void CopyStateInto(AgentState target, AgentState source)
     {
-        target.CurrentGoal = source.CurrentGoal;
-        target.Roadmap = source.Roadmap;
-        target.ShortTermGoals.Clear();
-        target.ShortTermGoals.AddRange(source.ShortTermGoals);
-        target.Backlog.Clear();
-        target.Backlog.AddRange(source.Backlog);
-        target.Reports.Clear();
-        target.Reports.AddRange(source.Reports);
-        target.CycleCount = source.CycleCount;
+        target.Frameworks.Clear();
+        target.Frameworks.AddRange(source.Frameworks);
+        target.ActiveFrameworkId = source.ActiveFrameworkId;
         target.TotalInputTokens = source.TotalInputTokens;
         target.TotalOutputTokens = source.TotalOutputTokens;
         target.TotalTokens = source.TotalTokens;
         target.TotalCachedReadTokens = source.TotalCachedReadTokens;
         target.TotalCacheWriteTokens = source.TotalCacheWriteTokens;
-        target.PendingAttentionCycleNumber = source.PendingAttentionCycleNumber;
-        target.PendingRetryGoalId = source.PendingRetryGoalId;
-        target.Lessons.Clear();
-        target.Lessons.AddRange(source.Lessons);
         target.ChatHistory.Clear();
         target.ChatHistory.AddRange(source.ChatHistory);
-        target.SupervisorInstructions.Clear();
-        target.SupervisorInstructions.AddRange(source.SupervisorInstructions);
-        target.Interventions.Clear();
-        target.Interventions.AddRange(source.Interventions);
         target.LastUpdatedAt = source.LastUpdatedAt;
     }
 
-    /// <summary>復元した状態を画面に反映する（長期ゴール、報告履歴、復元した旨の表示）。</summary>
+    /// <summary>アクティブな枠組み（無ければ null）。画面の報告・ツリーはこれを表示する。</summary>
+    private GoalFramework? ActiveFw => _state.ActiveFramework;
+
+    /// <summary>復元した状態を画面に反映する（枠組み一覧、報告履歴、復元した旨の表示）。</summary>
     private void RefreshFromState()
     {
-        if (_state.CurrentGoal is not null)
-        {
-            GoalTitleBox.Text = _state.CurrentGoal.Title;
-        }
-        ReportsList.Items.Clear();
-        foreach (var report in _state.Reports)
-        {
-            ReportsList.Items.Insert(0, new ReportListItem(report, () => FormatReportLine(report)));
-        }
+        RefreshFrameworkCombo();
+        RefreshReportsList();
         RefreshGoalTree();
         RefreshChatList();
         UpdateTokenUsageDisplay();
@@ -205,9 +189,143 @@ public partial class MainWindow : System.Windows.Window
             StatusText.Text = _stateCorrupted
                 ? "状態: 状態ファイルが壊れていたため、新規状態で起動しました"
                 : _stateRestored
-                    ? $"状態: 前回の状態を復元しました（完了サイクル {_state.CycleCount} 件、最終更新 {_state.LastUpdatedAt:yyyy/MM/dd HH:mm}）／ ランナー: {_runnerName}"
+                    ? $"状態: 前回の状態を復元しました（枠組み {_state.Frameworks.Count} 件、アクティブな枠組みの完了サイクル {ActiveFw?.CycleCount ?? 0} 件、最終更新 {_state.LastUpdatedAt:yyyy/MM/dd HH:mm}）／ ランナー: {_runnerName}"
                     : $"状態: 停止中 ／ ランナー: {_runnerName}";
         }
+    }
+
+    /// <summary>枠組みコンボの1行分。表示文字列は都度組み立てる（状態変化を反映するため）。</summary>
+    private sealed class FrameworkListItem
+    {
+        private readonly Func<string> _display;
+        public FrameworkListItem(GoalFramework framework, Func<string> display)
+        {
+            Framework = framework;
+            _display = display;
+        }
+        public GoalFramework Framework { get; }
+        public override string ToString() => _display();
+    }
+
+    private string FormatFrameworkLine(GoalFramework framework)
+    {
+        var activeMark = _state.ActiveFrameworkId == framework.Id ? "【作業中】" : string.Empty;
+        var pendingMark = framework.PendingAttentionReport is not null ? "／確認待ちあり" : string.Empty;
+        return $"{activeMark}『{framework.Goal.Title}』（v{framework.Goal.Version}／" +
+               $"{FrontStatusSnapshot.FrameworkStatusLabel(framework.Status)}／" +
+               $"完了サイクル {framework.CycleCount}{pendingMark}）";
+    }
+
+    /// <summary>枠組み一覧コンボを登録簿へ揃え、アクティブな枠組みを選択状態にする。</summary>
+    private void RefreshFrameworkCombo()
+    {
+        _refreshingFrameworkCombo = true;
+        try
+        {
+            FrameworkCombo.Items.Clear();
+            foreach (var framework in _state.Frameworks)
+            {
+                FrameworkCombo.Items.Add(new FrameworkListItem(
+                    framework, () => FormatFrameworkLine(framework)));
+            }
+            FrameworkCombo.SelectedItem = FrameworkCombo.Items
+                .OfType<FrameworkListItem>()
+                .FirstOrDefault(item => item.Framework.Id == _state.ActiveFrameworkId);
+            var hasSelection = FrameworkCombo.SelectedItem is not null;
+            SwitchFrameworkButton.IsEnabled = hasSelection;
+            ArchiveFrameworkButton.IsEnabled = hasSelection;
+        }
+        finally
+        {
+            _refreshingFrameworkCombo = false;
+        }
+    }
+
+    /// <summary>報告リストをアクティブな枠組みの報告へ揃える（切り替え時に混ざらない）。</summary>
+    private void RefreshReportsList()
+    {
+        ReportsList.Items.Clear();
+        if (ActiveFw is { } framework)
+        {
+            foreach (var report in framework.Reports)
+            {
+                ReportsList.Items.Insert(0, new ReportListItem(report, () => FormatReportLine(report)));
+            }
+        }
+        DetailText.Text = "報告を選択すると詳細が表示されます。";
+        UpdateResponseButtons(null);
+    }
+
+    /// <summary>登録簿が変わったときの共通再表示（一覧・報告・ツリー・トークン・トレイ）。</summary>
+    private void RefreshFrameworkViews()
+    {
+        RefreshFrameworkCombo();
+        RefreshReportsList();
+        RefreshGoalTree();
+        UpdateTokenUsageDisplay();
+        UpdateTrayText();
+        if (_engine.PendingAttentionReport is { } pending)
+        {
+            SelectReport(pending);
+        }
+    }
+
+    private async void SwitchFrameworkButton_Click(object sender, System.Windows.RoutedEventArgs e)
+    {
+        if (_refreshingFrameworkCombo
+            || FrameworkCombo.SelectedItem is not FrameworkListItem item)
+        {
+            return;
+        }
+        try
+        {
+            var framework = await _engine.SwitchFrameworkAsync(item.Framework.Id);
+            StatusText.Text = $"状態: アクティブな枠組みを『{framework.Goal.Title}』へ切り替えました";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"状態: 切り替えられませんでした - {ex.Message}";
+        }
+        RefreshFrameworkViews();
+        await SaveStateAsync();
+    }
+
+    private async void ArchiveFrameworkButton_Click(object sender, System.Windows.RoutedEventArgs e)
+    {
+        if (_refreshingFrameworkCombo
+            || FrameworkCombo.SelectedItem is not FrameworkListItem item)
+        {
+            return;
+        }
+        try
+        {
+            var framework = await _engine.ArchiveFrameworkAsync(item.Framework.Id);
+            StatusText.Text = $"状態: 枠組み『{framework.Goal.Title}』をアーカイブしました（記録は残ります）";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"状態: アーカイブできませんでした - {ex.Message}";
+        }
+        RefreshFrameworkViews();
+        await SaveStateAsync();
+    }
+
+    private async void AddGoalButton_Click(object sender, System.Windows.RoutedEventArgs e)
+    {
+        var title = GoalTitleBox.Text.Trim();
+        if (title.Length == 0)
+        {
+            StatusText.Text = "状態: 新しい長期ゴールのタイトルを入力してください";
+            return;
+        }
+        var framework = _engine.AddFramework(title, null, null);
+        StatusText.Text = _state.ActiveFrameworkId == framework.Id
+            ? $"状態: 新しい長期ゴール『{framework.Goal.Title}』を登録し、アクティブにしました" +
+              "（目的の深掘りは窓口チャットでどうぞ）"
+            : $"状態: 新しい長期ゴール『{framework.Goal.Title}』を下書きとして登録しました" +
+              "（切り替えで開始します。目的の深掘りは窓口チャットでどうぞ）";
+        RefreshFrameworkViews();
+        await SaveStateAsync();
     }
 
     /// <summary>報告リストの1行分。表示文字列は都度組み立てる（確認待ち→対応済みの変化を反映するため）。</summary>
@@ -225,7 +343,7 @@ public partial class MainWindow : System.Windows.Window
 
     private string FormatReportLine(CycleReport report)
     {
-        var mark = report.CycleNumber == _state.PendingAttentionCycleNumber
+        var mark = report.CycleNumber == ActiveFw?.PendingAttentionCycleNumber
             ? "【確認待ち】"
             : report.SupervisorResponses.Count > 0
                 ? "【対応済み】"
@@ -352,7 +470,7 @@ public partial class MainWindow : System.Windows.Window
                 (string.IsNullOrWhiteSpace(r.Note) ? string.Empty : $": {r.Note}")));
         }
         // このサイクルの時間帯に記録された介入と、報告自体に残された介入記録
-        var cycleInterventions = _state.Interventions
+        var cycleInterventions = (ActiveFw?.Interventions ?? new List<SupervisorIntervention>())
             .Where(i => i.OccurredAt >= report.StartedAt && i.OccurredAt <= report.FinishedAt)
             .ToList();
         if (report.InterventionNote is not null || cycleInterventions.Count > 0)
@@ -368,7 +486,7 @@ public partial class MainWindow : System.Windows.Window
         }
         // このサイクルで起きた文脈圧縮（全役割）。ワーカー分は試行のステップ列にも
         // マーカーとして出るが、ここでは規模感つきでまとめて見せる
-        var cycleCompactions = _state.CompactionEvents
+        var cycleCompactions = (ActiveFw?.CompactionEvents ?? new List<CompactionEvent>())
             .Where(e => e.CycleNumber == report.CycleNumber)
             .OrderBy(e => e.OccurredAt)
             .ToList();
@@ -389,6 +507,9 @@ public partial class MainWindow : System.Windows.Window
         SupervisorInterventionKind.Pause => "一時停止",
         SupervisorInterventionKind.Resume => "再開",
         SupervisorInterventionKind.AttentionResponse => "確認応答",
+        SupervisorInterventionKind.GoalAdded => "ゴール登録",
+        SupervisorInterventionKind.GoalSwitched => "切り替え",
+        SupervisorInterventionKind.GoalArchived => "アーカイブ",
         _ => kind.ToString(),
     };
 
@@ -475,69 +596,119 @@ public partial class MainWindow : System.Windows.Window
 
     /// <summary>
     /// ゴールツリーを現在の状態から組み直す。
-    /// 階層: 長期ゴール → ロードマップ（ステップのチェックリスト）／短期ゴール
-    /// → サイクル（報告）→ 試行 → ステップ（ツール呼び出し）。
+    /// 階層: 枠組みの登録簿 → 各枠組み（アクティブな枠組みは詳細、他は要約）
+    /// → ロードマップ／短期ゴール → サイクル（報告）→ 試行 → ステップ。
     /// 各ノードの Tag に詳細テキストを持たせ、選択時に右ペインへ出す。
     /// </summary>
     private void RefreshGoalTree()
     {
         GoalTree.Items.Clear();
-        var goal = _state.CurrentGoal;
-        var roadmap = _state.Roadmap;
-        var rootTagLines = goal is null
-            ? new List<string> { "長期ゴールがまだ設定されていません。" }
-            : new List<string>
-            {
-                $"タイトル: {goal.Title}",
-                $"説明: {goal.Description}",
-                $"版: v{goal.Version}／状態: {goal.Status}",
-                $"作成: {goal.CreatedAt:yyyy/MM/dd HH:mm}／更新: {goal.UpdatedAt:yyyy/MM/dd HH:mm}",
-                $"完了サイクル数: {_state.CycleCount}",
-            };
-        if (goal is not null && goal.CompletionCriteria.Count > 0)
-        {
-            rootTagLines.Add("完了条件（達成の定義）:");
-            rootTagLines.AddRange(goal.CompletionCriteria.Select(c => $"- {c}"));
-        }
-        if (roadmap is not null)
-        {
-            rootTagLines.Add($"ロードマップ: ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了");
-        }
+        _activeFrameworkNode = null;
         var root = new System.Windows.Controls.TreeViewItem
         {
-            Header = goal is null
-                ? "長期ゴール: （未設定）"
-                : $"長期ゴール: {goal.Title}（v{goal.Version}／{goal.Status}）",
-            Tag = string.Join(Environment.NewLine, rootTagLines),
+            Header = _state.Frameworks.Count == 0
+                ? "枠組みの登録簿: （まだ登録なし）"
+                : $"枠組みの登録簿（{_state.Frameworks.Count} 件）",
+            Tag = _state.Frameworks.Count == 0
+                ? "長期ゴールがまだ登録されていません。画面の「ゴール追加」か、窓口チャットで登録してください。"
+                : "長期ゴール1つに枠組み1つ。エンジンが作業するのはアクティブな枠組み1つだけです。" +
+                  "切り替えると今の枠組みは進捗ごと保存されて寝て、別の枠組みが起きます。",
             IsExpanded = true,
         };
         GoalTree.Items.Add(root);
+        foreach (var framework in _state.Frameworks)
+        {
+            var isActive = _state.ActiveFrameworkId == framework.Id;
+            var node = BuildFrameworkNode(framework, detailed: isActive);
+            root.Items.Add(node);
+            if (isActive)
+            {
+                _activeFrameworkNode = node;
+            }
+        }
+    }
 
-        // ロードマップは長期ゴールの直下にチェックリストとしてぶら下げる
+    /// <summary>
+    /// 枠組み1件のノード。アクティブな枠組みはロードマップ・介入・圧縮・短期ゴール
+    /// まで詳細に展開し、それ以外は要約だけにする（切り替えれば詳細が見える）。
+    /// </summary>
+    private System.Windows.Controls.TreeViewItem BuildFrameworkNode(
+        GoalFramework framework, bool detailed)
+    {
+        var goal = framework.Goal;
+        var roadmap = framework.Roadmap;
+        var tagLines = new List<string>
+        {
+            $"タイトル: {goal.Title}",
+            $"説明: {goal.Description}",
+            $"版: v{goal.Version}／枠組みの状態: {FrontStatusSnapshot.FrameworkStatusLabel(framework.Status)}",
+            $"作成: {goal.CreatedAt:yyyy/MM/dd HH:mm}／更新: {goal.UpdatedAt:yyyy/MM/dd HH:mm}",
+            $"完了サイクル数: {framework.CycleCount}",
+            $"この枠組みの累計トークン: 合計 {framework.TotalTokens:N0}" +
+            $"（入力 {framework.TotalInputTokens:N0}／出力 {framework.TotalOutputTokens:N0}）",
+        };
+        var purposeLines = framework.Purpose.ToPromptLines();
+        if (purposeLines.Count == 0)
+        {
+            tagLines.Add("目的: （未記録。窓口チャットで深掘りすると記録されます）");
+        }
+        else
+        {
+            tagLines.Add("目的:");
+            tagLines.AddRange(purposeLines);
+        }
+        if (goal.CompletionCriteria.Count > 0)
+        {
+            tagLines.Add("完了条件（達成の定義）:");
+            tagLines.AddRange(goal.CompletionCriteria.Select(c => $"- {c}"));
+        }
         if (roadmap is not null)
         {
-            root.Items.Add(BuildRoadmapNode(roadmap));
+            tagLines.Add($"ロードマップ: ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了");
+        }
+        if (framework.PendingAttentionReport is { } pending)
+        {
+            tagLines.Add($"確認待ち: サイクル #{pending.CycleNumber}『{pending.ShortTermGoalTitle}』" +
+                         "（この枠組みへ切り替えると応答できます）");
+        }
+        var activeMark = detailed ? "【作業中】" : string.Empty;
+        var node = new System.Windows.Controls.TreeViewItem
+        {
+            Header = $"{activeMark}長期ゴール: {goal.Title}（v{goal.Version}／" +
+                     $"{FrontStatusSnapshot.FrameworkStatusLabel(framework.Status)}）",
+            Tag = string.Join(Environment.NewLine, tagLines),
+            IsExpanded = detailed,
+        };
+        if (!detailed)
+        {
+            return node;
+        }
+
+        // ロードマップは枠組みの直下にチェックリストとしてぶら下げる
+        if (roadmap is not null)
+        {
+            node.Items.Add(BuildRoadmapNode(roadmap));
         }
 
         // 上司の介入履歴（窓口のツール呼び出し）も直下にぶら下げる
-        if (_state.Interventions.Count > 0)
+        if (framework.Interventions.Count > 0)
         {
-            root.Items.Add(BuildInterventionsNode(_state.Interventions));
+            node.Items.Add(BuildInterventionsNode(framework.Interventions));
         }
 
         // 文脈圧縮の発生履歴も直下にぶら下げる（役割・サイクル・規模感）
-        if (_state.CompactionEvents.Count > 0)
+        if (framework.CompactionEvents.Count > 0)
         {
-            root.Items.Add(BuildCompactionsNode(_state.CompactionEvents));
+            node.Items.Add(BuildCompactionsNode(framework.CompactionEvents));
         }
 
         // 報告を短期ゴールへ対応付ける（Id 一致が基本。旧データはタイトルでフォールバック）
         var attached = new HashSet<int>();
-        foreach (var shortGoal in _state.ShortTermGoals)
+        foreach (var shortGoal in framework.ShortTermGoals)
         {
             var goalNode = BuildShortTermGoalNode(shortGoal, roadmap);
-            root.Items.Add(goalNode);
-            foreach (var report in _state.Reports.Where(r =>
+            node.Items.Add(goalNode);
+            foreach (var report in framework.Reports.Where(r =>
                          r.ShortTermGoalId == shortGoal.Id
                          || (r.ShortTermGoalId is null && r.ShortTermGoalTitle == shortGoal.Title)))
             {
@@ -546,7 +717,7 @@ public partial class MainWindow : System.Windows.Window
             }
         }
         // 対応する短期ゴールが状態に無い報告（旧データ等）も落とさずに見せる
-        foreach (var report in _state.Reports.Where(r => !attached.Contains(r.CycleNumber)))
+        foreach (var report in framework.Reports.Where(r => !attached.Contains(r.CycleNumber)))
         {
             var orphanNode = new System.Windows.Controls.TreeViewItem
             {
@@ -554,8 +725,9 @@ public partial class MainWindow : System.Windows.Window
                 Tag = "この報告に対応する短期ゴールの記録が状態に残っていません（旧データ）。",
             };
             orphanNode.Items.Add(BuildReportNode(report));
-            root.Items.Add(orphanNode);
+            node.Items.Add(orphanNode);
         }
+        return node;
     }
 
     /// <summary>ロードマップ全体のノード。配下にステップをチェックリスト形式で並べる。</summary>
@@ -767,7 +939,7 @@ public partial class MainWindow : System.Windows.Window
         }
         // このサイクルで起きた文脈圧縮（プランナー／窓口分）の行をぶら下げる。
         // ワーカー分は試行のステップ列の先頭にマーカーとして出るため、ここには出さない
-        foreach (var compactionEvent in _state.CompactionEvents
+        foreach (var compactionEvent in (ActiveFw?.CompactionEvents ?? new List<CompactionEvent>())
                      .Where(e => e.CycleNumber == report.CycleNumber
                                  && e.Role != CompactionRole.Worker)
                      .OrderBy(e => e.OccurredAt))
@@ -903,7 +1075,7 @@ public partial class MainWindow : System.Windows.Window
     private void UpdateResponseButtons(CycleReport? report)
     {
         var isPending = report is not null
-                        && report.CycleNumber == _state.PendingAttentionCycleNumber;
+                        && report.CycleNumber == ActiveFw?.PendingAttentionCycleNumber;
         ApproveButton.IsEnabled = isPending;
         RedirectButton.IsEnabled = isPending;
         RetryButton.IsEnabled = isPending;
@@ -915,7 +1087,7 @@ public partial class MainWindow : System.Windows.Window
     private async Task RespondAsync(SupervisorResponseKind kind)
     {
         var report = (ReportsList.SelectedItem as ReportListItem)?.Report;
-        if (report is null || report.CycleNumber != _state.PendingAttentionCycleNumber)
+        if (report is null || report.CycleNumber != ActiveFw?.PendingAttentionCycleNumber)
         {
             return;
         }
@@ -929,10 +1101,7 @@ public partial class MainWindow : System.Windows.Window
             return;
         }
         ResponseNoteBox.Text = string.Empty;
-        if (_state.CurrentGoal is not null)
-        {
-            GoalTitleBox.Text = _state.CurrentGoal.Title;
-        }
+        RefreshFrameworkCombo();
         ReportsList.Items.Refresh();
         DetailText.Text = FormatReportDetail(report);
         RefreshGoalTree();
@@ -949,10 +1118,7 @@ public partial class MainWindow : System.Windows.Window
     /// </summary>
     private void RefreshAfterSupervisorResponse()
     {
-        if (_state.CurrentGoal is not null)
-        {
-            GoalTitleBox.Text = _state.CurrentGoal.Title;
-        }
+        RefreshFrameworkCombo();
         ReportsList.Items.Refresh();
         RefreshGoalTree();
         UpdateTrayText();
@@ -1014,8 +1180,15 @@ public partial class MainWindow : System.Windows.Window
         {
             var result = await _frontDesk.SendAsync(text);
             RefreshChatList();
-            RefreshGoalTree();
-            UpdateTokenUsageDisplay();
+            if (result.FrameworkChanged)
+            {
+                RefreshFrameworkViews();
+            }
+            else
+            {
+                RefreshGoalTree();
+                UpdateTokenUsageDisplay();
+            }
             if (result.AppliedResponse is { } kind && result.RespondedReport is { } responded)
             {
                 RefreshAfterSupervisorResponse();
@@ -1083,9 +1256,12 @@ public partial class MainWindow : System.Windows.Window
 
     private void UpdateTokenUsageDisplay(TokenUsage totals)
     {
+        var frameworkNote = ActiveFw is { } framework
+            ? $"／この枠組み 合計 {framework.TotalTokens:N0}"
+            : string.Empty;
         TokenUsageText.Text =
             $"累計トークン: 入力 {totals.InputTokens:N0}（読 {totals.CachedReadTokens:N0}／書 {totals.CacheWriteTokens:N0}）" +
-            $" / 出力 {totals.OutputTokens:N0} / 合計 {totals.TotalTokens:N0}";
+            $" / 出力 {totals.OutputTokens:N0} / 合計 {totals.TotalTokens:N0}{frameworkNote}";
     }
 
     // ===== ライブ更新（フェーズ・ステップ・トークンの途中経過） =====
@@ -1300,14 +1476,15 @@ public partial class MainWindow : System.Windows.Window
         {
             return null;
         }
-        var root = GoalTree.Items[0] as System.Windows.Controls.TreeViewItem;
-        if (root is null)
+        var frameworkNode = _activeFrameworkNode
+                            ?? GoalTree.Items[0] as System.Windows.Controls.TreeViewItem;
+        if (frameworkNode is null)
         {
             return null;
         }
         var prefix = $"短期ゴール: {_liveGoalTitle}";
         System.Windows.Controls.TreeViewItem? found = null;
-        foreach (var child in root.Items.OfType<System.Windows.Controls.TreeViewItem>())
+        foreach (var child in frameworkNode.Items.OfType<System.Windows.Controls.TreeViewItem>())
         {
             if (child.Header is string header && header.StartsWith(prefix, StringComparison.Ordinal))
             {
@@ -1390,11 +1567,31 @@ public partial class MainWindow : System.Windows.Window
 
     private async void StartButton_Click(object sender, System.Windows.RoutedEventArgs e)
     {
-        _state.CurrentGoal = new LongTermGoal
+        // 開始はアクティブな枠組みのサイクルを回す操作。既存の枠組みを上書きしない。
+        if (ActiveFw is null)
         {
-            Title = GoalTitleBox.Text.Trim(),
-            Status = LongTermGoalStatus.Active,
-        };
+            if (_state.Frameworks.Count == 0 && GoalTitleBox.Text.Trim().Length > 0)
+            {
+                // 初回は入力欄のタイトルで最初の枠組みを作って開始する
+                _engine.AddFramework(GoalTitleBox.Text.Trim(), null, null);
+                RefreshFrameworkViews();
+            }
+            else
+            {
+                StatusText.Text = "状態: アクティブな枠組みがありません。" +
+                                  "一覧から切り替えるか、「ゴール追加」で登録してください";
+                return;
+            }
+        }
+        if (ActiveFw is { } active
+            && (active.Status == GoalFrameworkStatus.Archived
+                || active.Goal.Status == LongTermGoalStatus.Achieved))
+        {
+            StatusText.Text = $"状態: 枠組み『{active.Goal.Title}』は" +
+                              $"{FrontStatusSnapshot.FrameworkStatusLabel(active.Status)}のため開始できません。" +
+                              "別の枠組みへ切り替えてください";
+            return;
+        }
         await SaveStateAsync();
 
         StartButton.IsEnabled = false;
@@ -1442,9 +1639,15 @@ public partial class MainWindow : System.Windows.Window
             _livePhaseRecords.Clear();
             _livePhaseNodesByAttempt.Clear();
             _livePhaseDisplayedCount = 0;
-            var item = new ReportListItem(report, () => FormatReportLine(report));
-            ReportsList.Items.Insert(0, item);
-            ReportsList.SelectedItem = item;
+            // 報告リストはアクティブな枠組みのものだけを表示する。実行中に切り替えが
+            // あった場合、旧枠組みの報告は一覧へ混ぜず、ツリーと一覧の再表示で反映する
+            if (ActiveFw is { } framework && framework.Reports.Contains(report))
+            {
+                var item = new ReportListItem(report, () => FormatReportLine(report));
+                ReportsList.Items.Insert(0, item);
+                ReportsList.SelectedItem = item;
+            }
+            RefreshFrameworkCombo();
             RefreshGoalTree();
             UpdateTokenUsageDisplay();
             UpdateTrayText();

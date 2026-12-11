@@ -11,29 +11,57 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <TextBlock Grid.Row="0" Text="長期ゴール" FontWeight="Bold" Margin="0,0,0,4" />
-        <TextBox Grid.Row="1" x:Name="GoalTitleBox" Margin="0,0,0,8"
-                 Text="社内文書フォルダを整理し、要約レポートを定期的に作る" />
+        <TextBlock Grid.Row="0" Text="枠組み（長期ゴール）の登録簿" FontWeight="Bold" Margin="0,0,0,4" />
+        <Grid Grid.Row="1" Margin="0,0,0,8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <ComboBox Grid.Column="0" x:Name="FrameworkCombo" Margin="0,0,8,0"
+                      ToolTip="登録済みの枠組み一覧。切り替えると今の枠組みは進捗ごと保存されて寝て、選んだ枠組みが起きます" />
+            <Button Grid.Column="1" x:Name="SwitchFrameworkButton" Content="切り替え" Width="90" Margin="0,0,8,0"
+                    Click="SwitchFrameworkButton_Click"
+                    ToolTip="選択した枠組みをアクティブにする。実行中の作業がある場合は中止してから切り替わります" />
+            <Button Grid.Column="2" x:Name="ArchiveFrameworkButton" Content="アーカイブ" Width="90"
+                    Click="ArchiveFrameworkButton_Click"
+                    ToolTip="選択した枠組みを整理してアーカイブする。記録は残ります" />
+        </Grid>
 
-        <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,0,0,8">
+        <TextBlock Grid.Row="2" Text="新しい長期ゴールの追加（目的の深掘りは窓口チャットで）" FontWeight="Bold" Margin="0,0,0,4" />
+        <Grid Grid.Row="3" Margin="0,0,0,8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBox Grid.Column="0" x:Name="GoalTitleBox" Margin="0,0,8,0"
+                     Text="社内文書フォルダを整理し、要約レポートを定期的に作る"
+                     ToolTip="新しい長期ゴールのタイトル。アクティブな枠組みが無ければ追加と同時に開始し、あれば下書きとして積まれます" />
+            <Button Grid.Column="1" x:Name="AddGoalButton" Content="ゴール追加" Width="90"
+                    Click="AddGoalButton_Click" />
+        </Grid>
+
+        <StackPanel Grid.Row="4" Orientation="Horizontal" Margin="0,0,0,8">
             <Button x:Name="StartButton" Content="開始" Width="90" Margin="0,0,8,0" Click="StartButton_Click" />
             <Button x:Name="PauseButton" Content="一時停止" Width="90" Margin="0,0,16,0" Click="PauseButton_Click" IsEnabled="False" />
             <TextBlock x:Name="StatusText" VerticalAlignment="Center" Text="状態: 停止中" />
         </StackPanel>
 
-        <TextBlock Grid.Row="3" x:Name="LiveStatusText" Margin="0,0,0,4"
+        <TextBlock Grid.Row="5" x:Name="LiveStatusText" Margin="0,0,0,4"
                    FontSize="12" FontWeight="SemiBold" Text="実行状況: -" />
 
-        <TextBlock Grid.Row="4" x:Name="TokenUsageText" Margin="0,0,0,4"
+        <TextBlock Grid.Row="6" x:Name="TokenUsageText" Margin="0,0,0,4"
                    FontSize="11" Foreground="Gray" Text="累計トークン: -" />
 
-        <TextBlock Grid.Row="5" x:Name="ToolsStatusText" Margin="0,0,0,8"
+        <TextBlock Grid.Row="7" x:Name="ToolsStatusText" Margin="0,0,0,8"
                    FontSize="11" Foreground="Gray" Text="ツール: 検証中…" />
 
-        <TabControl Grid.Row="6">
+        <TabControl Grid.Row="8">
             <TabItem Header="サイクル報告">
             <Grid Margin="4">
                 <Grid.ColumnDefinitions>
@@ -98,7 +126,7 @@
                         </Grid.ColumnDefinitions>
                         <TextBox Grid.Column="0" x:Name="ChatInputBox" Margin="0,0,8,0"
                                  KeyDown="ChatInputBox_KeyDown"
-                                 ToolTip="窓口エージェントへの発話（Enterで送信）。状況の質問、確認待ちへの応答、上司指示ができます" />
+                                 ToolTip="窓口エージェントへの発話（Enterで送信）。状況の質問、ゴールの追加（目的の深掘り付き）・切り替え、確認待ちへの応答、上司指示ができます" />
                         <Button Grid.Column="1" x:Name="ChatSendButton" Content="送信"
                                 Click="ChatSendButton_Click" />
                     </Grid>

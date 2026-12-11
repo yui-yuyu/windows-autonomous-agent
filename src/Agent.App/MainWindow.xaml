@@ -155,6 +155,54 @@
                     </Grid>
                 </Grid>
             </TabItem>
+
+            <TabItem Header="共有ナレッジ">
+                <Grid Margin="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="110" />
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,8">
+                        <Button x:Name="KnowledgeRefreshButton" Content="再読み込み" Width="90" Margin="0,0,8,0"
+                                Click="KnowledgeRefreshButton_Click"
+                                ToolTip="ナレッジフォルダの現在の中身を読み直す（人間が直接編集した分も反映されます）" />
+                        <Button x:Name="KnowledgeOpenFolderButton" Content="フォルダを開く" Width="110" Margin="0,0,8,0"
+                                Click="KnowledgeOpenFolderButton_Click"
+                                ToolTip="分類ごとのMarkdownファイル・目次・更新履歴のあるフォルダを開く。分類ファイルは直接編集できます" />
+                        <Button x:Name="KnowledgeCurateButton" Content="ナレッジを整理" Width="120"
+                                Click="KnowledgeCurateButton_Click"
+                                ToolTip="整理役を起動し、重複の統合・古い記述の失効・肥大した分類の分割・矛盾の指摘を行う。変更は更新履歴に残り、後から戻せます" />
+                    </StackPanel>
+
+                    <Grid Grid.Row="1">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="330" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <ListBox Grid.Column="0" x:Name="KnowledgeList" Margin="0,0,8,0"
+                                 SelectionChanged="KnowledgeList_SelectionChanged" />
+
+                        <Grid Grid.Column="1">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Text="分類ファイル（直接編集はフォルダ側で）" FontWeight="Bold" Margin="0,0,0,4" />
+                            <TextBox Grid.Row="1" x:Name="KnowledgeDetailText" IsReadOnly="True"
+                                     TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                     FontFamily="Consolas" FontSize="12"
+                                     Text="分類を選択するとファイルの中身が表示されます。" />
+                        </Grid>
+                    </Grid>
+
+                    <TextBlock Grid.Row="2" Text="直近の配布（どの役割にどのナレッジが渡ったか）" FontWeight="Bold" Margin="0,8,0,4" />
+                    <ListBox Grid.Row="3" x:Name="KnowledgeDistributionList" />
+                </Grid>
+            </TabItem>
         </TabControl>
     </Grid>
 </Window>

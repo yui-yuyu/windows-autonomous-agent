@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Text.Json;
 using Agent.Core.Engine;
+using Agent.Core.Knowledge;
 using Agent.Core.Models;
 using Agent.Core.Settings;
 using Agent.Core.State;
@@ -14,6 +15,8 @@ public partial class MainWindow : System.Windows.Window
     private readonly AgentStateStore _store;
     private readonly AgentState _state = new();
     private readonly ToolSetup _toolSetup;
+    private readonly KnowledgeStore _knowledge;
+    private bool _knowledgeCurating;
     private readonly GoalCycleEngine _engine;
     private readonly FrontDeskService _frontDesk;
     private readonly string _runnerName;
@@ -51,10 +54,13 @@ public partial class MainWindow : System.Windows.Window
         // ツール台帳（tools.json）を読み込む。検証は OnLoaded で非同期に行い、
         // ランナーは実行時点の検証結果を参照する（検証OKなツールだけが渡る）
         _toolSetup = ToolSetup.Load();
+        // 共有ナレッジ（Issue #25）: 枠組み横断の知識ストア。ランナーと画面で
+        // 同じ実体を共有し、配布・書き込み・整理・表示を一貫させる
+        _knowledge = new KnowledgeStore(_settings.ResolvedKnowledgeRoot);
         // Azure 設定が揃っていれば MAF 実装、無ければダミーにフォールバックする
         IAgentRunner runner = _settings.HasAzureConfiguration
-            ? new MafAgentRunner(_settings, toolSetup: _toolSetup)
-            : new DummyAgentRunner();
+            ? new MafAgentRunner(_settings, toolSetup: _toolSetup, knowledgeStore: _knowledge)
+            : new DummyAgentRunner(_knowledge);
         if (runner is MafAgentRunner mafRunner)
         {
             // プランナーの継続セッションの診断（復元失敗・単発フォールバック等）を画面にも出す
@@ -88,6 +94,9 @@ public partial class MainWindow : System.Windows.Window
         _engine.CompactionRecorded += info => Dispatcher.BeginInvoke(() => OnCompactionRecorded(info));
         // 枠組みの登録簿が変わったら（窓口ツール・画面操作のどちらでも）一覧と表示を揃える
         _engine.FrameworkChanged += () => Dispatcher.BeginInvoke(RefreshFrameworkViews);
+        // 共有ナレッジの配布を「直近の配布」一覧へ流す（どの役割に何が渡ったかの可視化）
+        _engine.KnowledgeDistributed += info => Dispatcher.BeginInvoke(
+            () => OnKnowledgeDistributed(info));
         // 経過時間の定期更新（イベントが無い間も固まって見えないようにする）
         _elapsedTimer = new System.Windows.Threading.DispatcherTimer
         {
@@ -175,6 +184,7 @@ public partial class MainWindow : System.Windows.Window
         RefreshReportsList();
         RefreshGoalTree();
         RefreshChatList();
+        RefreshKnowledgeList();
         UpdateTokenUsageDisplay();
         UpdateTrayText();
 
@@ -458,6 +468,10 @@ public partial class MainWindow : System.Windows.Window
                 if (!string.IsNullOrWhiteSpace(phase.Summary))
                 {
                     lines.Add($"  {phase.Summary}");
+                }
+                if (phase.KnowledgeCategories.Count > 0)
+                {
+                    lines.Add($"  渡したナレッジ: {string.Join("、", phase.KnowledgeCategories)}");
                 }
             }
         }
@@ -986,6 +1000,10 @@ public partial class MainWindow : System.Windows.Window
         if (!string.IsNullOrWhiteSpace(phase.Summary))
         {
             lines.Add($"要約: {phase.Summary}");
+        }
+        if (phase.KnowledgeCategories.Count > 0)
+        {
+            lines.Add($"渡したナレッジ: {string.Join("、", phase.KnowledgeCategories)}");
         }
         return new System.Windows.Controls.TreeViewItem
         {
@@ -1552,6 +1570,144 @@ public partial class MainWindow : System.Windows.Window
         elapsed.TotalHours >= 1
             ? $"{(int)elapsed.TotalHours}:{elapsed.Minutes:00}:{elapsed.Seconds:00}"
             : $"{elapsed.Minutes:00}:{elapsed.Seconds:00}";
+
+
+    // ===== 共有ナレッジ（Issue #25） =====
+
+    /// <summary>ナレッジ分類リストの1行分（目次情報を持つ）。</summary>
+    private sealed class KnowledgeListItem
+    {
+        public KnowledgeListItem(KnowledgeCategoryInfo info) => Info = info;
+        public KnowledgeCategoryInfo Info { get; }
+        public override string ToString() =>
+            $"{Info.Title}（{Info.Id}）{Info.CharCount} 文字" +
+            $"［配布先: {(Info.Roles.Count == 0 ? "なし" : string.Join("/", Info.Roles.Select(KnowledgeRoles.Label)))}］" +
+            $"\n{Info.Summary}";
+    }
+
+    /// <summary>
+    /// ナレッジタブの分類一覧を現在のフォルダの中身へ揃える（目次相当）。
+    /// 人間が分類ファイルを直接編集した分も、再読み込みでここに反映される。
+    /// </summary>
+    private void RefreshKnowledgeList()
+    {
+        try
+        {
+            var selectedId = (KnowledgeList.SelectedItem as KnowledgeListItem)?.Info.Id;
+            KnowledgeList.Items.Clear();
+            foreach (var category in _knowledge.ListCategories())
+            {
+                var item = new KnowledgeListItem(category);
+                KnowledgeList.Items.Add(item);
+                if (category.Id == selectedId)
+                {
+                    KnowledgeList.SelectedItem = item;
+                }
+            }
+            if (KnowledgeList.SelectedItem is null && KnowledgeList.Items.Count > 0)
+            {
+                KnowledgeList.SelectedIndex = 0;
+            }
+        }
+        catch (Exception ex)
+        {
+            KnowledgeDetailText.Text = $"共有ナレッジの読み込みに失敗しました: {ex.Message}";
+        }
+    }
+
+    private void KnowledgeList_SelectionChanged(
+        object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (KnowledgeList.SelectedItem is KnowledgeListItem item)
+        {
+            try
+            {
+                KnowledgeDetailText.Text =
+                    _knowledge.ReadCategoryFileText(item.Info.Id) ?? "（ファイルがありません）";
+            }
+            catch (Exception ex)
+            {
+                KnowledgeDetailText.Text = $"読み込みに失敗しました: {ex.Message}";
+            }
+        }
+    }
+
+    private void KnowledgeRefreshButton_Click(object sender, System.Windows.RoutedEventArgs e)
+    {
+        RefreshKnowledgeList();
+        StatusText.Text = "状態: 共有ナレッジを再読み込みしました";
+    }
+
+    /// <summary>ナレッジフォルダをエクスプローラーで開く（分類ファイルの直接編集用）。</summary>
+    private void KnowledgeOpenFolderButton_Click(object sender, System.Windows.RoutedEventArgs e)
+    {
+        try
+        {
+            _knowledge.EnsureInitialized();
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = _knowledge.RootDirectory,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"状態: ナレッジフォルダを開けませんでした - {ex.Message}";
+        }
+    }
+
+    /// <summary>
+    /// 整理役を手動で起動する（重複統合・失効・分割・矛盾指摘）。
+    /// 変更は更新履歴に残り、消費トークンは全体累計へ積まれる。
+    /// </summary>
+    private async void KnowledgeCurateButton_Click(object sender, System.Windows.RoutedEventArgs e)
+    {
+        if (_knowledgeCurating)
+        {
+            return;
+        }
+        _knowledgeCurating = true;
+        KnowledgeCurateButton.IsEnabled = false;
+        StatusText.Text = "状態: ナレッジ整理役を実行中…";
+        try
+        {
+            var result = await _engine.CurateKnowledgeAsync();
+            KnowledgeDetailText.Text = $"■ ナレッジ整理の結果\n{result.Summary}";
+            StatusText.Text = "状態: ナレッジ整理が完了しました（変更は更新履歴 history.md に記録済み）";
+            RefreshKnowledgeList();
+            UpdateTokenUsageDisplay();
+            await SaveStateAsync();
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"状態: ナレッジ整理に失敗しました - {ex.Message}";
+        }
+        finally
+        {
+            _knowledgeCurating = false;
+            KnowledgeCurateButton.IsEnabled = true;
+        }
+    }
+
+    /// <summary>
+    /// 役割へのナレッジ配布を「直近の配布」一覧の先頭へ積む（上限30件）。
+    /// フェーズに属する配布はフェーズ記録にも残るが、窓口・整理役分はここでだけ見える。
+    /// </summary>
+    private void OnKnowledgeDistributed(KnowledgeDistributionInfo info)
+    {
+        var titles = info.CategoryTitles.Count == 0
+            ? "（本文のある分類なし）"
+            : string.Join("、", info.CategoryTitles);
+        var unchanged = info.Unchanged ? "（変更なしの注記のみ）" : string.Empty;
+        KnowledgeDistributionList.Items.Insert(0,
+            $"{info.OccurredAt:HH:mm:ss} {KnowledgeRoles.Label(info.Role)} ← {titles}{unchanged}");
+        while (KnowledgeDistributionList.Items.Count > 30)
+        {
+            KnowledgeDistributionList.Items.RemoveAt(KnowledgeDistributionList.Items.Count - 1);
+        }
+        // 書き込みで分類の中身が変わっている可能性があるため、一覧の文字数等を揃える
+        RefreshKnowledgeList();
+    }
 
     /// <summary>状態を保存する。失敗してもアプリは落とさず、ステータスに表示する。</summary>
     private async Task SaveStateAsync()

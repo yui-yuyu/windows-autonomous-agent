@@ -152,6 +152,35 @@ public sealed class AgentSettings
         }
     }
 
+    /// <summary>共有ナレッジフォルダ（直接指定する場合のみ）。</summary>
+    public string KnowledgeRoot { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 実際に使う共有ナレッジフォルダ。優先順位は 環境変数／.env の
+    /// AGENT_KNOWLEDGE_ROOT ＞ プロパティ KnowledgeRoot ＞ 既定の
+    /// %AppData%\WindowsAutonomousAgent\knowledge（状態ファイルと同じ保存領域）。
+    /// 分類ごとの Markdown ファイル＋目次＋更新履歴を置く（Issue #25）。
+    /// 人間が直接編集できるよう、状態ストアの JSON には閉じ込めない。
+    /// </summary>
+    public string ResolvedKnowledgeRoot
+    {
+        get
+        {
+            var configured = GetConfiguredValue("AGENT_KNOWLEDGE_ROOT");
+            if (!string.IsNullOrWhiteSpace(configured))
+            {
+                return Path.GetFullPath(configured);
+            }
+            if (!string.IsNullOrWhiteSpace(KnowledgeRoot))
+            {
+                return Path.GetFullPath(KnowledgeRoot);
+            }
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "WindowsAutonomousAgent", "knowledge");
+        }
+    }
+
     /// <summary>
     /// 実際に使うスキルフォルダ。相対指定なら実行ファイルの場所を基準に解決する
     /// （配布物では exe 隣の skills フォルダを指す）。

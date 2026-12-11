@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Agent.Core.Knowledge;
 using Agent.Core.Models;
 
 namespace Agent.Core.Engine;
@@ -60,6 +61,10 @@ public sealed class GoalCycleEngine
     private TokenUsage _activeAttemptsUsage = TokenUsage.Zero;
     private List<PhaseRecord> _activePhases = new();
 
+    // 実行中フェーズの役割へ渡された共有ナレッジ分類（フェーズ記録へ添付して消費する）。
+    // 窓口・整理役への配布はフェーズに属さないため、ここには積まず画面へだけ流す。
+    private readonly List<string> _phaseKnowledgeCategories = new();
+
     public GoalCycleEngine(IAgentRunner runner, AgentState state, int maxVerificationRetries = 2)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
@@ -81,6 +86,41 @@ public sealed class GoalCycleEngine
             EmitTokenProgress();
         };
         _runner.CompactionDetected += OnRunnerCompactionDetected;
+        _runner.KnowledgeDistributed += OnRunnerKnowledgeDistributed;
+    }
+
+    /// <summary>
+    /// 役割への共有ナレッジ配布の記録と中継（Issue #25）。プランナー／ワーカー／
+    /// 検証への配布は、実行中フェーズの記録へ「渡したナレッジ分類」として残す。
+    /// 窓口（指示役兼任）・整理役への配布はフェーズに属さないため画面へだけ流す。
+    /// </summary>
+    private void OnRunnerKnowledgeDistributed(KnowledgeDistributionInfo info)
+    {
+        if (info.Role is KnowledgeRole.Planner or KnowledgeRole.Worker or KnowledgeRole.Verifier)
+        {
+            foreach (var title in info.CategoryTitles)
+            {
+                var entry = info.Unchanged ? $"{title}（変更なし）" : title;
+                if (!_phaseKnowledgeCategories.Contains(entry))
+                {
+                    _phaseKnowledgeCategories.Add(entry);
+                }
+            }
+        }
+        SafeInvoke(() => KnowledgeDistributed?.Invoke(info));
+    }
+
+    /// <summary>
+    /// ナレッジ整理役を起動する（画面からの手動トリガー。Issue #25）。
+    /// 消費トークンは全体累計へ積む（枠組み横断の作業のため枠組み累計には積まない）。
+    /// </summary>
+    public async Task<KnowledgeCurationResult> CurateKnowledgeAsync(
+        CancellationToken cancellationToken = default)
+    {
+        var result = await _runner.CurateKnowledgeAsync(cancellationToken);
+        _state.AddUsage(result.Usage);
+        Log?.Invoke($"ナレッジ整理が完了しました: {TruncateText(result.Summary, 200)}");
+        return result;
     }
 
     /// <summary>状態に残す文脈圧縮の記録の上限（古いものから落とす）。</summary>
@@ -201,6 +241,8 @@ public sealed class GoalCycleEngine
     public event Action<CompactionEvent>? CompactionRecorded;
     /// <summary>枠組みの登録簿が変わったとき（追加・切り替え・アーカイブ）に発行する。</summary>
     public event Action? FrameworkChanged;
+    /// <summary>役割へ共有ナレッジが配布されたときに発行する（画面の可視化用）。</summary>
+    public event Action<KnowledgeDistributionInfo>? KnowledgeDistributed;
 
     public void Pause() => IsPaused = true;
     public void Resume() => IsPaused = false;
@@ -274,6 +316,8 @@ public sealed class GoalCycleEngine
             DurationMilliseconds = timing.Watch.Elapsed.TotalMilliseconds,
             AttemptNumber = attemptNumber,
             Summary = summary,
+            // このフェーズの役割へ渡した共有ナレッジ分類を添付して消費する
+            KnowledgeCategories = new List<string>(_phaseKnowledgeCategories),
             InputTokens = normalized.InputTokens,
             OutputTokens = normalized.OutputTokens,
             TotalTokens = normalized.TotalTokens,
@@ -281,6 +325,7 @@ public sealed class GoalCycleEngine
             CacheWriteTokens = normalized.CacheWriteTokens,
         };
         phases.Add(record);
+        _phaseKnowledgeCategories.Clear();
         SafeInvoke(() => PhaseRecorded?.Invoke(new PhaseRecordedInfo(_activeCycleNumber, record)));
     }
 

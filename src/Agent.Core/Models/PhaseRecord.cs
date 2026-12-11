@@ -44,6 +44,14 @@ public sealed class PhaseRecord
     /// <summary>結果の短い要約（例: 提案＝採用したゴール件名と候補数）。</summary>
     public string Summary { get; set; } = string.Empty;
 
+    /// <summary>
+    /// このフェーズの役割へ渡した共有ナレッジの分類（表示名）。
+    /// 継続セッションへ「変更なし」の注記だけを渡した場合は「分類名（変更なし）」と記す。
+    /// どの役割にどのナレッジが渡ったか画面で見えるようにするための記録（Issue #25）。
+    /// この記録より前に保存された旧 state.json の報告では空になる。
+    /// </summary>
+    public List<string> KnowledgeCategories { get; set; } = new();
+
     /// <summary>このフェーズで消費したトークン（入力）。</summary>
     public long InputTokens { get; set; }
     /// <summary>このフェーズで消費したトークン（出力）。</summary>

@@ -2,6 +2,7 @@ using System.ClientModel;
 using System.ClientModel.Primitives;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Agent.Core.Knowledge;
 using Agent.Core.Models;
 using Agent.Core.Settings;
 using Agent.Core.Skills;
@@ -99,6 +100,14 @@ namespace Agent.Core.Engine;
 /// resume_framework／respond_attention）として窓口へ渡し、作用はすべてブリッジ経由で
 /// エンジン／状態ストアを通り、介入履歴に残る。上司指示はブリッジが
 /// ReportSupervisorInstructionAsync でプランナーへも投入する。
+/// 共有ナレッジ（Issue #25）: 役割横断の知識は分類ごとの Markdown ファイル
+/// （KnowledgeStore）に置き、配布タグの合う分類だけを各役割のプロンプトへ含める。
+/// 窓口（指示役兼任）には目次も渡す。検証者へ渡るのは環境系のみで、作業者の
+/// 自己評価・推論過程は渡らない。更新履歴は人間用で文脈には読み込まない。
+/// 継続セッションへは、内容が変わったときだけ全文を配り、変更が無ければ短い注記に
+/// する（同じナレッジを毎ターン履歴へ積まないため）。窓口・プランナー・ワーカーは
+/// knowledge_append／knowledge_update ツールで書き込める。整理役
+/// （CurateKnowledgeAsync）は画面からの手動トリガーで専用セッションを起動する。
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner
 {
@@ -110,6 +119,13 @@ public sealed class MafAgentRunner : IAgentRunner
     private readonly AgentSettings _settings;
     private readonly PipelineTransport? _transport;
     private readonly ToolSetup? _toolSetup;
+    private readonly KnowledgeStore _knowledge;
+
+    // 継続セッションへ配布済みの共有ナレッジの指紋（セッションキーごと）。
+    // 内容が変わったときだけ全文を配り、変更が無ければ短い注記にするための変更検知。
+    // 窓口チャットはサイクルと並行しうるため、ロックで守る。
+    private readonly Dictionary<string, string> _knowledgeHashes = new();
+    private readonly object _knowledgeHashLock = new();
     private readonly Lazy<AzureOpenAIClient> _client;
 
     // プランナーの継続セッション（Phase A）。エンジンの呼び出しは逐次だが、
@@ -164,6 +180,9 @@ public sealed class MafAgentRunner : IAgentRunner
     /// <summary>継続セッションの呼び出し中に文脈圧縮が発動したときに発火する（圧縮の可視化用）。</summary>
     public event Action<CompactionDetectedInfo>? CompactionDetected;
 
+    /// <summary>役割へ共有ナレッジが配布されたときに発火する（可視化用）。</summary>
+    public event Action<KnowledgeDistributionInfo>? KnowledgeDistributed;
+
     /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
     private void RaiseCompactionDetected(CompactionRole role, SessionLog log)
     {
@@ -206,12 +225,103 @@ public sealed class MafAgentRunner : IAgentRunner
         }
     }
 
+    /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
+    private void RaiseKnowledgeDistributed(KnowledgeDistributionInfo info)
+    {
+        try
+        {
+            KnowledgeDistributed?.Invoke(info);
+        }
+        catch
+        {
+            // 通知の失敗で実行を止めない
+        }
+    }
+
+    /// <summary>
+    /// 役割へ渡す共有ナレッジの節を組み立てる。タグの合う分類だけを含め
+    /// （検証者は環境系のみ。更新履歴は決して含めない）、配布を通知する。
+    /// 継続セッション（sessionKey が安定している呼び出し）では、前回配布から
+    /// 内容が変わっていなければ全文の代わりに短い注記だけを渡す
+    /// （同じナレッジを毎ターン履歴へ積んで文脈とトークンを圧迫しないため）。
+    /// 単発セッションでは sessionKey に一意な値を渡し、常に全文を配る。
+    /// ナレッジの読み込みに失敗しても本体の処理は止めず、配布なしで続行する。
+    /// </summary>
+    private string KnowledgeSectionFor(
+        KnowledgeRole role, string sessionKey, bool includeIndex = false)
+    {
+        KnowledgeDistribution distribution;
+        try
+        {
+            distribution = _knowledge.BuildDistribution(role, includeIndex);
+        }
+        catch (Exception ex)
+        {
+            DiagnosticLog?.Invoke($"共有ナレッジの読み込みに失敗したため、配布なしで続行します: {ex.Message}");
+            return string.Empty;
+        }
+        if (distribution.CategoryTitles.Count == 0 && !includeIndex)
+        {
+            return string.Empty;
+        }
+        bool unchanged;
+        lock (_knowledgeHashLock)
+        {
+            unchanged = _knowledgeHashes.TryGetValue(sessionKey, out var previous)
+                        && previous == distribution.ContentHash;
+            _knowledgeHashes[sessionKey] = distribution.ContentHash;
+        }
+        RaiseKnowledgeDistributed(new KnowledgeDistributionInfo(
+            role, distribution.CategoryTitles, unchanged, DateTimeOffset.Now));
+        if (!unchanged)
+        {
+            return distribution.Section;
+        }
+        var titles = distribution.CategoryTitles.Count == 0
+            ? "（本文のある分類なし）"
+            : string.Join("、", distribution.CategoryTitles);
+        return $"【共有ナレッジ】前回配布から変更なし（分類: {titles}）。" +
+               "文脈内の前回配布分を参照してください。";
+    }
+
+    /// <summary>プランナーの継続セッションに対応する配布キー（枠組み＋ゴールの版）。</summary>
+    private static string PlannerKnowledgeKey(GoalFramework framework) =>
+        $"planner:{framework.Id}:{framework.Goal.Version}";
+
+    /// <summary>単発セッション用の配布キー（毎回一意＝常に全文を配る）。</summary>
+    private static string OneShotKnowledgeKey() => "oneshot:" + Guid.NewGuid().ToString("N");
+
+    /// <summary>プロンプト本文へ共有ナレッジの節を添える（節が空なら本文のまま）。</summary>
+    private static string WithKnowledge(string body, string knowledgeSection) =>
+        string.IsNullOrWhiteSpace(knowledgeSection)
+            ? body
+            : body + "\n\n" + knowledgeSection;
+
+    /// <summary>
+    /// 配布済み指紋を破棄し、次回は全文を配り直す。セッションの無効化や
+    /// 文脈圧縮（要約でナレッジ本文が失われうる）の後に呼ぶ。
+    /// </summary>
+    private void ForgetKnowledgeDistribution(string sessionKeyPrefix)
+    {
+        lock (_knowledgeHashLock)
+        {
+            foreach (var key in _knowledgeHashes.Keys
+                         .Where(k => k.StartsWith(sessionKeyPrefix, StringComparison.Ordinal))
+                         .ToList())
+            {
+                _knowledgeHashes.Remove(key);
+            }
+        }
+    }
+
     public MafAgentRunner(
-        AgentSettings settings, PipelineTransport? transport = null, ToolSetup? toolSetup = null)
+        AgentSettings settings, PipelineTransport? transport = null, ToolSetup? toolSetup = null,
+        KnowledgeStore? knowledgeStore = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _transport = transport;
         _toolSetup = toolSetup;
+        _knowledge = knowledgeStore ?? new KnowledgeStore(_settings.ResolvedKnowledgeRoot);
         _client = new Lazy<AzureOpenAIClient>(CreateClient);
     }
 
@@ -383,7 +493,9 @@ public sealed class MafAgentRunner : IAgentRunner
             ChatOptions = new ChatOptions
             {
                 Instructions = PlannerInstructions,
-                Tools = PlannerToolBuilder.Build(new FileTools(_settings.ResolvedWorkRoot)),
+                Tools = PlannerToolBuilder.Build(new FileTools(_settings.ResolvedWorkRoot))
+                    .Concat(KnowledgeToolBuilder.Build(_knowledge, KnowledgeRole.Planner))
+                    .ToList(),
                 RawRepresentationFactory = CreateReasoningFactory(
                     _settings.ResolvedReasoningEffortPlanner),
             },
@@ -540,6 +652,7 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     private void InvalidatePlannerSession()
     {
+        ForgetKnowledgeDistribution("planner:");
         _plannerAgent = null;
         _plannerSession = null;
         _plannerFrameworkId = null;
@@ -569,6 +682,8 @@ public sealed class MafAgentRunner : IAgentRunner
             RaiseApiCallCompleted(usage);
             if (log.CompactionDetected)
             {
+                // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
+                ForgetKnowledgeDistribution("planner:");
                 RaiseCompactionDetected(CompactionRole.Planner, log);
             }
             await SavePlannerSessionAsync(cancellationToken);
@@ -600,9 +715,11 @@ public sealed class MafAgentRunner : IAgentRunner
             ChatOptions = new ChatOptions
             {
                 Instructions = FrontInstructions,
-                Tools = FrontDeskActions is null
-                    ? null
-                    : FrontDeskToolBuilder.Build(FrontDeskActions),
+                Tools = (FrontDeskActions is null
+                        ? new List<AITool>()
+                        : FrontDeskToolBuilder.Build(FrontDeskActions))
+                    .Concat(KnowledgeToolBuilder.Build(_knowledge, KnowledgeRole.Front))
+                    .ToList(),
                 RawRepresentationFactory = CreateReasoningFactory(
                     _settings.ResolvedReasoningEffortFront),
             },
@@ -708,6 +825,7 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     private void InvalidateFrontSession()
     {
+        ForgetKnowledgeDistribution("front");
         _frontAgent = null;
         _frontSession = null;
     }
@@ -734,6 +852,7 @@ public sealed class MafAgentRunner : IAgentRunner
             RaiseApiCallCompleted(usage);
             if (log.CompactionDetected)
             {
+                ForgetKnowledgeDistribution("front");
                 RaiseCompactionDetected(CompactionRole.FrontDesk, log);
             }
             await SaveFrontSessionAsync(cancellationToken);
@@ -755,13 +874,19 @@ public sealed class MafAgentRunner : IAgentRunner
         AgentState state, string userMessage, CyclePhase currentPhase,
         CancellationToken cancellationToken)
     {
-        var prompt = $"""
+        // 窓口は指示役兼任のため、目次＋窓口向け分類の本文を配る
+        // （継続セッションでは変更が無ければ短い注記になる）
+        string BuildPrompt(string knowledgeSection) => $"""
             【現在の状態】
             {FrontStatusSnapshot.Build(state, currentPhase)}
+
+            {knowledgeSection}
 
             【上司役の発話】
             {userMessage}
             """;
+        var prompt = BuildPrompt(
+            KnowledgeSectionFor(KnowledgeRole.Front, "front", includeIndex: true));
         try
         {
             var (text, usage) = await RunFrontAsync(prompt, cancellationToken);
@@ -773,8 +898,10 @@ public sealed class MafAgentRunner : IAgentRunner
             DiagnosticLog?.Invoke(
                 $"窓口の継続セッションでエラーのため、この回は単発セッションで応答します: {ex.Message}");
             var (text, usage) = await RunOnceAsync(
-                "front-chat", "FrontDesk", FrontInstructions, prompt, cancellationToken,
-                _settings.ResolvedReasoningEffortFront);
+                "front-chat", "FrontDesk", FrontInstructions,
+                BuildPrompt(KnowledgeSectionFor(
+                    KnowledgeRole.Front, OneShotKnowledgeKey(), includeIndex: true)),
+                cancellationToken, _settings.ResolvedReasoningEffortFront);
             return ParseFrontReply(text, usage);
         }
     }
@@ -879,7 +1006,10 @@ public sealed class MafAgentRunner : IAgentRunner
         try
         {
             (text, usage) = await RunPlannerAsync(
-                "roadmap", "【依頼種別: ロードマップ生成】\n" + body, framework, cancellationToken);
+                "roadmap",
+                "【依頼種別: ロードマップ生成】\n" + WithKnowledge(body,
+                    KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey(framework))),
+                framework, cancellationToken);
             dto = ParseJson<RoadmapDto>(text);
             if (dto is null)
             {
@@ -897,8 +1027,9 @@ public sealed class MafAgentRunner : IAgentRunner
         if (dto is null)
         {
             (text, usage) = await RunOnceAsync(
-                "roadmap", "RoadmapPlanner", RoadmapInstructions, body, cancellationToken,
-                _settings.ResolvedReasoningEffortPlanner);
+                "roadmap", "RoadmapPlanner", RoadmapInstructions,
+                WithKnowledge(body, KnowledgeSectionFor(KnowledgeRole.Planner, OneShotKnowledgeKey())),
+                cancellationToken, _settings.ResolvedReasoningEffortPlanner);
             dto = ParseJson<RoadmapDto>(text)
                 ?? throw new InvalidOperationException(
                     $"ロードマップの応答をJSONとして解釈できませんでした: {Truncate(text)}");
@@ -960,7 +1091,10 @@ public sealed class MafAgentRunner : IAgentRunner
         try
         {
             (text, usage) = await RunPlannerAsync(
-                "roadmap-eval", "【依頼種別: ロードマップ評価】\n" + body, framework, cancellationToken);
+                "roadmap-eval",
+                "【依頼種別: ロードマップ評価】\n" + WithKnowledge(body,
+                    KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey(framework))),
+                framework, cancellationToken);
             dto = ParseJson<RoadmapEvaluationDto>(text);
             if (dto is null)
             {
@@ -978,8 +1112,9 @@ public sealed class MafAgentRunner : IAgentRunner
         if (dto is null)
         {
             (text, usage) = await RunOnceAsync(
-                "roadmap-eval", "RoadmapEvaluator", RoadmapEvaluationInstructions, body, cancellationToken,
-                _settings.ResolvedReasoningEffortPlanner);
+                "roadmap-eval", "RoadmapEvaluator", RoadmapEvaluationInstructions,
+                WithKnowledge(body, KnowledgeSectionFor(KnowledgeRole.Planner, OneShotKnowledgeKey())),
+                cancellationToken, _settings.ResolvedReasoningEffortPlanner);
             dto = ParseJson<RoadmapEvaluationDto>(text)
                 ?? throw new InvalidOperationException(
                     $"ロードマップ評価の応答をJSONとして解釈できませんでした: {Truncate(text)}");
@@ -1066,7 +1201,10 @@ public sealed class MafAgentRunner : IAgentRunner
         try
         {
             var (plannerText, plannerUsage) = await RunPlannerAsync(
-                "propose", "【依頼種別: 短期ゴール提案】\n" + body, framework, cancellationToken);
+                "propose",
+                "【依頼種別: 短期ゴール提案】\n" + WithKnowledge(body,
+                    KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey(framework))),
+                framework, cancellationToken);
             if (TryParseProposals(plannerText, plannerUsage) is { } parsed)
             {
                 return parsed;
@@ -1079,8 +1217,9 @@ public sealed class MafAgentRunner : IAgentRunner
             DiagnosticLog?.Invoke($"プランナーの継続セッションでエラーのため、短期ゴール提案は単発セッションで実行します: {ex.Message}");
         }
         var (text, usage) = await RunOnceAsync(
-            "propose", "Proposer", ProposeInstructions, body, cancellationToken,
-            _settings.ResolvedReasoningEffortPlanner);
+            "propose", "Proposer", ProposeInstructions,
+            WithKnowledge(body, KnowledgeSectionFor(KnowledgeRole.Planner, OneShotKnowledgeKey())),
+            cancellationToken, _settings.ResolvedReasoningEffortPlanner);
         return TryParseProposals(text, usage)
             ?? throw new InvalidOperationException(
                 $"短期ゴール候補の応答をJSONとして解釈できませんでした: {Truncate(text)}");
@@ -1251,9 +1390,12 @@ public sealed class MafAgentRunner : IAgentRunner
             _settings.LogDirectory, isNewSession ? "execute" : "execute-continue",
             "Executor", _settings.ResolvedAzureDeploymentName);
         log.CompactionMarker = WorkerCompactionMarker;
+        var knowledgeSection = KnowledgeSectionFor(
+            KnowledgeRole.Worker, $"worker:{framework.Id}:{goal.Id}");
         var prompt = isNewSession
-            ? BuildWorkerFullPrompt(framework, goal, _workerToolNotes, verificationFeedback)
-            : BuildWorkerContinuationPrompt(verificationFeedback);
+            ? BuildWorkerFullPrompt(
+                framework, goal, _workerToolNotes, verificationFeedback, knowledgeSection)
+            : BuildWorkerContinuationPrompt(verificationFeedback, knowledgeSection);
         AgentResponse response;
         try
         {
@@ -1272,6 +1414,7 @@ public sealed class MafAgentRunner : IAgentRunner
         RaiseApiCallCompleted(usage);
         if (log.CompactionDetected)
         {
+            ForgetKnowledgeDistribution("worker:");
             RaiseCompactionDetected(CompactionRole.Worker, log);
         }
         await SaveWorkerSessionAsync(cancellationToken);
@@ -1442,6 +1585,7 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     private void InvalidateWorkerSession()
     {
+        ForgetKnowledgeDistribution("worker:");
         _workerAgent = null;
         _workerSession = null;
         _workerFrameworkId = null;
@@ -1523,8 +1667,8 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     private string BuildWorkerFullPrompt(
         GoalFramework framework, ShortTermGoal goal, IReadOnlyList<string> toolNotes,
-        string? verificationFeedback) =>
-        $"""
+        string? verificationFeedback, string knowledgeSection) =>
+        WithKnowledge($"""
             次の短期ゴールを実行してください。成果物は目的に沿う形にし、非ゴールに
             踏み込まないでください。
             - 長期ゴール: 『{framework.Goal.Title}』
@@ -1546,15 +1690,16 @@ public sealed class MafAgentRunner : IAgentRunner
             ください（基準自体がそれを求めている場合を除く）。指摘された基準について、
             検証担当が証拠だけから確認できる形で、成果物と証拠を整え直してください。
             """)}
-            """;
+            """, knowledgeSection);
 
     /// <summary>
     /// ワーカーの継続ターン用メッセージ。前回の作業内容・読み込んだファイル・
     /// 成果物はセッションの文脈に残っている前提で、不足分の解消（またはやり直し）
     /// だけを伝える。読み直しや再抽出を繰り返させないことも明記する。
     /// </summary>
-    private static string BuildWorkerContinuationPrompt(string? verificationFeedback) =>
-        string.IsNullOrWhiteSpace(verificationFeedback)
+    private static string BuildWorkerContinuationPrompt(
+        string? verificationFeedback, string knowledgeSection) =>
+        WithKnowledge(string.IsNullOrWhiteSpace(verificationFeedback)
             ? """
                 上司役の応答により、この短期ゴールを再実行します。
                 前回の作業内容・読み込んだファイル・作成した成果物は、このセッションの
@@ -1574,7 +1719,7 @@ public sealed class MafAgentRunner : IAgentRunner
                 作業だけを行ってください。指摘された基準について、検証担当が証拠だけから
                 確認できる形で、成果物と証拠を整え直してください。
                 作業が終わったら、結果を所定のJSON形式で返してください。
-                """;
+                """, knowledgeSection);
 
     /// <summary>実行応答（JSON）を ExecutionResult へ変換する。解釈できない場合は失敗として返す。</summary>
     private static ExecutionResult ParseExecutionResult(
@@ -1607,7 +1752,8 @@ public sealed class MafAgentRunner : IAgentRunner
         stepRecorder.StepRecorded = RaiseStepRecorded;
         var (instructions, tools, toolNotes) = await BuildWorkerAgentPartsAsync(
             goal, stepRecorder, cancellationToken);
-        var prompt = BuildWorkerFullPrompt(framework, goal, toolNotes, verificationFeedback);
+        var prompt = BuildWorkerFullPrompt(framework, goal, toolNotes, verificationFeedback,
+            KnowledgeSectionFor(KnowledgeRole.Worker, OneShotKnowledgeKey()));
         var (text, usage) = await RunOnceAsync(
             "execute", "Executor", instructions, prompt, cancellationToken,
             _settings.ResolvedReasoningEffortWorker, tools);
@@ -1637,10 +1783,15 @@ public sealed class MafAgentRunner : IAgentRunner
         var built = ExecuteToolBuilder.Build(
             skill?.Tools ?? Array.Empty<string>(), fileTools, _toolSetup, toolNotes,
             includedCliToolIds, stepRecorder);
-        tools = built.Count > 0 ? built : null;
+        // 共有ナレッジの書き込みツールは常備装備として渡す（気付いた環境の事実や
+        // 一般化できる教訓を残すため。ステップトレースにも記録される）
+        var toolList = built.ToList();
+        toolList.AddRange(KnowledgeToolBuilder.Build(
+            _knowledge, KnowledgeRole.Worker, stepRecorder));
+        tools = toolList;
         if (tools is not null)
         {
-            var hasCliTools = built.OfType<AIFunction>()
+            var hasCliTools = toolList.OfType<AIFunction>()
                 .Any(f => f.Name.StartsWith("tool_", StringComparison.Ordinal));
             instructions += hasCliTools
                 ? """
@@ -1710,9 +1861,12 @@ public sealed class MafAgentRunner : IAgentRunner
             証拠:
             {(result.Evidence.Count == 0 ? "（証拠なし）" : string.Join("\n", result.Evidence.Select(e => $"- {e}")))}
             """;
+        // 検証者へ渡る共有ナレッジは環境系のみ（タグで絞られる）。
+        // 作業者の自己評価・推論過程はナレッジ経由でも渡らない。
         var (text, usage) = await RunOnceAsync(
-            "verify", "Verifier", VerifyInstructions, prompt, cancellationToken,
-            _settings.ResolvedReasoningEffortVerify);
+            "verify", "Verifier", VerifyInstructions,
+            WithKnowledge(prompt, KnowledgeSectionFor(KnowledgeRole.Verifier, OneShotKnowledgeKey())),
+            cancellationToken, _settings.ResolvedReasoningEffortVerify);
         var dto = ParseJson<VerificationDto>(text);
         if (dto is null)
         {
@@ -1843,6 +1997,90 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     /// <summary>
+    /// ナレッジ整理役を専用セッションで起動する（画面からの手動トリガー。Issue #25）。
+    /// 全分類の本文＋目次を渡し、重複の統合・古い記述の失効・肥大した分類の分割・
+    /// 矛盾の指摘を行わせる。変更はツール経由で KnowledgeStore を通り、更新履歴に
+    /// 変更前後が残るため人間が後から戻せる。更新履歴自体は整理役にも渡さない
+    /// （古い情報が推論に漏れ戻るのを防ぐため）。
+    /// </summary>
+    public async Task<KnowledgeCurationResult> CurateKnowledgeAsync(
+        CancellationToken cancellationToken)
+    {
+        var categories = _knowledge.ListCategories();
+        var sections = new List<string>();
+        foreach (var category in categories)
+        {
+            var body = _knowledge.ReadCategoryBody(category.Id) ?? string.Empty;
+            var truncated = body.Length > CuratorCategoryCapChars;
+            var bodyText = truncated ? body[..CuratorCategoryCapChars] : body;
+            sections.Add(
+                $"### {category.Title}（{category.Id}）" +
+                $"［配布先: {string.Join("/", category.Roles.Select(KnowledgeRoles.Label))}］" +
+                $"更新 {category.UpdatedAt:yyyy/MM/dd}／{category.CharCount} 文字\n" +
+                (bodyText.Length == 0 ? "（本文なし）" : bodyText) +
+                (truncated
+                    ? $"\n…（長いため先頭 {CuratorCategoryCapChars} 文字のみ提示。" +
+                      "この分類は全文が見えていないため、knowledge_update による全文置換はしないでください）"
+                    : string.Empty));
+        }
+        RaiseKnowledgeDistributed(new KnowledgeDistributionInfo(
+            KnowledgeRole.Curator,
+            categories.Select(c => c.Title).ToList(),
+            Unchanged: false,
+            DateTimeOffset.Now));
+        var prompt = $"""
+            共有ナレッジの整理を行ってください。分類は {categories.Count} 件あります。
+            1分類の配布上限の目安は {KnowledgeStore.MaxCategoryChars} 文字です。
+
+            {string.Join("\n\n", sections)}
+            """;
+        var (text, usage) = await RunOnceAsync(
+            "knowledge-curate", "KnowledgeCurator", CuratorInstructions, prompt,
+            cancellationToken, _settings.ResolvedReasoningEffortPlanner,
+            KnowledgeToolBuilder.BuildForCurator(_knowledge));
+        var summary = string.IsNullOrWhiteSpace(text)
+            ? "整理役の応答が空でした。変更の有無は更新履歴を確認してください。"
+            : text.Trim();
+        _knowledge.RecordHistory(KnowledgeRole.Curator, "整理を実施", summary);
+        return new KnowledgeCurationResult(summary, usage);
+    }
+
+    /// <summary>整理役へ1分類分を提示するときの上限（文字数）。</summary>
+    private const int CuratorCategoryCapChars = 12000;
+
+    /// <summary>
+    /// ナレッジ整理役の指示。書く役ではなく整える役として、重複・失効・分割・矛盾を
+    /// 扱う。削除・統合は更新履歴に変更前後が残る前提で、根拠なく消さない。
+    /// </summary>
+    private const string CuratorInstructions = """
+        あなたは自律エージェントの共有ナレッジ整理役です。役割横断で共有されるナレッジ
+        （分類ごとのMarkdown）を読み、整えることが仕事です。新しい知識を創作する役では
+        ありません。
+
+        行うこと:
+        - 重複の統合: 同じ内容が複数箇所にある場合は1箇所にまとめ、他は取り除く
+          （knowledge_update で本文を置き換える）。
+        - 古い記述の失効: 現在の他の記述と矛盾し、明らかに古くなった記述は取り除くか、
+          新しい事実に合わせて書き換える。判断が付かないものは消さず、矛盾として報告する。
+        - 肥大した分類の分割: 1分類が配布上限の目安（6000文字）を超えている、または
+          迫っている場合は、knowledge_create_category で新しい分類を作って一部を移し、
+          元の分類からは移した分を取り除く。新しい分類の配布先（roles）は元の分類と
+          同じにする。検証者（verifier）へ渡してよいのは環境の事実だけである点に注意する。
+        - 矛盾の検出: 分類間・分類内で食い違う記述があれば、どちらが正しいか断定できない
+          限り両方を残し、最後の報告で矛盾として指摘する。
+
+        守ること:
+        - 根拠なく内容を消さない。推測と書かれた記述を事実に格上げしない。
+        - 出どころ（誰が書いたか）は本文に書かない。変更は更新履歴に自動で記録される。
+        - 本文が切り詰められて提示された分類は、全文が見えていないため
+          knowledge_update による全文置換をしない（必要なら knowledge_read で確認する）。
+        - 変更が不要な分類は触らない。整理のための整理はしない。
+
+        最後に、実施した変更（統合・失効・分割）と、残した矛盾・気付きを
+        プレーンテキストで短く報告してください。変更が無ければその旨を報告してください。
+        """;
+
+    /// <summary>
     /// プランナー（継続セッション）の統合指示。生成・提案・評価・報告受領の4種の依頼を
     /// 【依頼種別】マーカーで判別し、種別ごとの応答形式を定義する。
     /// 単発セッション用（フォールバック）の個別指示とは別に持ち、継続文脈を前提にする。
@@ -1852,9 +2090,18 @@ public sealed class MafAgentRunner : IAgentRunner
         ロードマップの生成、短期ゴールの提案、ステップ進捗の評価を担い、サイクルごとの結果報告を
         受けて文脈に蓄積します。あなたは継続セッションで動作しており、過去の依頼・報告・自分の
         判断を覚えています。進捗の正本は状態ストア側にあり、あなたはその写しを見て判断します。
-        使えるツールは作業ルートの読み取り専用ツール（file_list / file_read）だけです。
+        使えるツールは作業ルートの読み取り専用ツール（file_list / file_read）と、
+        共有ナレッジの書き込みツール（knowledge_append / knowledge_update）です。
         過去の成果物（アウトプット）の実物確認が必要なときは、推測で決めず file_read で確認して
-        から判断してください。書き込みはできません（実行は作業担当の役割です）。
+        から判断してください。作業ルートへの書き込みはできません（実行は作業担当の役割です）。
+
+        共有ナレッジについて:
+        依頼文に【共有ナレッジ】が添えられることがあります。役割横断で共有される知識
+        （環境の事実、人間関係・上司の情報、共通の教訓、手続きの知恵）で、判断の前提に
+        使ってください。現在の状態や証拠と食い違う場合は現在の事実を優先してください。
+        計画判断の中で一般化できる教訓や、環境・人間関係について新たに分かったことが
+        あれば、knowledge_append で該当分類へ短く残してください。推測は「推測:」と
+        分かる書き方にし、出どころは本文に書かないでください（更新履歴に記録されます）。
 
         判断の原則:
         - 長期ゴールには「目的」（何のためにやるか・背景・誰が使うか・何が分かれば成功か・
@@ -1973,6 +2220,11 @@ public sealed class MafAgentRunner : IAgentRunner
         - cancel_current_activity: 上司役が今の作業の中止を求めた場合に、実行中の
           サイクル／短期ゴールを中止する。中止理由を引数に渡すこと。
         - pause_framework／resume_framework: 上司役が一時停止／再開を求めた場合に使う。
+        - knowledge_append／knowledge_update: 共有ナレッジへ書き込む。会話で得た
+          人間関係・上司の情報（好み、読み手、判断の傾向）や、環境について分かった
+          ことは、分類（人間関係・上司／環境／共通教訓／手続きの知恵）を選んで
+          knowledge_append で残すこと。推測は「推測:」と分かる書き方にし、出どころは
+          本文に書かないこと（更新履歴に自動で記録される）。
         - respond_attention: 【現在の状態】に確認待ちがある場合に、上司役の発話がその
           確認への応答（承認／方向修正／やり直し／ゴール更新）と明確に解釈できるときだけ
           呼ぶ。action は approve／redirect／retry／update_goal。方向修正の場合は
@@ -2006,6 +2258,15 @@ public sealed class MafAgentRunner : IAgentRunner
         ください。目的が既にそろっている場合は深掘りをせず、通常の会話を優先して
         ください。上司役が「任せる」「今はいい」と言ったら、その枠組みについては
         深掘りを切り上げてください。聞き取れた項目だけを渡せば部分更新されます。
+
+        共有ナレッジと指示役の役割について:
+        毎ターン【共有ナレッジ目次】と、窓口向け分類の本文が渡されます。あなたは
+        ナレッジ全体の目次を把握する指示役を兼ねています。どの分類に何があるかを
+        上司役へ説明できるようにし、ナレッジの内容について聞かれたら配布された本文を
+        根拠に答えてください（目次に無いことは推測で断定しないこと）。通常の配布は
+        分類のタグで機械的に行われます。分類の追加・分割や大きな整理が必要そうな
+        場合は、その旨を上司役へ伝えてください（整理は画面の「ナレッジを整理」から
+        整理役を起動して行います）。
 
         ツールを呼んだ場合は、ツール結果を踏まえて、上司役へ何をしたかを返答文で
         宣言してください（例: 「指示を記録しました」「中止を開始しました」）。
@@ -2094,6 +2355,13 @@ public sealed class MafAgentRunner : IAgentRunner
         応答はJSONオブジェクトのみを返してください。説明文やコードフェンスは付けないでください。
         形式: {"succeeded":true,"summary":"実行内容の要約","evidence":["成果物のパスや数値などの証拠"]}
         証拠は後段の検証担当が検証基準と照合できる具体的なもの（ファイルパス、件数、ログ参照）だけを挙げてください。
+        共有ナレッジについて: 依頼文に【共有ナレッジ】が添えられることがあります。役割横断で
+        共有される知識（環境の事実、共通の教訓、手続きの知恵）で、作業の前提に使ってください。
+        作業中にエラーなどで気付いた環境の事実（ツールの癖、ファイルの置き場所や形式など）や、
+        一般化できる教訓・手続きのコツがあれば、knowledge_append で該当分類へ短く残してください。
+        推測は「推測:」と分かる書き方にし、出どころは本文に書かないでください（更新履歴に
+        記録されます）。「環境」分類は検証担当にも渡るため、自分の作業の自己評価や推論過程は
+        書かないでください。
         """;
 
     private const string VerifyInstructions = """
@@ -2113,6 +2381,9 @@ public sealed class MafAgentRunner : IAgentRunner
           （実行担当へ改善の指示として渡るのは、この missing だけです）。
         - 基準を超える改善提案や所感は合否に使わず、opinions（参考意見）に分けて書いてください。
           参考意見は実行担当へは渡りません。
+        - 「共有ナレッジ」（環境の事実）が提示される場合があります。文脈の理解にだけ使い、
+          合否の理由にはしないでください。基準に書かれていない要求をナレッジから作って
+          不合格にしないでください。
         - 「目的」（何のためにやるか）が提示される場合があります。目的は文脈の理解にだけ使い、
           合否の理由にはしないでください。目的から基準に書かれていない要求を作って不合格に
           しないでください。成果物が目的から大きく外れていると感じた場合は、opinions に

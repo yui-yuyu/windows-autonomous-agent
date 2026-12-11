@@ -1,3 +1,4 @@
+using Agent.Core.Knowledge;
 using Agent.Core.Models;
 
 namespace Agent.Core.Engine;
@@ -11,6 +12,11 @@ namespace Agent.Core.Engine;
 /// - ロードマップは固定の3ステップを返し、評価は「そのサイクルの短期ゴールが紐づく
 ///   ステップを、検証合格なら完了にする」規則で進める。そのため素直に回すと
 ///   4サイクル目（3サイクル目の確認待ちへ承認で応答した後）に長期ゴール達成まで届く。
+/// - 共有ナレッジ（Issue #25）: KnowledgeStore が渡された場合、各役割の呼び出しで
+///   配布タグに合う分類の配布イベントを発火する（検証者は環境系のみ。フェーズ記録と
+///   画面の可視化の配線確認用）。窓口キーワード「ナレッジ追記: 分類 | 内容」で追記、
+///   「ナレッジ一覧」で目次を返す。整理役は重複行の除去を決定的に行う。
+///   ストアが渡されない場合はナレッジ関連の動作を一切しない。
 /// </summary>
 public sealed class DummyAgentRunner : IAgentRunner
 {
@@ -18,6 +24,105 @@ public sealed class DummyAgentRunner : IAgentRunner
     private readonly Dictionary<string, string> _feedbackDemoGoalTitles = new();
     private readonly HashSet<string> _feedbackDemoArmedFrameworkIds = new();
     private readonly Dictionary<string, int> _executionCounts = new();
+    private readonly KnowledgeStore? _knowledge;
+    private readonly Dictionary<KnowledgeRole, string> _knowledgeHashes = new();
+
+    public DummyAgentRunner(KnowledgeStore? knowledgeStore = null)
+    {
+        _knowledge = knowledgeStore;
+    }
+
+    /// <summary>役割へ共有ナレッジが配布されたときに発火する（可視化用）。</summary>
+    public event Action<KnowledgeDistributionInfo>? KnowledgeDistributed;
+
+    /// <summary>
+    /// 共有ナレッジの配布を再現する。タグに合う分類（本文のあるもの）を
+    /// KnowledgeStore から組み立て、配布イベントを発火する。本文自体は使わない
+    /// （ダミーはプロンプトを持たないため、配線と可視化の再現が目的）。
+    /// 前回と同じ内容なら Unchanged として通知する。
+    /// </summary>
+    private void DistributeKnowledge(KnowledgeRole role, bool includeIndex = false)
+    {
+        if (_knowledge is null)
+        {
+            return;
+        }
+        try
+        {
+            var distribution = _knowledge.BuildDistribution(role, includeIndex);
+            if (distribution.CategoryTitles.Count == 0 && !includeIndex)
+            {
+                return;
+            }
+            var unchanged = _knowledgeHashes.TryGetValue(role, out var previous)
+                            && previous == distribution.ContentHash;
+            _knowledgeHashes[role] = distribution.ContentHash;
+            KnowledgeDistributed?.Invoke(new KnowledgeDistributionInfo(
+                role, distribution.CategoryTitles, unchanged, DateTimeOffset.Now));
+        }
+        catch
+        {
+            // 通知・読み込みの失敗で実行を止めない
+        }
+    }
+
+    /// <summary>
+    /// ナレッジ整理役のダミー実装（決定的）。各分類の本文から重複行を取り除き、
+    /// 変更があれば更新履歴に残る形で本文を置き換える。統合・分割・矛盾の判断は
+    /// 本物の整理役（MAF）が担う。
+    /// </summary>
+    public Task<KnowledgeCurationResult> CurateKnowledgeAsync(CancellationToken cancellationToken)
+    {
+        if (_knowledge is null)
+        {
+            return Task.FromResult(new KnowledgeCurationResult(
+                "（ダミー整理）共有ナレッジのストアが無いため、整理は行われませんでした。",
+                TokenUsage.Zero));
+        }
+        var categories = _knowledge.ListCategories();
+        try
+        {
+            KnowledgeDistributed?.Invoke(new KnowledgeDistributionInfo(
+                KnowledgeRole.Curator,
+                categories.Select(c => c.Title).ToList(),
+                Unchanged: false,
+                DateTimeOffset.Now));
+        }
+        catch
+        {
+            // 通知の失敗で実行を止めない
+        }
+        var changed = new List<string>();
+        foreach (var category in categories)
+        {
+            var body = _knowledge.ReadCategoryBody(category.Id) ?? string.Empty;
+            var seen = new HashSet<string>();
+            var kept = new List<string>();
+            foreach (var line in body.ReplaceLineEndings("\n").Split('\n'))
+            {
+                var key = line.Trim();
+                if (key.Length > 0 && !seen.Add(key))
+                {
+                    continue;
+                }
+                kept.Add(line);
+            }
+            var deduped = string.Join("\n", kept).Trim();
+            if (deduped != body.Trim())
+            {
+                _knowledge.UpdateCategoryBody(
+                    category.Id, deduped, KnowledgeRole.Curator,
+                    "（ダミー整理）重複行を除去");
+                changed.Add(category.Title);
+            }
+        }
+        var summary = changed.Count == 0
+            ? $"（ダミー整理）分類 {categories.Count} 件を確認し、重複行は見つかりませんでした。変更なし。"
+            : $"（ダミー整理）分類 {categories.Count} 件を確認し、" +
+              $"{string.Join("、", changed)} の重複行を除去しました（変更前後は更新履歴に記録済み）。";
+        _knowledge.RecordHistory(KnowledgeRole.Curator, "整理を実施（ダミー）", summary);
+        return Task.FromResult(new KnowledgeCurationResult(summary, TokenUsage.Zero));
+    }
 
     /// <summary>Execute 中にダミーステップが記録されるたびに発火する（ライブ更新用）。</summary>
     public event Action<AttemptStep>? StepRecorded;
@@ -41,6 +146,7 @@ public sealed class DummyAgentRunner : IAgentRunner
     public Task<RoadmapCreationResult> CreateRoadmapAsync(
         GoalFramework framework, CancellationToken cancellationToken)
     {
+        DistributeKnowledge(KnowledgeRole.Planner);
         var goal = framework.Goal;
         var roadmap = new Roadmap
         {
@@ -92,6 +198,7 @@ public sealed class DummyAgentRunner : IAgentRunner
     public Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
         GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
     {
+        DistributeKnowledge(KnowledgeRole.Planner);
         var roadmap = framework.Roadmap;
         if (roadmap is null)
         {
@@ -130,6 +237,7 @@ public sealed class DummyAgentRunner : IAgentRunner
     public Task<ProposalsResult> ProposeShortTermGoalsAsync(
         GoalFramework framework, CancellationToken cancellationToken)
     {
+        DistributeKnowledge(KnowledgeRole.Planner);
         var goalTitle = framework.Goal.Title;
         // ロードマップがある場合は、候補をステップへ位置順に紐づける
         // （エンジン側で完了済みステップへのリンクは現在のステップへ倒される）。
@@ -191,6 +299,7 @@ public sealed class DummyAgentRunner : IAgentRunner
         GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
         CancellationToken cancellationToken)
     {
+        DistributeKnowledge(KnowledgeRole.Worker);
         _executionCounts[goal.Id] = _executionCounts.GetValueOrDefault(goal.Id) + 1;
         if (verificationFeedback is not null)
         {
@@ -256,6 +365,8 @@ public sealed class DummyAgentRunner : IAgentRunner
         GoalFramework framework, ShortTermGoal goal, ExecutionResult result,
         CancellationToken cancellationToken)
     {
+        // 検証者へ渡るのは環境系のみ（タグで絞られる）
+        DistributeKnowledge(KnowledgeRole.Verifier);
         // 検証フィードバックループの決定的再現: 再現対象ゴールは初回実行の証拠だけでは
         // 「棚卸しメモが作成されている」を確認できないとして落とし、再実行後は合格にする。
         // 構造化判定で返し、参考意見はリトライ指示へ渡らないことも再現に含める。
@@ -346,6 +457,8 @@ public sealed class DummyAgentRunner : IAgentRunner
         CancellationToken cancellationToken)
     {
         var text = userMessage.Trim();
+        // 窓口は指示役兼任のため目次も配る
+        DistributeKnowledge(KnowledgeRole.Front, includeIndex: true);
         var pending = state.ActiveFramework?.PendingAttentionReport;
 
         SupervisorResponseKind? action = null;
@@ -383,7 +496,16 @@ public sealed class DummyAgentRunner : IAgentRunner
         if (FrontDeskActions is { } bridge)
         {
             string? toolResult = null;
-            if (text.Contains("ゴール一覧"))
+            if (_knowledge is not null && text.Contains("ナレッジ一覧"))
+            {
+                toolResult = BuildDummyKnowledgeIndex();
+            }
+            else if (_knowledge is not null
+                     && TryParseRegistryCommand(text, "ナレッジ追記") is { } appendSpec)
+            {
+                toolResult = AppendDummyKnowledge(appendSpec);
+            }
+            else if (text.Contains("ゴール一覧"))
             {
                 toolResult = await bridge.ListGoalsAsync(cancellationToken);
             }
@@ -508,6 +630,33 @@ public sealed class DummyAgentRunner : IAgentRunner
     {
         // ダミーは継続文脈を持たないため、プランナーへの投入は行わない（状態には記録済み）
         return Task.FromResult(TokenUsage.Zero);
+    }
+
+    /// <summary>ダミー窓口の「ナレッジ一覧」応答（目次）。</summary>
+    private string BuildDummyKnowledgeIndex()
+    {
+        var categories = _knowledge!.ListCategories();
+        var lines = categories.Select(c =>
+            $"- {c.Title}（{c.Id}）: {c.Summary}" +
+            $"［配布先: {string.Join("/", c.Roles.Select(KnowledgeRoles.Label))}］{c.CharCount} 文字");
+        return "共有ナレッジの目次です。\n" + string.Join("\n", lines) +
+               "\n「ナレッジ追記: 分類 | 内容」で追記できます。";
+    }
+
+    /// <summary>
+    /// ダミー窓口の「ナレッジ追記: 分類 | 内容」を処理する。
+    /// 分類と内容の区切りは | （全角｜も可）。書き込みは更新履歴に記録される。
+    /// </summary>
+    private string AppendDummyKnowledge(string spec)
+    {
+        var separator = spec.IndexOfAny(new[] { '|', '｜' });
+        if (separator <= 0)
+        {
+            return "形式は「ナレッジ追記: 分類 | 内容」です（例: ナレッジ追記: 環境 | xleak は exe の隣に置く）。";
+        }
+        var category = spec[..separator].Trim();
+        var content = spec[(separator + 1)..].Trim();
+        return _knowledge!.AppendKnowledge(category, content, KnowledgeRole.Front);
     }
 
     /// <summary>「キーワード: 値」形式の登録簿コマンドを解析する（当たらなければ null）。</summary>

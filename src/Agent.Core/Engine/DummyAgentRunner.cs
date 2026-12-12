@@ -535,6 +535,7 @@ public sealed class DummyAgentRunner : IAgentRunner
     /// </summary>
     public async Task<FrontDeskReply> ChatWithFrontDeskAsync(
         AgentState state, string userMessage, CyclePhase currentPhase,
+        EngineRunState runState, string? loopError,
         CancellationToken cancellationToken)
     {
         var text = userMessage.Trim();
@@ -656,21 +657,24 @@ public sealed class DummyAgentRunner : IAgentRunner
             {
                 // 応答を適用した直後は確認待ちが解けているため、サマリー側の確認待ち表示は落とす
                 var summary = BuildDummyFrontReply(
-                    state, currentPhase, action is not null ? null : pending, null, null);
+                    state, currentPhase, runState, loopError,
+                    action is not null ? null : pending, null, null);
                 return new FrontDeskReply($"（ダミー窓口）{toolResult}\n{summary}", TokenUsage.Zero);
             }
             return new FrontDeskReply(
-                BuildDummyFrontReply(state, currentPhase, pending, null, null), TokenUsage.Zero);
+                BuildDummyFrontReply(state, currentPhase, runState, loopError, pending, null, null),
+                TokenUsage.Zero);
         }
 
-        var reply = BuildDummyFrontReply(state, currentPhase, pending, action, instruction);
+        var reply = BuildDummyFrontReply(
+            state, currentPhase, runState, loopError, pending, action, instruction);
         return new FrontDeskReply(reply, TokenUsage.Zero, action, note, instruction);
     }
 
     /// <summary>ダミー窓口の定型応答文を組み立てる（現況サマリー＋解釈結果の宣言）。</summary>
     private static string BuildDummyFrontReply(
-        AgentState state, CyclePhase phase, CycleReport? pending,
-        SupervisorResponseKind? action, string? instruction)
+        AgentState state, CyclePhase phase, EngineRunState runState, string? loopError,
+        CycleReport? pending, SupervisorResponseKind? action, string? instruction)
     {
         var lines = new List<string>();
         if (action is { } applied)
@@ -706,6 +710,12 @@ public sealed class DummyAgentRunner : IAgentRunner
         }
         lines.Add($"完了サイクルは {framework?.CycleCount ?? 0} 件、現在のフェーズは {phase} です。" +
                   $"全体の累計トークンは合計 {state.TotalTokens:N0} です。");
+        lines.Add($"稼働状態は {FrontStatusSnapshot.RunStateLabel(runState)}" +
+                  (runState == EngineRunState.Error && loopError is not null
+                      ? $"（{loopError}。「再開」でループを再起動できます）"
+                      : runState == EngineRunState.Paused
+                          ? "（「再開」で再開できます）"
+                          : string.Empty) + "です。");
         if (pending is not null && action is null)
         {
             lines.Add($"サイクル #{pending.CycleNumber} の報告が確認待ちです。" +

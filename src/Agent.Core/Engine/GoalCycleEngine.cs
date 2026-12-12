@@ -19,6 +19,25 @@ public enum CyclePhase
 }
 
 /// <summary>
+/// 常駐ループの稼働状態（Issue #31）。開始ボタンは廃止し、ループはアプリ起動時から
+/// エンジンが所有して回し続ける。未完了ゴールが無ければ待機するだけで LLM は
+/// 呼ばれないため、この状態表示が「今なぜ動いていない／動いているか」の答えになる。
+/// </summary>
+public enum EngineRunState
+{
+    /// <summary>待機中（アクティブな未完了ゴールが無い／達成済み／アーカイブ済み）。</summary>
+    Waiting,
+    /// <summary>稼働中（サイクル実行中、または次サイクルへ進む途中）。</summary>
+    Running,
+    /// <summary>一時停止中（上司役の指示。状態に保存され再起動後も維持される）。</summary>
+    Paused,
+    /// <summary>確認待ち（上司役の応答があるまで次サイクルへ進まない）。</summary>
+    WaitingForSupervisor,
+    /// <summary>エラー停止（ループが例外で落ちた。窓口の再開指示で再起動する）。</summary>
+    Error,
+}
+
+/// <summary>
 /// ゴールサイクル: 現状把握 → 短期ゴール生成 → 実行 → 方向確認 → 振り返り・状態更新 → 継続判定。
 /// 内側の実行だけを IAgentRunner（将来はMAF）に委ねる。
 /// 検証者は方向確認専任（Issue #30）: ワーカーが短期ゴールを終えたら、目的・範囲から
@@ -34,7 +53,7 @@ public enum CyclePhase
 /// ロードマップ: 長期ゴールが有効でロードマップが無い場合はサイクル開始前に生成し、
 /// 短期ゴールはロードマップのステップに紐づけて切り出す。振り返りではステップ状態を
 /// 評価・更新し、全ステップ完了かつ完了条件を満たせば長期ゴールを達成（Achieved）と
-/// して完了報告を出し、連続実行を止める。
+/// して完了報告を出し、待機へ戻る（常駐ループは止まらない）。
 /// プランナーへの申し送り: 提案にロードマップ改訂案が含まれていた場合は、軽微な改訂を
 /// 理由つきで自律適用し（版と改訂記録を更新）、範囲を超える改訂は適用せず長期ゴール
 /// 変更提案として確認待ちへ回す。サイクルの最後には結果をプランナーへ報告し、
@@ -69,6 +88,16 @@ public sealed class GoalCycleEngine
     // 実行中フェーズの役割へ渡された共有ナレッジ分類（フェーズ記録へ添付して消費する）。
     // 窓口・整理役への配布はフェーズに属さないため、ここには積まず画面へだけ流す。
     private readonly List<string> _phaseKnowledgeCategories = new();
+
+    // 常駐ループ（Issue #31）: 所有は画面ではなくエンジン。アプリ起動時に
+    // StartLoop で開始し、完全終了時に StopLoopAsync で協調的に止める。
+    // トレイ格納中も生き続ける。例外で落ちたらエラー停止として記録し、
+    // 窓口の resume_framework（Resume）で再起動できる。
+    private readonly object _loopLock = new();
+    private CancellationTokenSource? _loopCts;
+    private Task? _loopTask;
+    private EngineRunState _runState = EngineRunState.Waiting;
+    private string? _loopError;
 
     public GoalCycleEngine(
         IAgentRunner runner, AgentState state, int maxFeasibilityRounds = 2)
@@ -217,7 +246,30 @@ public sealed class GoalCycleEngine
 
     public AgentState State => _state;
     public CyclePhase Phase { get; private set; } = CyclePhase.Assessing;
-    public bool IsPaused { get; private set; }
+
+    /// <summary>
+    /// 一時停止中かどうか。正本は状態ストア側（AgentState.IsPaused）で、
+    /// 再起動後も停止したままになる。旧 state.json は稼働状態として読む。
+    /// </summary>
+    public bool IsPaused => _state.IsPaused;
+
+    /// <summary>常駐ループの現在の稼働状態（画面・窓口スナップショット表示用）。</summary>
+    public EngineRunState RunState => _runState;
+
+    /// <summary>ループがエラー停止した場合の理由（それ以外は null）。</summary>
+    public string? LoopError => _loopError;
+
+    /// <summary>常駐ループが生きているか（エラー停止・終了処理後は false）。</summary>
+    public bool IsLoopRunning
+    {
+        get
+        {
+            lock (_loopLock)
+            {
+                return _loopTask is { IsCompleted: false };
+            }
+        }
+    }
 
     /// <summary>
     /// アクティブな枠組みが上司役の応答待ちかどうか。状態に保存されるため再起動後も
@@ -252,9 +304,143 @@ public sealed class GoalCycleEngine
     public event Action? FrameworkChanged;
     /// <summary>役割へ共有ナレッジが配布されたときに発行する（画面の可視化用）。</summary>
     public event Action<KnowledgeDistributionInfo>? KnowledgeDistributed;
+    /// <summary>常駐ループの稼働状態が変わったときに発行する（画面の状態表示用）。</summary>
+    public event Action<EngineRunState>? RunStateChanged;
+    /// <summary>常駐ループが例外で停止したときに発行する（画面・トレイ通知用）。</summary>
+    public event Action<string>? LoopFailed;
 
-    public void Pause() => IsPaused = true;
-    public void Resume() => IsPaused = false;
+    /// <summary>
+    /// 一時停止する。実行中のサイクルは最後まで回し、終わったところで止まる
+    /// （即時の中止は CancelCurrentActivity の役割）。フラグは状態に残るため、
+    /// 保存されれば再起動後も停止したままになる。
+    /// </summary>
+    public void Pause()
+    {
+        _state.IsPaused = true;
+        _state.LastUpdatedAt = DateTimeOffset.Now;
+        if (_runState != EngineRunState.Error)
+        {
+            SetRunState(EngineRunState.Paused);
+        }
+    }
+
+    /// <summary>
+    /// 再開する。一時停止を解くだけでなく、ループがエラー停止・未起動の場合は
+    /// ループ自体を再起動する（窓口の resume_framework が復帰の口になる）。
+    /// </summary>
+    public void Resume()
+    {
+        _state.IsPaused = false;
+        _state.LastUpdatedAt = DateTimeOffset.Now;
+        StartLoop();
+        // ループ側の状態更新（最大で待機間隔ぶん遅れる）を待たず、現在の条件から
+        // 決まる状態を先に表示へ反映する
+        SetRunState(ComputeRunState());
+    }
+
+    /// <summary>稼働状態を更新し、変わった場合だけイベントを発行する。</summary>
+    private void SetRunState(EngineRunState state)
+    {
+        if (_runState == state)
+        {
+            return;
+        }
+        _runState = state;
+        SafeInvoke(() => RunStateChanged?.Invoke(state));
+    }
+
+    /// <summary>現在の条件から決まる稼働状態（サイクル実行中かどうかは含めない）。</summary>
+    private EngineRunState ComputeRunState()
+    {
+        if (_loopError is not null)
+        {
+            return EngineRunState.Error;
+        }
+        if (IsPaused)
+        {
+            return EngineRunState.Paused;
+        }
+        if (IsAwaitingSupervisorResponse)
+        {
+            return EngineRunState.WaitingForSupervisor;
+        }
+        return HasRunnableFramework()
+            ? EngineRunState.Running
+            : EngineRunState.Waiting;
+    }
+
+    /// <summary>アクティブな枠組みがサイクルを回せる状態かどうか。</summary>
+    private bool HasRunnableFramework()
+    {
+        var framework = _state.ActiveFramework;
+        return framework is not null
+               && framework.Status != GoalFrameworkStatus.Archived
+               && framework.Status != GoalFrameworkStatus.Achieved
+               && framework.Goal.Status != LongTermGoalStatus.Achieved;
+    }
+
+    /// <summary>
+    /// 常駐ループを開始する（アプリ起動時に画面から呼ぶ。冪等）。
+    /// 未完了ゴールが無ければ待機するだけで LLM は呼ばれないため、
+    /// ゴール登録前でも回しっぱなしでよい。エラー停止後の再起動口も兼ねる。
+    /// </summary>
+    public void StartLoop()
+    {
+        lock (_loopLock)
+        {
+            if (_loopTask is { IsCompleted: false })
+            {
+                return;
+            }
+            _loopError = null;
+            _loopCts?.Dispose();
+            _loopCts = new CancellationTokenSource();
+            var token = _loopCts.Token;
+            _loopTask = Task.Run(() => RunLoopAsync(token));
+        }
+        SetRunState(ComputeRunState());
+    }
+
+    /// <summary>
+    /// 常駐ループを協調的に止める（アプリ完全終了時）。実行中サイクルへも
+    /// キャンセルが伝播し、ループが閉じるまで待つ。トレイ格納では呼ばない。
+    /// </summary>
+    public async Task StopLoopAsync()
+    {
+        Task? task;
+        CancellationTokenSource? cts;
+        lock (_loopLock)
+        {
+            task = _loopTask;
+            cts = _loopCts;
+        }
+        if (task is null)
+        {
+            return;
+        }
+        cts?.Cancel();
+        try
+        {
+            await task;
+        }
+        catch (OperationCanceledException)
+        {
+            // 終了処理としてのキャンセルは正常系
+        }
+        lock (_loopLock)
+        {
+            if (_loopTask == task)
+            {
+                _loopTask = null;
+                _loopCts?.Dispose();
+                _loopCts = null;
+            }
+        }
+        if (_runState != EngineRunState.Error)
+        {
+            SetRunState(IsPaused ? EngineRunState.Paused : EngineRunState.Waiting);
+        }
+    }
 
     /// <summary>サイクルが実行中かどうか（切り替え・アーカイブの中止判断用）。</summary>
     public bool IsCycleRunning => _activeCycleCts is not null;
@@ -1104,7 +1290,7 @@ public sealed class GoalCycleEngine
             Fw.UpdatedAt = DateTimeOffset.Now;
             report.LongTermGoalAchieved = true;
             Log?.Invoke($"[cycle {cycleNumber}] 長期ゴール『{Fw.Goal.Title}』を達成しました。" +
-                        "全ステップ完了かつ完了条件を満たしたため、完了報告を出して連続実行を止めます。");
+                        "全ステップ完了かつ完了条件を満たしたため、完了報告を出して待機へ戻ります。");
         }
 
         var noteLines = new List<string>
@@ -1939,49 +2125,71 @@ public sealed class GoalCycleEngine
     }
 
     /// <summary>
-    /// 一時停止・キャンセルまでサイクルを回し続ける。確認待ちの間は応答があるまで待機する。
-    /// アクティブな枠組みが無い／達成済み／アーカイブ済みの間は待機し、切り替えで
-    /// 別の枠組みがアクティブになったらその枠組みで再開する（登録簿の一般化）。
+    /// 常駐ループ本体（Issue #31）。アプリ起動時から回り続け、未完了ゴールが
+    /// あればサイクルを回し、無ければ待機するだけ（LLM は呼ばない）。
+    /// 確認待ち・一時停止の間も待機し、条件が解けたら自動で再開する。
+    /// ゴール登録・切り替えで別の枠組みがアクティブになれば、その枠組みで回る。
+    /// 例外で落ちた場合はエラー停止として記録し、Resume（窓口の再開指示）で
+    /// 再起動するまで止まったままにする（無限リトライでトークンを燃やさない）。
     /// </summary>
-    public async Task RunContinuouslyAsync(CancellationToken cancellationToken = default)
+    private async Task RunLoopAsync(CancellationToken cancellationToken)
     {
         var announcedWaiting = false;
-        while (!cancellationToken.IsCancellationRequested)
+        try
         {
-            var framework = _state.ActiveFramework;
-            if (framework is null
-                || framework.Status == GoalFrameworkStatus.Archived
-                || framework.Goal.Status == LongTermGoalStatus.Achieved)
+            while (!cancellationToken.IsCancellationRequested)
             {
-                if (!announcedWaiting)
+                if (!HasRunnableFramework())
                 {
-                    Log?.Invoke(framework is null
-                        ? "アクティブな枠組みが無いため、ゴールの登録を待機します。"
-                        : $"枠組み『{framework.Goal.Title}』は{(framework.Status == GoalFrameworkStatus.Archived ? "アーカイブ済み" : "達成済み")}のため、切り替えを待機します。");
-                    announcedWaiting = true;
+                    var framework = _state.ActiveFramework;
+                    if (!announcedWaiting)
+                    {
+                        Log?.Invoke(framework is null
+                            ? "アクティブな枠組みが無いため、ゴールの登録を待機します。"
+                            : $"枠組み『{framework.Goal.Title}』は{(framework.Status == GoalFrameworkStatus.Archived ? "アーカイブ済み" : "達成済み")}のため、切り替えを待機します。");
+                        announcedWaiting = true;
+                    }
+                    SetRunState(IsPaused
+                        ? EngineRunState.Paused
+                        : EngineRunState.Waiting);
+                    await Task.Delay(500, cancellationToken);
+                    continue;
                 }
-                await Task.Delay(500, cancellationToken);
-                continue;
+                announcedWaiting = false;
+
+                if (IsPaused)
+                {
+                    SetRunState(EngineRunState.Paused);
+                    await Task.Delay(500, cancellationToken);
+                    continue;
+                }
+
+                if (IsAwaitingSupervisorResponse)
+                {
+                    // 確認待ち: 応答があるまで次サイクルへ進まない
+                    SetRunState(EngineRunState.WaitingForSupervisor);
+                    await Task.Delay(500, cancellationToken);
+                    continue;
+                }
+
+                SetRunState(EngineRunState.Running);
+                await RunOneCycleAsync(cancellationToken);
+
+                // 暴走防止に短い待機を挟む（待機中はLLMを回さない設計）
+                await Task.Delay(1000, cancellationToken);
             }
-            announcedWaiting = false;
-
-            if (IsPaused)
-            {
-                await Task.Delay(500, cancellationToken);
-                continue;
-            }
-
-            if (IsAwaitingSupervisorResponse)
-            {
-                // 確認待ち: 応答があるまで次サイクルへ進まない
-                await Task.Delay(500, cancellationToken);
-                continue;
-            }
-
-            await RunOneCycleAsync(cancellationToken);
-
-            // 骨格段階では暴走防止に短い待機を挟む（待機中はLLMを回さない設計）
-            await Task.Delay(1000, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // アプリ完全終了（StopLoopAsync）による協調的キャンセルは正常系
+        }
+        catch (Exception ex)
+        {
+            _loopError = ex.Message;
+            SetRunState(EngineRunState.Error);
+            Log?.Invoke($"エラーで停止しました: {ex.Message}" +
+                        "（窓口で再開を指示するとループを再起動します）");
+            SafeInvoke(() => LoopFailed?.Invoke(ex.Message));
         }
     }
 }

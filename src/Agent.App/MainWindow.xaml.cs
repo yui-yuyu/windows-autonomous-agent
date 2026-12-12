@@ -29,7 +29,6 @@ public partial class MainWindow : System.Windows.Window
     private bool _refreshingFrameworkCombo;
     private System.Windows.Controls.TreeViewItem? _activeFrameworkNode;
     private readonly System.Windows.Forms.NotifyIcon _trayIcon;
-    private CancellationTokenSource? _runCts;
     private bool _exitRequested;
     private bool _stateCorrupted;
     private bool _stateRestored;
@@ -103,6 +102,18 @@ public partial class MainWindow : System.Windows.Window
         _engine.CompactionRecorded += info => Dispatcher.BeginInvoke(() => OnCompactionRecorded(info));
         // 枠組みの登録簿が変わったら（窓口ツール・画面操作のどちらでも）一覧と表示を揃える
         _engine.FrameworkChanged += () => Dispatcher.BeginInvoke(RefreshFrameworkViews);
+        // 常駐ループの稼働状態（Issue #31）: 開始ボタンは無く、状態表示とトレイで
+        // 「動いている／なぜ止まっているか」が分かるようにする。制御は窓口経由
+        _engine.RunStateChanged += _ => Dispatcher.BeginInvoke(UpdateRunStateText);
+        _engine.LoopFailed += message => Dispatcher.BeginInvoke(() =>
+        {
+            UpdateRunStateText();
+            StatusText.Text = $"状態: エラーで停止しました - {message}" +
+                              "（窓口チャットで再開を指示すると再起動します）";
+            _trayIcon?.ShowBalloonTip(5000, "エラーで停止しました",
+                $"{message}（窓口チャットで再開を指示してください）",
+                System.Windows.Forms.ToolTipIcon.Error);
+        });
         // 共有ナレッジの配布を「直近の配布」一覧へ流す（どの役割に何が渡ったかの可視化）
         _engine.KnowledgeDistributed += info => Dispatcher.BeginInvoke(
             () => OnKnowledgeDistributed(info));
@@ -156,6 +167,7 @@ public partial class MainWindow : System.Windows.Window
         }
         RefreshToolsStatus();
 
+        string? loadError = null;
         try
         {
             var loaded = await _store.LoadAsync();
@@ -169,10 +181,17 @@ public partial class MainWindow : System.Windows.Window
         }
         catch (Exception ex)
         {
-            StatusText.Text = $"状態: 状態ファイルの読み込みに失敗しました（新規状態で起動） - {ex.Message}";
-            return;
+            loadError = ex.Message;
         }
         RefreshFromState();
+        if (loadError is not null)
+        {
+            StatusText.Text = $"状態: 状態ファイルの読み込みに失敗しました（新規状態で起動） - {loadError}";
+        }
+        // 常駐ループを開始する（Issue #31）。未完了ゴールがあれば自動で回り、
+        // 無ければ待機するだけ。一時停止中だった場合は停止したままになる
+        _engine.StartLoop();
+        UpdateRunStateText();
     }
 
     private static void CopyStateInto(AgentState target, AgentState source)
@@ -187,6 +206,7 @@ public partial class MainWindow : System.Windows.Window
         target.TotalCacheWriteTokens = source.TotalCacheWriteTokens;
         target.ChatHistory.Clear();
         target.ChatHistory.AddRange(source.ChatHistory);
+        target.IsPaused = source.IsPaused;
         target.LastUpdatedAt = source.LastUpdatedAt;
     }
 
@@ -216,8 +236,24 @@ public partial class MainWindow : System.Windows.Window
                 ? "状態: 状態ファイルが壊れていたため、新規状態で起動しました"
                 : _stateRestored
                     ? $"状態: 前回の状態を復元しました（枠組み {_state.Frameworks.Count} 件、アクティブな枠組みの完了サイクル {ActiveFw?.CycleCount ?? 0} 件、最終更新 {_state.LastUpdatedAt:yyyy/MM/dd HH:mm}）／ ランナー: {_runnerName}"
-                    : $"状態: 停止中 ／ ランナー: {_runnerName}";
+                    : $"状態: ゴール未登録（窓口チャットか「ゴール追加」で登録すると自動で作業が始まります）／ ランナー: {_runnerName}";
         }
+        UpdateRunStateText();
+    }
+
+    /// <summary>
+    /// 稼働状態の表示をエンジンの現在値へ揃える（Issue #31）。開始ボタンは無く、
+    /// 一時停止中／待機中／稼働中／確認待ち／エラー停止はここで分かる。
+    /// トレイのツールチップにも同じ状態を反映する。
+    /// </summary>
+    private void UpdateRunStateText()
+    {
+        var label = FrontStatusSnapshot.RunStateLabel(_engine.RunState);
+        RunStateText.Text = _engine.RunState == EngineRunState.Error
+                            && _engine.LoopError is { } error
+            ? $"稼働状態: {label}（{error}）"
+            : $"稼働状態: {label}";
+        UpdateTrayText();
     }
 
     /// <summary>枠組みコンボの1行分。表示文字列は都度組み立てる（状態変化を反映するため）。</summary>
@@ -347,9 +383,11 @@ public partial class MainWindow : System.Windows.Window
         var framework = _engine.AddFramework(title, null, null);
         StatusText.Text = _state.ActiveFrameworkId == framework.Id
             ? $"状態: 新しい長期ゴール『{framework.Goal.Title}』を登録し、アクティブにしました" +
-              "（目的の深掘りは窓口チャットでどうぞ）"
+              (_engine.IsPaused
+                  ? "（現在は一時停止中です。窓口チャットで再開を指示すると作業が始まります）"
+                  : "（自動で作業が始まります。目的の深掘りは窓口チャットでどうぞ）")
             : $"状態: 新しい長期ゴール『{framework.Goal.Title}』を下書きとして登録しました" +
-              "（切り替えで開始します。目的の深掘りは窓口チャットでどうぞ）";
+              "（切り替えると作業が始まります。目的の深掘りは窓口チャットでどうぞ）";
         RefreshFrameworkViews();
         await SaveStateAsync();
     }
@@ -450,7 +488,7 @@ public partial class MainWindow : System.Windows.Window
         {
             lines.Add("");
             lines.Add("■ 長期ゴール達成");
-            lines.Add("全ステップが完了し、長期ゴールの完了条件を満たしたため達成と判定しました。連続実行は停止します。");
+            lines.Add("全ステップが完了し、長期ゴールの完了条件を満たしたため達成と判定しました。次のゴールが登録されるまで待機します。");
         }
         lines.Add("");
         lines.Add("■ 次の短期ゴール案");
@@ -679,12 +717,17 @@ public partial class MainWindow : System.Windows.Window
         _ => kind.ToString(),
     };
 
-    /// <summary>トレイアイコンのツールチップに確認待ちを反映する（63文字制限に収める）。</summary>
+    /// <summary>トレイアイコンのツールチップに稼働状態を反映する（63文字制限に収める）。</summary>
     private void UpdateTrayText()
     {
-        _trayIcon.Text = _engine.IsAwaitingSupervisorResponse
-            ? "Windows Autonomous Agent（確認待ち）"
-            : "Windows Autonomous Agent";
+        _trayIcon.Text = _engine.RunState switch
+        {
+            EngineRunState.WaitingForSupervisor => "Windows Autonomous Agent（確認待ち）",
+            EngineRunState.Paused => "Windows Autonomous Agent（一時停止中）",
+            EngineRunState.Error => "Windows Autonomous Agent（エラー停止）",
+            EngineRunState.Running => "Windows Autonomous Agent（稼働中）",
+            _ => "Windows Autonomous Agent",
+        };
     }
 
     private void SelectReport(CycleReport report)
@@ -1914,67 +1957,6 @@ public partial class MainWindow : System.Windows.Window
         }
     }
 
-    private async void StartButton_Click(object sender, System.Windows.RoutedEventArgs e)
-    {
-        // 開始はアクティブな枠組みのサイクルを回す操作。既存の枠組みを上書きしない。
-        if (ActiveFw is null)
-        {
-            if (_state.Frameworks.Count == 0 && GoalTitleBox.Text.Trim().Length > 0)
-            {
-                // 初回は入力欄のタイトルで最初の枠組みを作って開始する
-                _engine.AddFramework(GoalTitleBox.Text.Trim(), null, null);
-                RefreshFrameworkViews();
-            }
-            else
-            {
-                StatusText.Text = "状態: アクティブな枠組みがありません。" +
-                                  "一覧から切り替えるか、「ゴール追加」で登録してください";
-                return;
-            }
-        }
-        if (ActiveFw is { } active
-            && (active.Status == GoalFrameworkStatus.Archived
-                || active.Goal.Status == LongTermGoalStatus.Achieved))
-        {
-            StatusText.Text = $"状態: 枠組み『{active.Goal.Title}』は" +
-                              $"{FrontStatusSnapshot.FrameworkStatusLabel(active.Status)}のため開始できません。" +
-                              "別の枠組みへ切り替えてください";
-            return;
-        }
-        await SaveStateAsync();
-
-        StartButton.IsEnabled = false;
-        PauseButton.IsEnabled = true;
-        StatusText.Text = "状態: 稼働中";
-
-        _runCts = new CancellationTokenSource();
-        try
-        {
-            await _engine.RunContinuouslyAsync(_runCts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            StatusText.Text = "状態: 停止中";
-        }
-        catch (Exception ex)
-        {
-            StatusText.Text = $"状態: エラーで停止しました - {ex.Message}";
-        }
-        finally
-        {
-            _liveCycleActive = false;
-            UpdateLiveStatusText();
-            StartButton.IsEnabled = true;
-            PauseButton.IsEnabled = false;
-        }
-    }
-
-    private void PauseButton_Click(object sender, System.Windows.RoutedEventArgs e)
-    {
-        _runCts?.Cancel();
-        StatusText.Text = "状態: 一時停止";
-    }
-
     private async void OnReportProduced(CycleReport report)
     {
         Dispatcher.Invoke(() =>
@@ -2036,8 +2018,8 @@ public partial class MainWindow : System.Windows.Window
     private async void ExitFromTray()
     {
         _exitRequested = true;
-        _runCts?.Cancel();
-        // 終了前に状態を保存する
+        // 常駐ループを協調的に止めてから、状態を保存して終了する
+        await _engine.StopLoopAsync();
         await SaveStateAsync();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();

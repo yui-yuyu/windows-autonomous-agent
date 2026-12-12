@@ -24,7 +24,8 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
 
     public Task<string> GetStatusAsync(CancellationToken cancellationToken)
     {
-        return Task.FromResult(FrontStatusSnapshot.Build(State, _engine.Phase));
+        return Task.FromResult(FrontStatusSnapshot.Build(
+            State, _engine.Phase, _engine.RunState, _engine.LoopError));
     }
 
     public Task<string> ListGoalsAsync(CancellationToken cancellationToken)
@@ -45,9 +46,12 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         var purposeNote = framework.Purpose.IsEmpty
             ? "目的は未記録です。深掘りで聞き取れたら update_goal_purpose で記録してください。"
             : "目的も枠組みに記録しました（プランナー・ワーカー・検証者が共有します）。";
+        var startNote = _engine.IsPaused
+            ? "現在は一時停止中のため、再開の指示があるまで作業は始まりません。"
+            : "ループは常駐しているため、自動で作業が始まります。";
         return Task.FromResult(isActive
-            ? $"新しい長期ゴール『{framework.Goal.Title}』を登録し、アクティブにして開始しました。{purposeNote}"
-            : $"新しい長期ゴール『{framework.Goal.Title}』を下書きとして登録しました。開始するには switch_goal で切り替えてください。{purposeNote}");
+            ? $"新しい長期ゴール『{framework.Goal.Title}』を登録し、アクティブにしました。{startNote}{purposeNote}"
+            : $"新しい長期ゴール『{framework.Goal.Title}』を下書きとして登録しました。作業を始めるには switch_goal で切り替えてください。{purposeNote}");
     }
 
     public async Task<string> SwitchGoalAsync(
@@ -169,14 +173,21 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
     {
         _engine.Pause();
         _engine.RecordIntervention(SupervisorInterventionKind.Pause, "フレームワークを一時停止");
-        return Task.FromResult("フレームワークを一時停止しました。現在のサイクルが終わったところで止まります。再開の指示があるまで新しいサイクルは始まりません。");
+        return Task.FromResult(
+            "フレームワークを一時停止しました。現在のサイクルが終わったところで止まります。" +
+            "再開の指示があるまで新しいサイクルは始まらず、アプリを再起動しても停止したままです。");
     }
 
     public Task<string> ResumeFrameworkAsync(CancellationToken cancellationToken)
     {
+        // エラー停止からの再開は、ループ自体の再起動を伴う（Issue #31）
+        var wasError = _engine.RunState == EngineRunState.Error;
+        var loopError = _engine.LoopError;
         _engine.Resume();
         _engine.RecordIntervention(SupervisorInterventionKind.Resume, "フレームワークを再開");
-        return Task.FromResult("フレームワークを再開しました。");
+        return Task.FromResult(wasError
+            ? $"エラー停止（{loopError}）からループを再起動して再開しました。"
+            : "フレームワークを再開しました。未完了ゴールがあれば自動でサイクルが回ります。");
     }
 
     public async Task<string> RespondAttentionAsync(

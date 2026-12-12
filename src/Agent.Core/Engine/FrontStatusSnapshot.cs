@@ -11,10 +11,26 @@ namespace Agent.Core.Engine;
 /// </summary>
 public static class FrontStatusSnapshot
 {
-    public static string Build(AgentState state, CyclePhase phase)
+    public static string Build(
+        AgentState state, CyclePhase phase,
+        EngineRunState? runState = null, string? loopError = null)
     {
+        // 稼働状態（Issue #31）: ループは常駐しているため、「動いていない理由」は
+        // この行で答えられるようにする。呼び出し側がエンジンの現在値を渡すのが正で、
+        // 渡されない場合は状態ストアから推定する（一時停止・確認待ち・待機のみ）。
+        var effectiveRunState = runState ?? DeriveRunState(state);
+        var runStateLine = $"- 稼働状態: {RunStateLabel(effectiveRunState)}";
+        if (effectiveRunState == EngineRunState.Error && !string.IsNullOrWhiteSpace(loopError))
+        {
+            runStateLine += $"（{loopError}。resume_framework で再開を指示するとループを再起動します）";
+        }
+        else if (effectiveRunState == EngineRunState.Paused)
+        {
+            runStateLine += "（resume_framework で再開できます。再起動後も停止したままです）";
+        }
         var lines = new List<string>
         {
+            runStateLine,
             $"- 現在のフェーズ: {PhaseDisplayName(phase)}",
         };
         lines.AddRange(BuildFrameworkListLines(state));
@@ -115,6 +131,40 @@ public static class FrontStatusSnapshot
                   $"（読 {state.TotalCachedReadTokens:N0}／書 {state.TotalCacheWriteTokens:N0}）" +
                   $" / 出力 {state.TotalOutputTokens:N0} / 合計 {state.TotalTokens:N0}");
         return string.Join("\n", lines);
+    }
+
+    /// <summary>常駐ループの稼働状態の日本語表示（画面の状態表示とも共用する）。</summary>
+    public static string RunStateLabel(EngineRunState runState) => runState switch
+    {
+        EngineRunState.Waiting => "待機中（未完了ゴールなし）",
+        EngineRunState.Running => "稼働中",
+        EngineRunState.Paused => "一時停止中",
+        EngineRunState.WaitingForSupervisor => "確認待ち",
+        EngineRunState.Error => "エラー停止",
+        _ => runState.ToString(),
+    };
+
+    /// <summary>
+    /// エンジンの現在値が渡されない場合に、状態ストアだけから稼働状態を推定する。
+    /// エラー停止と稼働中／待機中の区別は状態だけでは付かないため、近似でよい。
+    /// </summary>
+    private static EngineRunState DeriveRunState(AgentState state)
+    {
+        if (state.IsPaused)
+        {
+            return EngineRunState.Paused;
+        }
+        var framework = state.ActiveFramework;
+        if (framework?.PendingAttentionCycleNumber is not null)
+        {
+            return EngineRunState.WaitingForSupervisor;
+        }
+        return framework is not null
+               && framework.Status != GoalFrameworkStatus.Archived
+               && framework.Status != GoalFrameworkStatus.Achieved
+               && framework.Goal.Status != LongTermGoalStatus.Achieved
+            ? EngineRunState.Running
+            : EngineRunState.Waiting;
     }
 
     /// <summary>登録簿の枠組み一覧（list_goals ツール用）。</summary>

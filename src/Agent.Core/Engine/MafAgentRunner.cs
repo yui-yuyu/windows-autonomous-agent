@@ -910,13 +910,14 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     public async Task<FrontDeskReply> ChatWithFrontDeskAsync(
         AgentState state, string userMessage, CyclePhase currentPhase,
+        EngineRunState runState, string? loopError,
         CancellationToken cancellationToken)
     {
         // 窓口は指示役兼任のため、目次＋窓口向け分類の本文を配る
         // （継続セッションでは変更が無ければ短い注記になる）
         string BuildPrompt(string knowledgeSection) => $"""
             【現在の状態】
-            {FrontStatusSnapshot.Build(state, currentPhase)}
+            {FrontStatusSnapshot.Build(state, currentPhase, runState, loopError)}
 
             {knowledgeSection}
 
@@ -2563,6 +2564,9 @@ public sealed class MafAgentRunner : IAgentRunner
         - cancel_current_activity: 上司役が今の作業の中止を求めた場合に、実行中の
           サイクル／短期ゴールを中止する。中止理由を引数に渡すこと。
         - pause_framework／resume_framework: 上司役が一時停止／再開を求めた場合に使う。
+          ループはアプリ起動時から常駐し、未完了ゴールがあれば自動で回る（開始ボタンは
+          無い）。一時停止は再起動後も維持され、エラー停止からの復帰も resume_framework
+          で行う。稼働状態は【現在の状態】の先頭行で確認できる。
         - knowledge_append／knowledge_update: 共有ナレッジへ書き込む。会話で得た
           人間関係・上司の情報（好み、読み手、判断の傾向）や、環境について分かった
           ことは、分類（人間関係・上司／環境／共通教訓／手続きの知恵）を選んで

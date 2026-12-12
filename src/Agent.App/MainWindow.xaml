@@ -41,15 +41,16 @@
             </Grid.ColumnDefinitions>
             <TextBox Grid.Column="0" x:Name="GoalTitleBox" Margin="0,0,8,0"
                      Text="社内文書フォルダを整理し、要約レポートを定期的に作る"
-                     ToolTip="新しい長期ゴールのタイトル。アクティブな枠組みが無ければ追加と同時に開始し、あれば下書きとして積まれます" />
+                     ToolTip="新しい長期ゴールのタイトル。アクティブな枠組みが無ければ追加と同時に作業が始まり、あれば下書きとして積まれます" />
             <Button Grid.Column="1" x:Name="AddGoalButton" Content="ゴール追加" Width="90"
                     Click="AddGoalButton_Click" />
         </Grid>
 
         <StackPanel Grid.Row="4" Orientation="Horizontal" Margin="0,0,0,8">
-            <Button x:Name="StartButton" Content="開始" Width="90" Margin="0,0,8,0" Click="StartButton_Click" />
-            <Button x:Name="PauseButton" Content="一時停止" Width="90" Margin="0,0,16,0" Click="PauseButton_Click" IsEnabled="False" />
-            <TextBlock x:Name="StatusText" VerticalAlignment="Center" Text="状態: 停止中" />
+            <TextBlock x:Name="RunStateText" VerticalAlignment="Center" FontWeight="Bold"
+                       Margin="0,0,16,0" Text="稼働状態: 待機中"
+                       ToolTip="ループは起動時から常駐し、未完了ゴールがあれば自動で回ります。一時停止・再開は窓口チャットで指示してください" />
+            <TextBlock x:Name="StatusText" VerticalAlignment="Center" Text="状態: 起動中…" />
         </StackPanel>
 
         <TextBlock Grid.Row="5" x:Name="LiveStatusText" Margin="0,0,0,4"

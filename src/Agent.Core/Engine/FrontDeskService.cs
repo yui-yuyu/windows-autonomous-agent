@@ -67,7 +67,8 @@ public sealed class FrontDeskService
             AppendChatMessage(state, ChatRole.Supervisor, text);
 
             var reply = await _runner.ChatWithFrontDeskAsync(
-                state, text, _engine.Phase, cancellationToken);
+                state, text, _engine.Phase, _engine.RunState, _engine.LoopError,
+                cancellationToken);
             var totalUsage = reply.Usage;
             var replyText = reply.Text;
 

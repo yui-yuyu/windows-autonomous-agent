@@ -37,6 +37,15 @@ public sealed class AgentState
 
     public DateTimeOffset LastUpdatedAt { get; set; } = DateTimeOffset.Now;
 
+    /// <summary>
+    /// 一時停止中かどうか（Issue #31）。ループはアプリ起動時から常駐し、
+    /// 未完了ゴールがあれば自動で回るため、止める意思は状態に保存して
+    /// 再起動後も維持する（勝手に再開してトークンを燃やさない）。
+    /// 旧 state.json（この項目が無い）は稼働状態（false）として読む。
+    /// 制御は窓口の pause_framework／resume_framework 経由に一本化する。
+    /// </summary>
+    public bool IsPaused { get; set; }
+
     /// <summary>アクティブな枠組み（無ければ null）。</summary>
     [JsonIgnore]
     public GoalFramework? ActiveFramework =>

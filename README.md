@@ -4,7 +4,7 @@ Windows向け従業員型 自律エージェント（開発中）
 
 長期ゴールを与えると、エージェント自身が短期ゴールを立てて実行・自己検証し、次の短期ゴールを考えて回し続ける、トレイ常駐型のデスクトップアプリです。人間は「上司役」として長期ゴールと制約を与え、報告を受け、重要な判断だけを行います。
 
-設計メモ: [docs/design.md](docs/design.md)
+設計文書: [yui-yuyu/windows-agent-docs](https://github.com/yui-yuyu/windows-agent-docs)（設計の正本。案内は [docs/design.md](docs/design.md)）
 
 ## 技術構成
 

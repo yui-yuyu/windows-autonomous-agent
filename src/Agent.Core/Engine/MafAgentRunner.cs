@@ -74,16 +74,18 @@ namespace Agent.Core.Engine;
 /// AgentSettings の AGENT_REASONING_EFFORT / AGENT_REASONING_EFFORT_＜役割＞ で変更可能）。
 /// 適用は ChatOptions.RawRepresentationFactory 経由で CreateResponseOptions の
 /// ReasoningOptions を土台に設定する方式（CreateReasoningFactory 参照）。
-/// ワーカーの文脈維持: Execute は短期ゴールの Id に紐づく継続セッションで実行し、
-/// 同じゴールの再試行（検証フィードバックループ、上司応答の「やり直し」）では
-/// 前回の作業文脈（読み込んだファイルや成果物の状態）を引き継いで再開する。
-/// 試行のたびに新規セッションで読み直し・再抽出を繰り返す無駄への対策。
-/// セッションは store=false＋CompactionProvider 付きで、AgentSettings の
-/// WorkerSessionFilePath へ永続化し、再起動をまたいでも未完了の同一ゴールなら
-/// 復元して継続できる。ゴールが変われば作り直し、ゴールが完了・最終不合格・
-/// 中止になったらエンジンからの通知（DiscardWorkerSessionAsync）で破棄する。
-/// スキル／ツール構成はゴール単位で固定（スキル名はゴールに付き、ツール台帳は
-/// 起動時に確定）なため、エージェントはゴールごとに1回だけ作る。
+/// ワーカーの文脈維持: Execute は枠組み＋長期ゴールの版に紐づく継続セッションで
+/// 実行し、同じゴールの再試行（検証フィードバックループ、上司応答の「やり直し」）
+/// だけでなく、次の短期ゴールへも前回までの作業文脈（読み込んだファイルや成果物の
+/// 状態）を引き継いで再開する（Issue #29。ゴールごとに現状把握やメモ作成から
+/// 始まる冗長さへの対策）。セッションは store=false＋CompactionProvider 付きで、
+/// 枠組み単位のファイルへ永続化し、再起動をまたいでも復元して継続できる。
+/// 作り直すのは長期ゴールの版上げ（紐づけ不一致）・枠組みアーカイブ
+/// （DiscardWorkerSessionAsync）・実行中止（InvalidateWorkerSessionAsync で
+/// メモリのみ無効化し、最後に保存できた状態から復元）のとき。枠組み切り替えでは
+/// 保存ファイルが枠組みごとに分かれているため文脈は混ざらず、戻れば再開できる。
+/// スキル／ツール構成が前ゴールと変わる場合は、履歴を保持したままエージェント
+/// （指示＋ツール）だけを作り直し、現在のスキルは継続メッセージで明示する。
 /// 継続セッションが実行時エラーで使えない場合は、その回だけ従来の単発セッションへ
 /// フォールバックして止めない（プランナーと同じ流儀）。
 /// 文脈圧縮の検出: 継続セッション（プランナー／ワーカー／窓口）の呼び出し中に
@@ -145,16 +147,25 @@ public sealed class MafAgentRunner : IAgentRunner
     private AIAgent? _frontAgent;
     private AgentSession? _frontSession;
 
-    // ワーカーの継続セッション。枠組み＋短期ゴールの Id に紐づけ、同じゴールの
-    // 再試行では引き継ぐ。保存ファイルは枠組みごとに分け、切り替えで別枠組みの
-    // 文脈が混ざらないようにする。エージェント（指示＋ツール）はゴールごとに
-    // 1回だけ作り、StepRecorder もエージェントと一緒に保持して試行ごとに
-    // リセットして使う（ツールはレコーダへの参照を保持するため）。
+    // ワーカーの継続セッション（Issue #29）。枠組み＋長期ゴールの版に紐づけ、
+    // 短期ゴールをまたいで文脈を維持する（同じゴールの再試行も、次のゴールも
+    // 同じセッションで続ける）。保存ファイルは枠組みごとに分け、切り替えで
+    // 別枠組みの文脈が混ざらないようにする。作り直すのは長期ゴールの版上げ
+    // （紐づけ不一致）・枠組みアーカイブ・実行中止（メモリのみ無効化）のとき。
+    // エージェント（指示＋ツール）はスキル構成ごとに作り、スキルが変わる場合は
+    // 履歴を保持したまま作り直す。StepRecorder は試行ごとにリセットして使う
+    // （ツールはレコーダへの参照を保持するため、エージェント再作成でも同じ
+    // レコーダを渡す）。
     private readonly SemaphoreSlim _workerLock = new(1, 1);
     private AIAgent? _workerAgent;
     private AgentSession? _workerSession;
     private string? _workerFrameworkId;
+    private int _workerGoalVersion;
+    // セッション内で最後に実行した短期ゴールの Id（同一ゴールの再試行か、
+    // 次のゴールへの移行かをプロンプトの形で区別するために保持する）
     private string? _workerGoalId;
+    // 現在のエージェント構成のスキル名（スキル変更の検知用）
+    private string? _workerSkillName;
     private StepRecorder? _workerRecorder;
     private IReadOnlyList<string> _workerToolNotes = Array.Empty<string>();
 
@@ -303,6 +314,14 @@ public sealed class MafAgentRunner : IAgentRunner
     /// <summary>プランナーの継続セッションに対応する配布キー（枠組み＋ゴールの版）。</summary>
     private static string PlannerKnowledgeKey(GoalFramework framework) =>
         $"planner:{framework.Id}:{framework.Goal.Version}";
+
+    /// <summary>
+    /// ワーカーの継続セッションに対応する配布キー（枠組み＋長期ゴールの版）。
+    /// 文脈は短期ゴールをまたいで維持されるため、ゴール単位では分けない
+    /// （変更の無いナレッジをゴールごとに全文配り直さない。Issue #29）。
+    /// </summary>
+    private static string WorkerKnowledgeKey(GoalFramework framework) =>
+        $"worker:{framework.Id}:{framework.Goal.Version}";
 
     /// <summary>単発セッション用の配布キー（毎回一意＝常に全文を配る）。</summary>
     private static string OneShotKnowledgeKey() => "oneshot:" + Guid.NewGuid().ToString("N");
@@ -1417,8 +1436,9 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     /// <summary>
-    /// 短期ゴールを実行する。同じゴールの再試行ではワーカーの継続セッションを
-    /// 引き継ぎ、前回の作業文脈のまま不足分の解消から再開する。
+    /// 短期ゴールを実行する。ワーカーの継続セッションは枠組み＋長期ゴールの版に
+    /// 紐づき、同じゴールの再試行でも次の短期ゴールでも前回までの作業文脈を
+    /// 引き継いで再開する（Issue #29）。
     /// 継続セッションが実行時エラーで使えない場合は、その回だけ従来の単発
     /// セッション（ExecuteOneShotAsync）へフォールバックして止めない。
     /// </summary>
@@ -1455,32 +1475,54 @@ public sealed class MafAgentRunner : IAgentRunner
         }
     }
 
+    /// <summary>ワーカーセッションの用意結果（プロンプトの形の区別用）。</summary>
+    private enum WorkerSessionKind
+    {
+        /// <summary>新規セッション（初回ターンのフルプロンプト）。</summary>
+        New,
+        /// <summary>同じ短期ゴールの継続（再試行・やり直し・申告への判断後）。</summary>
+        SameGoal,
+        /// <summary>前ゴールまでの文脈を引き継いだ次の短期ゴール（Issue #29）。</summary>
+        NextGoal,
+    }
+
     /// <summary>
-    /// ワーカーの継続セッションで1試行を実行する。セッションがこのゴールの
-    /// ものとして新規なら初回ターンのフルプロンプト、引き継ぎなら継続
-    /// メッセージ（検証の不足分、またはやり直しの旨）で再開する。
-    /// 実行後はセッションを保存する。セッションログの種別は execute（初回）／
-    /// execute-continue（継続）とし、単発セッションと区別できるようにする。
+    /// ワーカーの継続セッションで1試行を実行する。セッションが新規なら初回
+    /// ターンのフルプロンプト、同じゴールの継続なら不足分の解消を伝える継続
+    /// メッセージ、次のゴールなら文脈引き継ぎを前提に新しいゴールを提示する
+    /// メッセージで再開する。実行後はセッションを保存する。セッションログの
+    /// 種別は execute（初回）／execute-continue（同一ゴール継続）／
+    /// execute-next-goal（次ゴール）とし、単発セッションと区別できるようにする。
     /// </summary>
     private async Task<ExecutionResult> ExecuteWithWorkerSessionAsync(
         GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
         string? feasibilityDirective, CancellationToken cancellationToken)
     {
-        var isNewSession = await EnsureWorkerSessionAsync(framework, goal, cancellationToken);
+        var kind = await EnsureWorkerSessionAsync(framework, goal, cancellationToken);
         var recorder = _workerRecorder!;
         recorder.BeginNewAttempt();
         using var log = SessionLog.Begin(
-            _settings.LogDirectory, isNewSession ? "execute" : "execute-continue",
+            _settings.LogDirectory,
+            kind switch
+            {
+                WorkerSessionKind.New => "execute",
+                WorkerSessionKind.SameGoal => "execute-continue",
+                _ => "execute-next-goal",
+            },
             "Executor", _settings.ResolvedAzureDeploymentName);
         log.CompactionMarker = WorkerCompactionMarker;
         var knowledgeSection = KnowledgeSectionFor(
-            KnowledgeRole.Worker, $"worker:{framework.Id}:{goal.Id}");
-        var prompt = isNewSession
-            ? BuildWorkerFullPrompt(
+            KnowledgeRole.Worker, WorkerKnowledgeKey(framework));
+        var prompt = kind switch
+        {
+            WorkerSessionKind.New => BuildWorkerFullPrompt(
                 framework, goal, _workerToolNotes, verificationFeedback, knowledgeSection,
-                feasibilityDirective)
-            : BuildWorkerContinuationPrompt(
-                verificationFeedback, knowledgeSection, feasibilityDirective);
+                feasibilityDirective),
+            WorkerSessionKind.SameGoal => BuildWorkerContinuationPrompt(
+                goal, verificationFeedback, knowledgeSection, feasibilityDirective),
+            _ => BuildWorkerNextGoalPrompt(
+                framework, goal, _workerToolNotes, knowledgeSection, feasibilityDirective),
+        };
         AgentResponse response;
         try
         {
@@ -1514,22 +1556,35 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     /// <summary>
-    /// 現在の短期ゴール（Id）に紐づくワーカーセッションを用意し、新規セッション
-    /// かどうかを返す。メモリ上にあればそれを使い、無ければエージェントを作って
-    /// 保存ファイルから復元し、復元できない場合は新規セッションを作る。
-    /// エージェント（指示＋ツール）はゴールごとに1回だけ作る。スキル／ツール構成は
-    /// ゴール単位で固定（スキル名はゴールに付き、台帳は起動時に確定）なため、
-    /// 試行をまたいで同じ構成を使い回せる。
+    /// 枠組み＋長期ゴールの版に紐づくワーカーセッションを用意し、その種別
+    /// （新規／同一ゴール継続／次ゴール）を返す（Issue #29）。メモリ上に紐づけの
+    /// 合うセッションがあればそれを使い、無ければエージェントを作って保存
+    /// ファイルから復元し、復元できない場合は新規セッションを作る。
+    /// スキル（ツール構成）が前回と変わる場合は、履歴を保持したままエージェント
+    /// （指示＋ツール）だけを作り直す。
     /// </summary>
-    private async Task<bool> EnsureWorkerSessionAsync(
+    private async Task<WorkerSessionKind> EnsureWorkerSessionAsync(
         GoalFramework framework, ShortTermGoal goal, CancellationToken cancellationToken)
     {
         if (_workerSession is not null && _workerAgent is not null
-            && _workerFrameworkId == framework.Id && _workerGoalId == goal.Id)
+            && _workerFrameworkId == framework.Id
+            && _workerGoalVersion == framework.Goal.Version)
         {
-            return false;
+            var kind = _workerGoalId == goal.Id
+                ? WorkerSessionKind.SameGoal
+                : WorkerSessionKind.NextGoal;
+            if (!string.Equals(_workerSkillName, goal.SkillName, StringComparison.Ordinal)
+                && !await RebuildWorkerAgentKeepingHistoryAsync(goal, cancellationToken))
+            {
+                // 履歴の引き継ぎに失敗した場合は新規セッションで続行する
+                kind = WorkerSessionKind.New;
+            }
+            _workerGoalId = goal.Id;
+            return kind;
         }
-        // 枠組み／ゴールが変わった／初回: エージェントとセッションを作り直す
+        // 枠組み／長期ゴールの版が変わった／初回: エージェントを作り、保存
+        // ファイルから復元を試みる（枠組み単位のファイルのため、切り替え先の
+        // 文脈はその枠組みの保存分から再開し、別枠組みの文脈は混ざらない）
         var recorder = new StepRecorder();
         // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
         recorder.StepRecorded = RaiseStepRecorded;
@@ -1538,10 +1593,64 @@ public sealed class MafAgentRunner : IAgentRunner
         _workerRecorder = recorder;
         _workerToolNotes = toolNotes;
         _workerFrameworkId = framework.Id;
+        _workerGoalVersion = framework.Goal.Version;
+        _workerSkillName = goal.SkillName;
+        var restored = await TryRestoreWorkerSessionAsync(framework, goal, cancellationToken);
+        if (restored is null)
+        {
+            _workerSession = await agent.CreateSessionAsync(cancellationToken);
+            _workerGoalId = goal.Id;
+            // 新規文脈には共有ナレッジを全文配り直す
+            ForgetKnowledgeDistribution(WorkerKnowledgeKey(framework));
+            return WorkerSessionKind.New;
+        }
+        _workerSession = restored.Value.Session;
+        var restoredKind = restored.Value.LastGoalId == goal.Id
+            ? WorkerSessionKind.SameGoal
+            : WorkerSessionKind.NextGoal;
         _workerGoalId = goal.Id;
-        var restored = await TryRestoreWorkerSessionAsync(framework.Id, goal.Id, cancellationToken);
-        _workerSession = restored ?? await agent.CreateSessionAsync(cancellationToken);
-        return restored is null;
+        return restoredKind;
+    }
+
+    /// <summary>
+    /// スキル（ツール構成）の変更に合わせて、履歴を保持したままワーカーの
+    /// エージェント（指示＋ツール）を作り直す（Issue #29）。セッションは
+    /// シリアライズ→新エージェントでデシリアライズして引き継ぐ（再起動時の
+    /// 復元と同じ経路）。失敗した場合は新規セッションに切り替えて false を返す。
+    /// </summary>
+    private async Task<bool> RebuildWorkerAgentKeepingHistoryAsync(
+        ShortTermGoal goal, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var sessionJson = await _workerAgent!.SerializeSessionAsync(
+                _workerSession!, null, cancellationToken);
+            var (agent, toolNotes) = await CreateWorkerAgentAsync(
+                goal, _workerRecorder!, cancellationToken);
+            var session = await agent.DeserializeSessionAsync(
+                sessionJson, null, cancellationToken);
+            _workerAgent = agent;
+            _workerSession = session;
+            _workerToolNotes = toolNotes;
+            _workerSkillName = goal.SkillName;
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            DiagnosticLog?.Invoke(
+                $"スキル変更時にワーカー文脈を引き継げなかったため、新規セッションで続行します: {ex.Message}");
+            var recorder = new StepRecorder();
+            recorder.StepRecorded = RaiseStepRecorded;
+            var (agent, toolNotes) = await CreateWorkerAgentAsync(
+                goal, recorder, cancellationToken);
+            _workerAgent = agent;
+            _workerRecorder = recorder;
+            _workerToolNotes = toolNotes;
+            _workerSkillName = goal.SkillName;
+            _workerSession = await agent.CreateSessionAsync(cancellationToken);
+            ForgetKnowledgeDistribution("worker:");
+            return false;
+        }
     }
 
     /// <summary>
@@ -1575,19 +1684,22 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     /// <summary>
-    /// 保存ファイルからワーカーセッションを復元する。ファイルが無い、紐づけ
-    /// （短期ゴール Id）が違う、壊れている場合は null を返し、呼び出し側が
-    /// 新規セッションで続行する（落とさない）。
+    /// 保存ファイルからワーカーセッションを復元し、セッション内で最後に実行した
+    /// 短期ゴールの Id と一緒に返す。ファイルが無い、紐づけ（枠組み＋長期ゴールの
+    /// 版）が違う、壊れている場合は null を返し、呼び出し側が新規セッションで
+    /// 続行する（落とさない）。
+    /// 旧形式（短期ゴール Id 紐づけ、goalVersion 無し）は、枠組みが一致し、かつ
+    /// 保存された短期ゴールが現在のゴールと一致する場合だけ引き継ぐ（版を確認
+    /// できないため、別ゴールの旧文脈は引き継がない。Issue #29）。
     /// </summary>
-    private async Task<AgentSession?> TryRestoreWorkerSessionAsync(
-        string frameworkId, string goalId, CancellationToken cancellationToken)
+    private async Task<(AgentSession Session, string? LastGoalId)?> TryRestoreWorkerSessionAsync(
+        GoalFramework framework, ShortTermGoal goal, CancellationToken cancellationToken)
     {
         // 枠組み単位のファイルを優先し、無ければ旧形式の単一ファイルを見る
-        // （単一ゴール時代のセッションを、移行先の枠組みへ引き継ぐため。
-        // 旧ファイルは短期ゴール Id が一致する場合だけ引き継ぐ）
+        // （単一ゴール時代のセッションを、移行先の枠組みへ引き継ぐため）
         foreach (var path in new[]
                  {
-                     _settings.WorkerSessionFilePathFor(frameworkId),
+                     _settings.WorkerSessionFilePathFor(framework.Id),
                      _settings.WorkerSessionFilePath,
                  })
         {
@@ -1601,10 +1713,24 @@ public sealed class MafAgentRunner : IAgentRunner
                 var wrapper = JsonNode.Parse(text) as JsonObject;
                 var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
                 var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
-                var frameworkMatches = savedFrameworkId is null || savedFrameworkId == frameworkId;
-                if (!frameworkMatches || savedGoalId != goalId)
+                var frameworkMatches = savedFrameworkId is null
+                                       || savedFrameworkId == framework.Id;
+                if (!frameworkMatches)
                 {
-                    // 別の枠組み／ゴールの文脈は引き継がない
+                    // 別の枠組みの文脈は引き継がない
+                    continue;
+                }
+                if (wrapper?["goalVersion"] is JsonNode versionNode)
+                {
+                    if (versionNode.GetValue<int>() != framework.Goal.Version)
+                    {
+                        // 長期ゴールの版が上がっているため作り直す
+                        continue;
+                    }
+                }
+                else if (savedGoalId != goal.Id)
+                {
+                    // 旧形式で別ゴールの文脈は、版を確認できないため引き継がない
                     continue;
                 }
                 if (wrapper?["session"] is not JsonNode sessionNode)
@@ -1612,8 +1738,9 @@ public sealed class MafAgentRunner : IAgentRunner
                     continue;
                 }
                 var sessionJson = JsonDocument.Parse(sessionNode.ToJsonString()).RootElement;
-                return await _workerAgent!.DeserializeSessionAsync(
+                var session = await _workerAgent!.DeserializeSessionAsync(
                     sessionJson, null, cancellationToken);
+                return (session, savedGoalId);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -1626,8 +1753,9 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     /// <summary>
-    /// ワーカーセッションをシリアライズしてファイルへ保存する（短期ゴールへの
-    /// 紐づけ付き）。保存に失敗しても処理は止めず、診断として通知する
+    /// ワーカーセッションをシリアライズしてファイルへ保存する（枠組み＋長期
+    /// ゴールの版への紐づけ付き。goalId は最後に実行した短期ゴールの記録）。
+    /// 保存に失敗しても処理は止めず、診断として通知する
     /// （文脈はプロセス内では継続する）。
     /// </summary>
     private async Task SaveWorkerSessionAsync(CancellationToken cancellationToken)
@@ -1644,7 +1772,9 @@ public sealed class MafAgentRunner : IAgentRunner
             var wrapper = new JsonObject
             {
                 ["frameworkId"] = _workerFrameworkId ?? string.Empty,
+                ["goalVersion"] = _workerGoalVersion,
                 ["goalId"] = _workerGoalId ?? string.Empty,
+                ["skillName"] = _workerSkillName,
                 ["savedAt"] = DateTimeOffset.Now.ToString("o"),
                 ["session"] = JsonFormatting.ToFreshNode(sessionJson),
             };
@@ -1665,8 +1795,8 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     /// <summary>
-    /// 継続セッションを無効化する。保存ファイルは最後に成功した状態のまま残るため、
-    /// 同じゴールなら次回はそこから復元して再開できる。
+    /// 継続セッションをメモリ上だけ無効化する。保存ファイルは最後に成功した
+    /// 状態のまま残るため、次回はそこから復元して再開できる。
     /// </summary>
     private void InvalidateWorkerSession()
     {
@@ -1674,23 +1804,60 @@ public sealed class MafAgentRunner : IAgentRunner
         _workerAgent = null;
         _workerSession = null;
         _workerFrameworkId = null;
+        _workerGoalVersion = 0;
         _workerGoalId = null;
+        _workerSkillName = null;
         _workerRecorder = null;
         _workerToolNotes = Array.Empty<string>();
     }
 
     /// <summary>
-    /// 短期ゴールが最終的に終了したときに、そのゴールのワーカーセッションを
-    /// 破棄する（メモリと保存ファイルの両方）。別のゴールに紐づくセッションは
-    /// 触らない。検証不合格で確認待ちの間は呼ばれない（やり直しに備えて残す）。
+    /// 実行の中止時に、その枠組みのワーカーセッションをメモリ上だけ無効化する
+    /// （Issue #29）。保存ファイルは消さず、次回は最後に保存できた状態から
+    /// 復元する。別の枠組みのセッションは触らない。
     /// </summary>
-    public async Task DiscardWorkerSessionAsync(
-        string frameworkId, string goalId, CancellationToken cancellationToken = default)
+    public async Task InvalidateWorkerSessionAsync(
+        string frameworkId, CancellationToken cancellationToken = default)
     {
         await _workerLock.WaitAsync(cancellationToken);
         try
         {
-            var ownedInMemory = _workerFrameworkId == frameworkId && _workerGoalId == goalId;
+            if (_workerFrameworkId == frameworkId)
+            {
+                InvalidateWorkerSession();
+            }
+        }
+        finally
+        {
+            _workerLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// ワーカーセッションを破棄する（メモリと保存ファイルの両方）。goalId が
+    /// null の場合は枠組みのセッション全体を破棄する（アーカイブ時）。
+    /// goalId 指定時は、そのゴールを最後に実行したセッションだけを破棄し、
+    /// 別のゴールの文脈は触らない。文脈は短期ゴールをまたいで維持されるため、
+    /// ゴール完了や確認応答では呼ばれない（Issue #29）。
+    /// 別枠組みの実行でロックが塞がっている場合は、その実行を待たずに
+    /// ファイル削除だけ行う（アーカイブ対象の枠組みは実行中ではないため）。
+    /// </summary>
+    public async Task DiscardWorkerSessionAsync(
+        string frameworkId, string? goalId, CancellationToken cancellationToken = default)
+    {
+        if (!await _workerLock.WaitAsync(0, cancellationToken))
+        {
+            if (_workerFrameworkId != frameworkId)
+            {
+                DeleteWorkerSessionFileIfOwned(frameworkId, goalId, ownedInMemory: false);
+                return;
+            }
+            await _workerLock.WaitAsync(cancellationToken);
+        }
+        try
+        {
+            var ownedInMemory = _workerFrameworkId == frameworkId
+                                && (goalId is null || _workerGoalId == goalId);
             if (ownedInMemory)
             {
                 InvalidateWorkerSession();
@@ -1704,12 +1871,12 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     /// <summary>
-    /// 保存ファイルがそのゴールのものなら削除する。メモリ上の紐づけが一致して
-    /// いた場合はファイルも同じゴールのものとして消す。読み取り・削除の失敗は
-    /// 診断に留め、処理は止めない。
+    /// 保存ファイルがその枠組み（goalId 指定時はそのゴール）のものなら削除する。
+    /// メモリ上の紐づけが一致していた場合はファイルも同じものとして消す。
+    /// 読み取り・削除の失敗は診断に留め、処理は止めない。
     /// </summary>
     private void DeleteWorkerSessionFileIfOwned(
-        string frameworkId, string goalId, bool ownedInMemory)
+        string frameworkId, string? goalId, bool ownedInMemory)
     {
         // 枠組み単位のファイルと、旧形式の単一ファイル（移行前）の両方を見る。
         // 別枠組みのファイルは触らない。
@@ -1731,7 +1898,9 @@ public sealed class MafAgentRunner : IAgentRunner
                     var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
                     var frameworkMatches = savedFrameworkId is null
                                            || savedFrameworkId == frameworkId;
-                    if (!frameworkMatches || wrapper?["goalId"]?.GetValue<string>() != goalId)
+                    if (!frameworkMatches
+                        || goalId is not null
+                        && wrapper?["goalId"]?.GetValue<string>() != goalId)
                     {
                         // 別の枠組み／ゴールのセッションファイルは消さない
                         continue;
@@ -1783,17 +1952,22 @@ public sealed class MafAgentRunner : IAgentRunner
             """, knowledgeSection);
 
     /// <summary>
-    /// ワーカーの継続ターン用メッセージ。前回の作業内容・読み込んだファイル・
-    /// 成果物はセッションの文脈に残っている前提で、不足分の解消（またはやり直し）
-    /// だけを伝える。読み直しや再抽出を繰り返させないことも明記する。
+    /// ワーカーの同一ゴール継続ターン用メッセージ。前回の作業内容・読み込んだ
+    /// ファイル・成果物はセッションの文脈に残っている前提で、不足分の解消
+    /// （またはやり直し）だけを伝える。読み直しや再抽出を繰り返させないことも
+    /// 明記する。実現可能性の判断後は、履歴内の旧基準・旧スキルと矛盾しないよう
+    /// 現在の検証基準とスキルを明示する（Issue #29）。
     /// </summary>
     private static string BuildWorkerContinuationPrompt(
-        string? verificationFeedback, string knowledgeSection,
+        ShortTermGoal goal, string? verificationFeedback, string knowledgeSection,
         string? feasibilityDirective = null) =>
         WithKnowledge(!string.IsNullOrWhiteSpace(feasibilityDirective)
             ? $"""
                 検証基準の実現可能性に関する指示（プランナーの判断）:
                 {feasibilityDirective}
+                現在の検証基準は次のとおりです（履歴内の旧い基準の記述よりこちらを優先してください）:
+                {string.Join("\n", goal.Criteria.Select(c => $"- {c}"))}
+                - 現在のスキル: {goal.SkillName ?? "（指定なし。ファイル基本ツールのみ）"}
                 前回の作業内容・読み込んだファイル・作成した成果物は、このセッションの
                 文脈に残っています。読み直しや再抽出は繰り返さず、上記の判断に従って
                 作業を進めてください。作業が終わったら、結果を所定のJSON形式で返してください。
@@ -1819,6 +1993,39 @@ public sealed class MafAgentRunner : IAgentRunner
                 確認できる形で、成果物と証拠を整え直してください。
                 作業が終わったら、結果を所定のJSON形式で返してください。
                 """, knowledgeSection);
+
+    /// <summary>
+    /// 前ゴールまでの文脈を引き継いだ次の短期ゴールの初回メッセージ（Issue #29）。
+    /// 棚卸しや現状把握をやり直させず、変化した分だけ確認させる。新しいゴールの
+    /// 内容・検証基準・現在のスキル（履歴内の旧スキル記述と矛盾しないよう明示）を
+    /// 提示する。
+    /// </summary>
+    private string BuildWorkerNextGoalPrompt(
+        GoalFramework framework, ShortTermGoal goal, IReadOnlyList<string> toolNotes,
+        string knowledgeSection, string? feasibilityDirective = null) =>
+        WithKnowledge($"""
+            前の短期ゴールまでの作業文脈（読み込んだファイル、棚卸し結果、作成した
+            成果物の状態）は、このセッションに引き継がれています。現状把握や棚卸しを
+            最初からやり直したり、同じファイルの読み直し・再抽出を繰り返したりせず、
+            変化した分だけ確認して、次の短期ゴールを実行してください。成果物は目的に
+            沿う形にし、非ゴールに踏み込まないでください。
+            {(string.IsNullOrWhiteSpace(feasibilityDirective) ? string.Empty : $"""
+            - 検証基準の実現可能性に関する指示（プランナーの判断）:
+            {feasibilityDirective}
+            """)}
+            - 長期ゴール: 『{framework.Goal.Title}』
+            {PurposeSection(framework)}
+            - 件名: {goal.Title}
+            - 狙い: {goal.Rationale}
+            - 期待する成果物: {goal.ExpectedArtifact}
+            - 検証基準（実行前に固定済み。事後に緩めないこと）:
+            {string.Join("\n", goal.Criteria.Select(c => $"- {c}"))}
+            - 現在のスキル: {goal.SkillName ?? "（指定なし。ファイル基本ツールのみ）"}（履歴内の旧いスキルの記述よりこちらを優先してください）
+            - 予算ステップ数: {goal.BudgetSteps}
+            - 作業ルート: {_settings.ResolvedWorkRoot}（対象フォルダや成果物はこの配下に置くこと。ファイルツールのパスはこの配下の相対パス）
+            {(toolNotes.Count == 0 ? string.Empty : "- ツールに関する注意:\n" + string.Join("\n", toolNotes.Select(n => $"  - {n}")))}
+            作業が終わったら、結果を所定のJSON形式で返してください。
+            """, knowledgeSection);
 
     /// <summary>実行応答（JSON）を ExecutionResult へ変換する。解釈できない場合は失敗として返す。</summary>
     private static ExecutionResult ParseExecutionResult(
@@ -2357,8 +2564,11 @@ public sealed class MafAgentRunner : IAgentRunner
         並べるほど、道具の制約や証拠の形式で原理的に合格できない基準が混ざりやすくなります。
         タスクに合うスキルが利用可能なスキル一覧にある場合は、必ず skillName にそのスキル名を
         指定してください（例: 文書の抽出・要約には doc-summary）。
-        粒度について: 短期ゴールはステップを前進させる「成果物の単位」で立ててください。
-        状況確認・棚卸し・検証だけを目的とするゴールを単独で立てないでください。直近のサイクルが
+        粒度について: 短期ゴールは、1件でステップ完了かそれに近い塊まで進める大きさで
+        立ててください。実行担当の文脈は短期ゴールをまたいで維持されるため、ゴールごとに
+        現状把握から始める必要はありません。状況確認・棚卸し・検証・メモ作成だけを目的と
+        するゴールを単独で立てないでください（確認は本作業の一部として含めてください）。
+        分割するのは、成果物が独立に検証できる場合だけにしてください。直近のサイクルが
         準備・確認中心だった場合は、次の候補は本作業を優先してください。
         roadmapRevision（必要な場合のみ。不要なら null）:
         {"reason":"改訂の理由","revisions":[{"kind":"RefineCriteria","stepId":"対象ステップのid","completionCriteria":["新しい完了条件"]},{"kind":"SplitStep","stepId":"対象ステップのid","newSteps":[{"title":"...","completionCriteria":["..."]}]},{"kind":"AddStep","stepId":null,"newSteps":[{"title":"...","completionCriteria":["..."]}]},{"kind":"ReorderSteps","stepOrder":["ステップidの並び（全ステップ分）"]}]}
@@ -2516,11 +2726,12 @@ public sealed class MafAgentRunner : IAgentRunner
     private const string FrontCompactionMarker = "窓口エージェントと上司役の会話履歴を";
     private const string WorkerCompactionMarker = "実行担当の作業履歴を";
 
-    /// <summary>ワーカーの文脈圧縮（要約戦略）で使う要約プロンプト。同じゴールの残作業に必要な事実を残すよう指示する。</summary>
+    /// <summary>ワーカーの文脈圧縮（要約戦略）で使う要約プロンプト。短期ゴールをまたいで必要な事実を残すよう指示する。</summary>
     private const string WorkerSummarizationPrompt = """
-        これまでの実行担当の作業履歴を、同じ短期ゴールの残りの作業に必要な情報が失われないよう
-        要約してください。対象ファイルの棚卸し結果、読み込んだファイルの要点、作成・変更した
-        成果物とその状態（ファイルパスを含む）、検証で指摘された不足分と対応状況、残りの作業は
+        これまでの実行担当の作業履歴を、現在の短期ゴールの残りの作業と、続く短期ゴールでも
+        必要な情報が失われないよう要約してください。対象ファイルの棚卸し結果、読み込んだ
+        ファイルの要点、作成・変更した成果物とその状態（ファイルパスを含む）、完了した短期
+        ゴールとその結果、検証で指摘された不足分と対応状況、ツールの癖や制約、残りの作業は
         具体的に残してください。冗長な逐語の再掲は避け、事実関係を保って簡潔にまとめてください。
         """;
 
@@ -2549,9 +2760,12 @@ public sealed class MafAgentRunner : IAgentRunner
         してください。基準は成果物の合否が決まる最小限に絞り、細かい確認項目を並べないでください。
         タスクに合うスキルが利用可能なスキル一覧にある場合は、必ず skillName にそのスキル名を指定してください
         （例: 文書の抽出・要約には doc-summary）。スキルを指定しないと、そのスキル専用のCLIツールが実行時に使えません。
-        粒度について: 短期ゴールは、ロードマップのステップを前進させる「成果物の単位」で立ててください。
-        状況確認・棚卸し・検証だけを目的とするゴールを単独で立てないでください（確認は本作業の一部として
-        含めてください）。直近のサイクルが準備・確認中心だった場合は、次の候補は本作業を優先してください。
+        粒度について: 短期ゴールは、1件でロードマップのステップ完了かそれに近い塊まで
+        進める大きさで立ててください。実行担当の文脈は短期ゴールをまたいで維持されるため、
+        ゴールごとに現状把握から始める必要はありません。状況確認・棚卸し・検証・メモ作成
+        だけを目的とするゴールを単独で立てないでください（確認は本作業の一部として含めて
+        ください）。分割するのは、成果物が独立に検証できる場合だけにしてください。直近の
+        サイクルが準備・確認中心だった場合は、次の候補は本作業を優先してください。
         確認と再確認を小刻みに繰り返す候補は提案しないでください。
         """;
 
@@ -2588,6 +2802,11 @@ public sealed class MafAgentRunner : IAgentRunner
         応答はJSONオブジェクトのみを返してください。説明文やコードフェンスは付けないでください。
         形式: {"succeeded":true,"summary":"実行内容の要約","evidence":["成果物のパスや数値などの証拠"]}
         証拠は後段の検証担当が検証基準と照合できる具体的なもの（ファイルパス、件数、ログ参照）だけを挙げてください。
+        メモの規律について: 中間メモは新規ファイルを量産せず、作業ルートの作業ログ
+        （worklog.md）への追記に寄せてください。証拠は成果物そのもので足りる場合は、
+        証拠用のメモを別に作らないでください。棚卸し結果など後続の作業で再利用する
+        情報は、作業ログに残してください。あなたの文脈は短期ゴールをまたいで維持される
+        ため、ゴールごとに現状把握メモを作り直す必要はありません。
         検証基準の実現可能性について: 作業を始める前に、検証基準の各項目が「与えられたツールで
         満たし、証拠を作れるか」を確認してください。どう工夫しても道具では満たせない・証拠を
         作れない基準がある場合は、作業を始めずに次の形式で申告だけを返してください。

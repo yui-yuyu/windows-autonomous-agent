@@ -22,6 +22,9 @@ namespace Agent.Core.Engine;
 ///   画面の可視化の配線確認用）。窓口キーワード「ナレッジ追記: 分類 | 内容」で追記、
 ///   「ナレッジ一覧」で目次を返す。整理役は重複行の除去を決定的に行う。
 ///   ストアが渡されない場合はナレッジ関連の動作を一切しない。
+/// - ワーカー文脈の維持（Issue #29）: 実際の文脈は持たないが、枠組み＋長期ゴールの
+///   版に紐づく継続状態（新規／同一ゴール継続／前ゴールから引き継ぎ）を追跡し、
+///   実行サマリーに明記する。版上げ・破棄（アーカイブ）・無効化（中止）で新規に戻る。
 /// </summary>
 public sealed class DummyAgentRunner : IAgentRunner
 {
@@ -31,6 +34,10 @@ public sealed class DummyAgentRunner : IAgentRunner
     private readonly Dictionary<string, int> _executionCounts = new();
     private readonly KnowledgeStore? _knowledge;
     private readonly Dictionary<KnowledgeRole, string> _knowledgeHashes = new();
+    // ワーカー文脈の継続状態（Issue #29 の配線確認用）
+    private string? _workerContextFrameworkId;
+    private int _workerContextGoalVersion;
+    private string? _workerContextGoalId;
 
     public DummyAgentRunner(KnowledgeStore? knowledgeStore = null)
     {
@@ -321,11 +328,54 @@ public sealed class DummyAgentRunner : IAgentRunner
         CancellationToken cancellationToken)
         => ExecuteAsync(framework, goal, verificationFeedback, null, cancellationToken);
 
+    /// <summary>
+    /// ワーカー文脈の継続状態を判定して記録し、表示用ラベルを返す（Issue #29）。
+    /// 枠組み＋長期ゴールの版が前回と合えば文脈引き継ぎ、合わなければ新規。
+    /// </summary>
+    private string TrackWorkerContext(GoalFramework framework, ShortTermGoal goal)
+    {
+        var label = _workerContextFrameworkId == framework.Id
+                    && _workerContextGoalVersion == framework.Goal.Version
+            ? _workerContextGoalId == goal.Id
+                ? "同一ゴールの文脈継続"
+                : "前ゴールから文脈引き継ぎ"
+            : "新規文脈";
+        _workerContextFrameworkId = framework.Id;
+        _workerContextGoalVersion = framework.Goal.Version;
+        _workerContextGoalId = goal.Id;
+        return label;
+    }
+
+    public Task DiscardWorkerSessionAsync(
+        string frameworkId, string? goalId, CancellationToken cancellationToken = default)
+    {
+        if (_workerContextFrameworkId == frameworkId
+            && (goalId is null || _workerContextGoalId == goalId))
+        {
+            _workerContextFrameworkId = null;
+            _workerContextGoalId = null;
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task InvalidateWorkerSessionAsync(
+        string frameworkId, CancellationToken cancellationToken = default)
+    {
+        // 中止時はメモリ上の文脈だけ落とす扱い（ダミーでは次回を新規文脈にする）
+        if (_workerContextFrameworkId == frameworkId)
+        {
+            _workerContextFrameworkId = null;
+            _workerContextGoalId = null;
+        }
+        return Task.CompletedTask;
+    }
+
     public Task<ExecutionResult> ExecuteAsync(
         GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
         string? feasibilityDirective, CancellationToken cancellationToken)
     {
         DistributeKnowledge(KnowledgeRole.Worker);
+        var contextLabel = TrackWorkerContext(framework, goal);
         // 実現可能性の申告の決定的再現（Issue #27）: 実行冒頭（検証フィードバック無し）に、
         // マーカー付き基準があれば作業を始めず申告だけを返す。却下の指示が付いた再実行では
         // 「（申告を退ける）」の申告は繰り返さない（判断に従って実行する）。
@@ -359,7 +409,7 @@ public sealed class DummyAgentRunner : IAgentRunner
             // 指摘を受けての再実行: 証跡を補って改善した体にする
             var improved = new ExecutionResult(
                 Succeeded: true,
-                Summary: $"（ダミー実行・改善版）検証の指摘を踏まえて『{goal.Title}』を改善し、証跡を補って再実行しました。",
+                Summary: $"（ダミー実行・改善版／{contextLabel}）検証の指摘を踏まえて『{goal.Title}』を改善し、証跡を補って再実行しました。",
                 Evidence: new[] { "dummy://no-artifact", "dummy://inventory-memo", "dummy://open-issues-list" },
                 Usage: TokenUsage.Zero,
                 Steps: DummySteps(
@@ -374,7 +424,7 @@ public sealed class DummyAgentRunner : IAgentRunner
         }
         var result = new ExecutionResult(
             Succeeded: true,
-            Summary: $"（ダミー実行）短期ゴール『{goal.Title}』を実行した体で完了扱いにしました。",
+            Summary: $"（ダミー実行／{contextLabel}）短期ゴール『{goal.Title}』を実行した体で完了扱いにしました。",
             Evidence: new[] { "dummy://no-artifact" },
             Usage: TokenUsage.Zero,
             Steps: DummySteps(

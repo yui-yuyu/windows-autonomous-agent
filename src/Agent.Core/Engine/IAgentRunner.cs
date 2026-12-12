@@ -345,13 +345,27 @@ public interface IAgentRunner
         CancellationToken cancellationToken);
 
     /// <summary>
-    /// 短期ゴールが最終的に終了したときに、そのゴールに紐づくワーカーの
-    /// 継続セッションを破棄する（完了／中止／確認応答で閉じた場合）。
-    /// 検証不合格で確認待ちの間は、やり直しに備えて破棄しない。
+    /// ワーカーの継続セッションを破棄する（Issue #29 で枠組み単位の継続へ変更）。
+    /// ワーカー文脈は短期ゴールをまたいで維持されるため、検証合格や確認応答で
+    /// ゴールが閉じても破棄しない。破棄するのは枠組みのアーカイブ時で、
+    /// その場合は goalId に null を渡して枠組みのセッション全体を破棄する。
+    /// goalId を指定した場合は、そのゴールに紐づくセッションだけを破棄する
+    /// （別のゴールの文脈は触らない）。長期ゴールの版が上がった場合は、
+    /// セッションの紐づけ（枠組み＋版）不一致として実行側で作り直される。
     /// 継続セッションを持たない実装では何もしなくてよい。
     /// </summary>
     Task DiscardWorkerSessionAsync(
-        string frameworkId, string goalId, CancellationToken cancellationToken = default)
+        string frameworkId, string? goalId, CancellationToken cancellationToken = default)
+        => Task.CompletedTask;
+
+    /// <summary>
+    /// 実行の中止時に、その枠組みのワーカーセッションをメモリ上だけ無効化する
+    /// （Issue #29）。中断されたターンは履歴が中途半端になりうるため、次回は
+    /// 最後に保存できた状態から復元し直す。保存ファイルは消さない。
+    /// 継続セッションを持たない実装では何もしなくてよい。
+    /// </summary>
+    Task InvalidateWorkerSessionAsync(
+        string frameworkId, CancellationToken cancellationToken = default)
         => Task.CompletedTask;
 
     /// <summary>

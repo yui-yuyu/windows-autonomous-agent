@@ -381,11 +381,13 @@ public sealed class GoalCycleEngine
             _supervisorCancelReason is not null && !cancellationToken.IsCancellationRequested)
         {
             var report = BuildSupervisorCancelledReport(_supervisorCancelReason);
-            if (report.ShortTermGoalId is not null && _cycleFramework is not null)
+            if (_cycleFramework is not null)
             {
-                // 中止されたゴールのワーカーセッションは破棄する
-                await _runner.DiscardWorkerSessionAsync(
-                    _cycleFramework.Id, report.ShortTermGoalId, CancellationToken.None);
+                // 中止時はワーカーセッションをメモリ上だけ無効化し、次回は最後に
+                // 保存できた状態から復元する（中断ターンの履歴を引き継がない。
+                // Issue #29。保存ファイルは消さない）
+                await _runner.InvalidateWorkerSessionAsync(
+                    _cycleFramework.Id, CancellationToken.None);
             }
             return report;
         }
@@ -703,12 +705,10 @@ public sealed class GoalCycleEngine
                             "与えられたツールの範囲で工夫して、そのまま実行してください。";
                         break;
                 }
-                if (decision != CriteriaFeasibilityDecision.Rejected)
-                {
-                    // 基準／ツール構成が変わったため、旧構成の文脈を持つワーカー
-                    // セッションは破棄し、新しい構成のフルプロンプトから実行し直す
-                    await _runner.DiscardWorkerSessionAsync(Fw.Id, goal.Id, cancellationToken);
-                }
+                // 基準修正・スキル変更でもワーカー文脈は破棄しない（Issue #29）。
+                // 判断の指示（修正後の基準・変更後のスキル）は次の実行プロンプトで
+                // 明示され、スキル変更時は実行側が履歴を保持したままエージェント
+                // （指示＋ツール）だけを作り直す
 
                 var record = new CriteriaFeasibilityRecord
                 {
@@ -787,14 +787,10 @@ public sealed class GoalCycleEngine
         goal.Status = verification.Passed ? ShortTermGoalStatus.Completed : ShortTermGoalStatus.Failed;
         goal.CompletedAt = DateTimeOffset.Now;
 
-        if (verification.Passed || feasibilityExhausted)
-        {
-            // ゴール完了: ワーカーの継続セッションは役目を終えたため破棄する。
-            // 実現可能性の往復上限で止まった場合も、基準／構成が是正された後の
-            // やり直しで旧構成の文脈を引き継がないよう破棄する。
-            // 検証不合格の場合は確認待ち（やり直しの可能性）があるため、ここでは残す
-            await _runner.DiscardWorkerSessionAsync(Fw.Id, goal.Id, cancellationToken);
-        }
+        // ワーカー文脈は短期ゴールをまたいで維持する（Issue #29）。検証合格・
+        // 実現可能性の往復上限・確認待ちのいずれでもセッションは破棄せず、
+        // 次の短期ゴール（またはやり直し）へ引き継ぐ。作り直しは長期ゴールの
+        // 版上げ（紐づけ不一致）・枠組みアーカイブ・実行中止のときだけ
 
         // リトライ上限まで不合格なら、上司役へは「質問」ではなく提案形式で出す材料を作る。
         // 生成に失敗してもエスカレーション自体は止めず、テンプレート文へフォールバックする。
@@ -1688,7 +1684,7 @@ public sealed class GoalCycleEngine
     /// 確認待ちの報告へ上司役の応答を記録し、確認待ちを解除する。
     /// やり直しの場合は次サイクルで同じ短期ゴールが再実行される。ゴール更新は変更提案を採用して長期ゴールを新版にする。
     /// </summary>
-    public async Task RespondToSupervisorAsync(SupervisorResponseKind kind, string? note = null)
+    public Task RespondToSupervisorAsync(SupervisorResponseKind kind, string? note = null)
     {
         var report = PendingAttentionReport
                      ?? throw new InvalidOperationException("確認待ちの報告がありません。");
@@ -1774,12 +1770,11 @@ public sealed class GoalCycleEngine
             _activeCycleNumber = 0;
         }
         SupervisorResponded?.Invoke(report, record);
-        if (kind != SupervisorResponseKind.Retry && report.ShortTermGoalId is not null)
-        {
-            // やり直し以外で閉じたゴールはもう再実行されないため、
-            // ワーカーの継続セッションを破棄する（やり直しの場合は引き継ぐ）
-            await _runner.DiscardWorkerSessionAsync(Fw.Id, report.ShortTermGoalId);
-        }
+        // ワーカー文脈は短期ゴールをまたいで維持するため、確認応答でゴールが
+        // 閉じてもセッションは破棄しない（Issue #29）。ゴール更新で長期ゴールの
+        // 版が上がった場合は、次回実行時に紐づけ（枠組み＋版）不一致として
+        // 作り直される
+        return Task.CompletedTask;
     }
 
 
@@ -1943,6 +1938,10 @@ public sealed class GoalCycleEngine
         RecordIntervention(target, SupervisorInterventionKind.GoalArchived,
             $"枠組み『{target.Goal.Title}』をアーカイブしました。");
         _state.LastUpdatedAt = DateTimeOffset.Now;
+        // アーカイブした枠組みのワーカー文脈は破棄する（Issue #29）。
+        // 切り替えの場合は枠組み単位の保存ファイルに残し、戻ってきたときに
+        // その枠組みの文脈から再開する（別枠組みへは混ざらない）
+        await _runner.DiscardWorkerSessionAsync(target.Id, null, cancellationToken);
         FrameworkChanged?.Invoke();
         return target;
     }

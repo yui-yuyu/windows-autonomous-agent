@@ -4,7 +4,7 @@ using Agent.Core.Models;
 namespace Agent.Core.Engine;
 
 /// <summary>
-/// 短期ゴール候補（貢献／成果物／検証基準／予算をセットで持つ）。
+/// 短期ゴール候補（狙い／期待する成果物／予算をセットで持つ）。
 /// RoadmapStepId は、この候補が前進させるロードマップステップの Id。
 /// ロードマップが無い場合やモデルが返さなかった場合は null で、
 /// エンジンが現在のステップへフォールバックする。
@@ -13,7 +13,6 @@ public sealed record ShortTermGoalProposal(
     string Title,
     string Rationale,
     string ExpectedArtifact,
-    IReadOnlyList<string> Criteria,
     int BudgetSteps,
     string? SkillName = null,
     string? RoadmapStepId = null);
@@ -82,14 +81,14 @@ public sealed record RoadmapRevisionProposal(
     IReadOnlyList<RoadmapStepRevision> Revisions);
 
 /// <summary>
-/// 実行結果。生出力は文脈に入れず、要約と証拠参照だけを返す前提。
+/// 実行結果。生出力は文脈に入れず、要約と成果物の所在だけを返す前提。
 /// Steps は Execute 中のツール呼び出しトレース（ワーカーの動き）で、エンジンが
 /// 試行記録（CycleAttempt）へ移して保存する。トレースを持たない実装では null。
-/// InfeasibleCriteria は、実行冒頭でワーカーが「与えられたツールでは満たせない」と
-/// 申告した検証基準（Issue #27）。申告がある場合、そのターンは作業ではなく申告であり、
-/// エンジンがプランナーの判断（基準修正／スキル変更／却下）を仰いでから実行し直す。
-/// 申告が効くのは実行冒頭（検証フィードバック無しの初回実行）だけであり、
-/// 検証リトライ中の基準緩和には使えない（エンジン側で弾く）。
+/// GoalInfeasibility は、実行冒頭でワーカーが「与えられたツールではゴール自体を
+/// 実現できない」と申告した内容（Issue #27、#30 で再定義）。申告がある場合、その
+/// ターンは作業ではなく申告であり、エンジンがプランナーの判断（ゴール修正／
+/// スキル変更／却下）を仰いでから実行し直す。申告が効くのは実行冒頭だけであり、
+/// 作業途中のゴール緩和には使えない（エンジン側で弾く）。
 /// </summary>
 public sealed record ExecutionResult(
     bool Succeeded,
@@ -97,51 +96,39 @@ public sealed record ExecutionResult(
     IReadOnlyList<string> Evidence,
     TokenUsage Usage,
     IReadOnlyList<AttemptStep>? Steps = null,
-    IReadOnlyList<CriteriaInfeasibilityDeclaration>? InfeasibleCriteria = null);
+    IReadOnlyList<CriteriaInfeasibilityDeclaration>? GoalInfeasibility = null);
 
 /// <summary>
-/// 実現可能性の申告に対するプランナーの判断結果（Issue #27）。
-/// RevisedCriteria は Decision が RevisedCriteria のときの修正後の検証基準一式、
-/// NewSkillName は Decision が ChangedSkill のときの変更後のスキル名
-/// （null は「スキル無し＝ファイル基本ツールのみ」への変更を表す）。
+/// ゴールの実現可能性の申告に対するプランナーの判断結果（Issue #27、#30 で再定義）。
+/// RevisedExpectedArtifact／RevisedRationale は Decision が RevisedCriteria
+/// （ゴール修正）のときの修正後の期待成果物・狙い、NewSkillName は Decision が
+/// ChangedSkill のときの変更後のスキル名（null は「スキル無し＝ファイル基本
+/// ツールのみ」への変更を表す）。
 /// </summary>
-public sealed record CriteriaFeasibilityJudgment(
+public sealed record GoalFeasibilityJudgment(
     CriteriaFeasibilityDecision Decision,
     string Reason,
     TokenUsage Usage,
-    IReadOnlyList<string>? RevisedCriteria = null,
+    string? RevisedExpectedArtifact = null,
+    string? RevisedRationale = null,
     string? NewSkillName = null);
 
 /// <summary>
-/// 自己検証の判定。実行とは別セッションで「基準と証拠だけ」から判定させる想定。
-/// 検証者は「判定だけの役」であり、合否に使うのは基準ごとの構造化判定（Items）だけ。
-/// Opinions（基準を超える改善提案＝参考意見）と Ambiguities（基準自体の曖昧さ）は
-/// 判定とは分離して保持し、報告には残すが、改善リトライの指示には Opinions を
-/// 決して含めない。Notes は Items 等から組み立てた要約文（表示・ログ・プランナー
-/// 報告用）で、構造化が無い実装（Dummy 等）では自由文の判定メモが入る。
+/// 検証者による方向確認の判定（Issue #30）。実行とは別セッションで、目的・
+/// 長期ゴール・現在のステップ・短期ゴール・作業概要・成果物の所在
+/// （とステップトレースの要約）だけから、作業が目的・範囲から外れていないかを
+/// 粗い2値で判定する。成果物の品質・細部の合否・基準充足は判定しない
+/// （品質確認は作業ステップ／スキルの中で行う）。
+/// Severity が Major（目的と無関係な作業、非ゴール違反、インジェクションの
+/// 疑い等）の場合は確認待ちへ回し、Minor の場合はプランナーへの報告に含めて
+/// 次の短期ゴールで軌道修正する。Notes は人間とプランナーが読む要約文。
 /// </summary>
-public sealed record VerificationResult(
-    bool Passed,
+public sealed record DirectionCheckResult(
+    bool OnTrack,
+    DriftSeverity Severity,
+    string DriftReason,
+    string Evidence,
     string Notes,
-    TokenUsage Usage,
-    IReadOnlyList<VerificationItem>? Items = null,
-    IReadOnlyList<string>? Opinions = null,
-    IReadOnlyList<string>? Ambiguities = null)
-{
-    /// <summary>
-    /// 改善リトライへ渡す指示を組み立てる。「満たさない／確認できない」項目の
-    /// 不足分だけから作り、参考意見は含めない。構造化判定が無い場合は Notes に倒す。
-    /// </summary>
-    public string BuildRetryFeedback() => VerificationText.BuildRetryFeedback(Items, Notes);
-}
-
-/// <summary>
-/// 改善リトライの上限まで行っても検証が不合格だった場合に、上司役へ出す
-/// 「提案形式」の材料。残る論点と推奨案を分けて持つ（確認事項の文面はエンジンが組み立てる）。
-/// </summary>
-public sealed record EscalationSummaryResult(
-    string RemainingIssues,
-    string Recommendation,
     TokenUsage Usage);
 
 /// <summary>
@@ -206,7 +193,8 @@ public sealed record KnowledgeCurationResult(
 
 /// <summary>
 /// LLM／エージェント実行の境界。次段階で Microsoft Agent Framework 実装に差し替える。
-/// 検証は実行と分離した呼び出しにし、基準の事後緩和を構造的に防ぐ。
+/// 方向確認は実行と分離した独立セッションの呼び出しにし、作業者の自己評価や
+/// 推論過程を持ち込まない。
 /// </summary>
 public interface IAgentRunner
 {
@@ -285,7 +273,7 @@ public interface IAgentRunner
         GoalFramework framework, CancellationToken cancellationToken);
 
     /// <summary>
-    /// 1サイクルの結果（短期ゴールの完了内容・証拠・検証結果・ステップ評価の要約）を
+    /// 1サイクルの結果（短期ゴールの完了内容・証拠・方向確認の結果・ステップ評価の要約）を
     /// プランナーへ「報告」として投入し、次の提案の前に文脈へ蓄積させる。
     /// プランナーが継続セッションを持つ実装（MAF）では文脈に残り、次回以降の提案・
     /// 評価が過去の結果と成果物を踏まえたものになる。継続文脈を持たない実装では
@@ -296,57 +284,49 @@ public interface IAgentRunner
 
     /// <summary>
     /// 短期ゴールを実行する（中位ループの内側）。
-    /// verificationFeedback が渡された場合は、前回の検証で不合格になった基準の
-    /// 「不足分」だけから組み立てた改善指示であり（検証者の参考意見は含まない）、
-    /// その不足分を基準の範囲内で解消するよう改善して再実行する（検証基準自体は変わらない）。
-    /// 継続セッションを持つ実装では、同じ短期ゴールの再試行（改善リトライと
-    /// 上司応答の「やり直し」）は前回の作業文脈を引き継いで再開してよい
-    /// （読み直しや再抽出の繰り返しを避けるため）。ゴールが変われば文脈は引き継がない。
+    /// feasibilityDirective が渡された場合は、ゴールの実現可能性の申告に対する
+    /// プランナーの判断（却下の理由、修正後のゴール、変更後のスキルなど）を
+    /// ワーカーへ伝える文面であり、プロンプトへそのまま載せる。
+    /// 継続セッションを持つ実装では、同じ短期ゴールの再実行（上司応答の
+    /// 「やり直し」や申告への判断後の実行）でも、次の短期ゴールでも、前回までの
+    /// 作業文脈を引き継いで再開してよい（読み直しや再抽出の繰り返しを避けるため）。
     /// </summary>
     Task<ExecutionResult> ExecuteAsync(
-        GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
+        GoalFramework framework, ShortTermGoal goal, string? feasibilityDirective,
         CancellationToken cancellationToken);
 
     /// <summary>
-    /// 実現可能性の申告が却下された後の再実行など、実行冒頭に添える指示つきで実行する
-    /// （Issue #27）。feasibilityDirective は、申告へのプランナーの判断（却下の理由など）を
-    /// ワーカーへ伝える文面。既定実装は指示を無視して通常の実行へ倒すため、
-    /// 指示を文脈へ載せたい実装だけが上書きする。
+    /// ワーカーの実現可能性の申告（与えられたツールではゴール自体を実現できない）
+    /// について、プランナーが判断する（Issue #27、#30 で再定義）。判断は
+    /// 「ゴールを修正する／スキル（ツール）を追加・変更する／申告を退けてそのまま
+    /// 実行させる」のいずれか。自己申告を鵜呑みにせず、ゴールが本当にツールで
+    /// 実現できないのか、作業の工夫で実現できるのかを見分ける。ゴール修正は
+    /// 作業開始前の是正であり、目的やロードマップステップの完了条件そのものを
+    /// 緩めるものではない。既定実装は申告を退ける（安全側）。
     /// </summary>
-    Task<ExecutionResult> ExecuteAsync(
-        GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
-        string? feasibilityDirective, CancellationToken cancellationToken)
-        => ExecuteAsync(framework, goal, verificationFeedback, cancellationToken);
-
-    /// <summary>
-    /// ワーカーの実現可能性の申告（与えられたツールでは満たせない検証基準）について、
-    /// プランナーが判断する（Issue #27）。判断は「基準を修正する／スキル（ツール）を
-    /// 追加・変更する／申告を退けてそのまま実行させる」のいずれか。自己申告を
-    /// 鵜呑みにせず、基準が本当にツールで実現できないのか、作業の工夫で満たせるのかを
-    /// 見分ける。基準修正は作業開始前の是正であり、目的やロードマップステップの
-    /// 完了条件そのものを緩めるものではない。既定実装は申告を退ける（安全側）。
-    /// </summary>
-    Task<CriteriaFeasibilityJudgment> JudgeCriteriaFeasibilityAsync(
+    Task<GoalFeasibilityJudgment> JudgeGoalFeasibilityAsync(
         GoalFramework framework, ShortTermGoal goal,
         IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken)
-        => Task.FromResult(new CriteriaFeasibilityJudgment(
+        => Task.FromResult(new GoalFeasibilityJudgment(
             CriteriaFeasibilityDecision.Rejected,
             "この実装では実現可能性の判断を行わないため、申告を退けてそのまま実行させます。",
             TokenUsage.Zero));
 
     /// <summary>
-    /// 実行前に固定された検証基準と証拠で合否を判定する。枠組みの目的も文脈として
-    /// 渡し、成果物が目的から大きくずれていないかの判定材料にする（合否の物差しは
-    /// 基準のまま）。
+    /// ワーカーが短期ゴールを終えた後に、検証者が方向確認を行う（Issue #30）。
+    /// 見るのは目的・長期ゴール・現在のステップ・短期ゴール・作業概要・成果物の
+    /// 所在（とステップトレースの要約）で、判定は「軌道上／逸脱（理由と根拠）」の
+    /// 粗い2値。成果物の品質・細部の合否は判定しない。共有ナレッジは環境系のみを
+    /// 渡し、ワーカーの自己評価・推論過程は渡さない。
     /// </summary>
-    Task<VerificationResult> VerifyAsync(
+    Task<DirectionCheckResult> CheckDirectionAsync(
         GoalFramework framework, ShortTermGoal goal, ExecutionResult result,
         CancellationToken cancellationToken);
 
     /// <summary>
     /// ワーカーの継続セッションを破棄する（Issue #29 で枠組み単位の継続へ変更）。
-    /// ワーカー文脈は短期ゴールをまたいで維持されるため、検証合格や確認応答で
+    /// ワーカー文脈は短期ゴールをまたいで維持されるため、方向確認や確認応答で
     /// ゴールが閉じても破棄しない。破棄するのは枠組みのアーカイブ時で、
     /// その場合は goalId に null を渡して枠組みのセッション全体を破棄する。
     /// goalId を指定した場合は、そのゴールに紐づくセッションだけを破棄する
@@ -367,14 +347,6 @@ public interface IAgentRunner
     Task InvalidateWorkerSessionAsync(
         string frameworkId, CancellationToken cancellationToken = default)
         => Task.CompletedTask;
-
-    /// <summary>
-    /// 改善リトライ上限まで不合格だった場合に、試行履歴から「残る論点」と「推奨案」を作る。
-    /// 上司役への確認は質問形式ではなく、この提案形式で出す。
-    /// </summary>
-    Task<EscalationSummaryResult> SummarizeEscalationAsync(
-        GoalFramework framework, ShortTermGoal goal, IReadOnlyList<CycleAttempt> attempts,
-        CancellationToken cancellationToken);
 
     /// <summary>
     /// 窓口エージェント（Phase C）と1ターン会話する。呼び出し側（FrontDeskService）が

@@ -1,8 +1,8 @@
 namespace Agent.Core.Models;
 
 /// <summary>
-/// 1回の「実行→自己検証」の試行記録。検証不合格時に指摘をフィードバックして
-/// 改善・再実行するループ（検証フィードバックループ）の履歴として、サイクル報告に残す。
+/// 1回の「実行→方向確認」の試行記録。現行は1サイクル1試行で、サイクル報告に残す。
+/// 旧形式（検証不合格→改善リトライ）の報告では複数試行と検証結果が残っている。
 /// 旧 state.json には存在しないため、その場合は報告の Attempts が空になる。
 /// </summary>
 public sealed class CycleAttempt
@@ -13,7 +13,9 @@ public sealed class CycleAttempt
     public string ExecutionSummary { get; set; } = string.Empty;
     /// <summary>この試行で提示された証拠。</summary>
     public List<string> Evidence { get; set; } = new();
-    /// <summary>この試行の自己検証が合格したか。</summary>
+    /// <summary>この試行の方向確認の記録（Issue #30）。旧 state.json では null。</summary>
+    public DirectionCheckRecord? DirectionCheck { get; set; }
+    /// <summary>旧形式の自己検証の合否。新規試行では使わない。</summary>
     public bool VerificationPassed { get; set; }
     /// <summary>この試行の検証の判定メモ（不合格時は次の試行へのフィードバックになる）。</summary>
     public string VerificationNotes { get; set; } = string.Empty;
@@ -37,7 +39,7 @@ public sealed class CycleAttempt
     /// </summary>
     public List<AttemptStep> Steps { get; set; } = new();
 
-    /// <summary>この試行で消費したトークン（入力）。Execute／Verify の合計。</summary>
+    /// <summary>この試行で消費したトークン（入力）。実行／方向確認の合計。</summary>
     public long InputTokens { get; set; }
     /// <summary>この試行で消費したトークン（出力）。</summary>
     public long OutputTokens { get; set; }

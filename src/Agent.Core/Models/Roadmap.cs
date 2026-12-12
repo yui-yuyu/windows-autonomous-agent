@@ -14,7 +14,7 @@ public enum RoadmapStepStatus
 /// <summary>
 /// ロードマップの1ステップ。長期ゴールを達成可能な大きさに分解した単位で、
 /// 短期ゴールはこのステップに紐づけて切り出す。完了条件は成果物や記録から
-/// 後から確認できる形で書く（検証基準と同じ流儀）。
+/// 後から確認できる形で書く。
 /// </summary>
 public sealed class RoadmapStep
 {

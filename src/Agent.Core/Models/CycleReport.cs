@@ -2,7 +2,7 @@ namespace Agent.Core.Models;
 
 /// <summary>
 /// サイクル報告（短期ゴール完了ごとに1枚）。
-/// 完了内容／自己検証の証拠／長期ゴールへの進捗／次の短期ゴール案／（あれば）長期ゴール変更提案。
+/// 完了内容／方向確認と証拠／長期ゴールへの進捗／次の短期ゴール案／（あれば）長期ゴール変更提案。
 /// </summary>
 public sealed class CycleReport
 {
@@ -15,10 +15,17 @@ public sealed class CycleReport
     public ShortTermGoalStatus Outcome { get; set; }
     /// <summary>完了内容。</summary>
     public string CompletedSummary { get; set; } = string.Empty;
-    /// <summary>自己検証の証拠。</summary>
+    /// <summary>成果物の所在・証拠。</summary>
     public List<string> VerificationEvidence { get; set; } = new();
+    /// <summary>
+    /// 検証者による方向確認の記録（Issue #30）。軌道上／軽微な逸脱／重大な逸脱。
+    /// この記録より前に保存された旧 state.json の報告では null で、その場合は
+    /// 旧形式の検証結果（VerificationPassed 等）を表示する。
+    /// </summary>
+    public DirectionCheckRecord? DirectionCheck { get; set; }
+    /// <summary>旧形式（検証基準による合否判定）の合格フラグ。新規報告では使わない。</summary>
     public bool VerificationPassed { get; set; }
-    /// <summary>自己検証の判定メモ（最終試行のもの）。旧 state.json では空。</summary>
+    /// <summary>旧形式の自己検証の判定メモ。新規報告では使わない。</summary>
     public string VerificationNotes { get; set; } = string.Empty;
     /// <summary>
     /// 自己検証の基準ごとの構造化判定（最終試行のもの）。検証の見直しより前に保存された
@@ -33,12 +40,12 @@ public sealed class CycleReport
     /// <summary>基準自体の曖昧さの指摘（最終試行のもの。判定とは分けて記録する）。</summary>
     public List<string> VerificationAmbiguities { get; set; } = new();
     /// <summary>
-    /// 試行履歴（実行→検証の各試行）。検証フィードバックループで再実行した場合に複数件になる。
+    /// 試行履歴（実行→方向確認）。現行は1サイクル1試行で、旧形式の報告では複数件ありうる。
     /// 旧 state.json では空。
     /// </summary>
     public List<CycleAttempt> Attempts { get; set; } = new();
     /// <summary>
-    /// 検証基準の実現可能性の申告→プランナー判断の記録（Issue #27）。
+    /// ゴールの実現可能性の申告→プランナー判断の記録（Issue #27、#30 で再定義）。
     /// 申告が無かったサイクルや、この記録より前に保存された旧 state.json では空。
     /// </summary>
     public List<CriteriaFeasibilityRecord> CriteriaFeasibilityRecords { get; set; } = new();
@@ -81,7 +88,7 @@ public sealed class CycleReport
     /// <summary>自己完結で閉じた場合に「相談しなかった理由」を1行残す。</summary>
     public string? NoEscalationReason { get; set; }
 
-    /// <summary>このサイクルで消費したトークン（入力）。Propose／Execute／Verify の合計。</summary>
+    /// <summary>このサイクルで消費したトークン（入力）。提案／実行／方向確認等の合計。</summary>
     public long InputTokens { get; set; }
     /// <summary>このサイクルで消費したトークン（出力）。</summary>
     public long OutputTokens { get; set; }

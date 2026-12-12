@@ -74,8 +74,7 @@ public partial class MainWindow : System.Windows.Window
         }
         _runnerName = runner is MafAgentRunner ? "MAF（Azure OpenAI）" : "ダミー";
         _engine = new GoalCycleEngine(
-            runner, _state, _settings.ResolvedMaxVerificationRetries,
-            _settings.ResolvedMaxFeasibilityRounds);
+            runner, _state, _settings.ResolvedMaxFeasibilityRounds);
         // 窓口の枠組みツール（Phase C）: 状態への作用はブリッジ経由でエンジン／
         // 状態ストアを通す。ランナーへ作用先として設定し、窓口セッションの
         // 関数ツール（MAF）／ダミーのツール相当経路から使えるようにする
@@ -384,13 +383,13 @@ public partial class MainWindow : System.Windows.Window
         return $"#{report.CycleNumber} {mark} {report.ShortTermGoalTitle} - {report.CompletedSummary}{tokens}";
     }
 
-    /// <summary>選択した報告の詳細テキスト（完了内容・検証と証拠・進捗・次案・変更提案・応答履歴・上司の介入）。</summary>
+    /// <summary>選択した報告の詳細テキスト（完了内容・方向確認と証拠・進捗・次案・変更提案・応答履歴・上司の介入）。</summary>
     private string FormatReportDetail(CycleReport report)
     {
         var lines = new List<string>
         {
             $"サイクル #{report.CycleNumber}（{report.StartedAt:yyyy/MM/dd HH:mm:ss} 〜 {report.FinishedAt:HH:mm:ss}）",
-            $"結果: {report.Outcome} / 自己検証: {(report.VerificationPassed ? "合格" : "不合格")}",
+            $"結果: {report.Outcome} / {ReportDirectionLabel(report)}",
             "",
             "■ 短期ゴール",
             report.ShortTermGoalTitle,
@@ -398,29 +397,33 @@ public partial class MainWindow : System.Windows.Window
             "■ 完了内容",
             report.CompletedSummary,
             "",
-            "■ 自己検証",
+            report.DirectionCheck is not null ? "■ 方向確認" : "■ 自己検証（旧形式）",
         };
-        lines.AddRange(FormatVerificationLines(
-            report.VerificationItems, report.VerificationOpinions,
-            report.VerificationAmbiguities, report.VerificationNotes));
-        lines.Add("証拠:");
+        lines.AddRange(report.DirectionCheck is not null
+            ? FormatDirectionLines(report.DirectionCheck)
+            : FormatVerificationLines(
+                report.VerificationItems, report.VerificationOpinions,
+                report.VerificationAmbiguities, report.VerificationNotes));
+        lines.Add("証拠（成果物の所在）:");
         lines.AddRange(report.VerificationEvidence.Select(e => $"- {e}"));
         if (report.CriteriaFeasibilityRecords.Count > 0)
         {
             lines.Add("");
-            lines.Add("■ 基準の実現可能性（申告と判断）");
+            lines.Add("■ ゴールの実現可能性（申告と判断）");
             lines.AddRange(report.CriteriaFeasibilityRecords.SelectMany(FormatFeasibilityLines));
         }
         if (report.Attempts.Count > 1)
         {
             lines.Add("");
-            lines.Add($"■ 試行履歴（改善リトライ {report.Attempts.Count - 1} 回）");
+            lines.Add($"■ 試行履歴（{report.Attempts.Count} 回）");
             foreach (var attempt in report.Attempts)
             {
-                lines.Add($"- {attempt.AttemptNumber}回目: {(attempt.VerificationPassed ? "合格" : "不合格")}");
-                lines.AddRange(FormatVerificationLines(
-                    attempt.VerificationItems, attempt.VerificationOpinions,
-                    attempt.VerificationAmbiguities, attempt.VerificationNotes, "  "));
+                lines.Add($"- {attempt.AttemptNumber}回目: {AttemptDirectionLabel(attempt)}");
+                lines.AddRange(attempt.DirectionCheck is not null
+                    ? FormatDirectionLines(attempt.DirectionCheck, "  ")
+                    : FormatVerificationLines(
+                        attempt.VerificationItems, attempt.VerificationOpinions,
+                        attempt.VerificationAmbiguities, attempt.VerificationNotes, "  "));
                 lines.AddRange(attempt.Steps.Select(s => $"  {FormatStepLine(s)}"));
             }
         }
@@ -551,7 +554,44 @@ public partial class MainWindow : System.Windows.Window
         _ => kind.ToString(),
     };
 
-    /// <summary>報告詳細向けのステップ1行表示。</summary>
+    /// <summary>
+    /// 報告の方向確認ラベル（Issue #30）。方向確認の記録が無い旧報告は、
+    /// 旧形式の検証合否で表示する。
+    /// </summary>
+    private static string ReportDirectionLabel(CycleReport report) =>
+        report.DirectionCheck is not null
+            ? $"方向確認: {DirectionText.Label(report.DirectionCheck)}"
+            : $"自己検証（旧形式）: {(report.VerificationPassed ? "合格" : "不合格")}";
+
+    /// <summary>試行の方向確認ラベル。旧試行は旧形式の検証合否で表示する。</summary>
+    private static string AttemptDirectionLabel(CycleAttempt attempt) =>
+        attempt.DirectionCheck is not null
+            ? $"方向確認: {DirectionText.Label(attempt.DirectionCheck)}"
+            : $"検証（旧形式）: {(attempt.VerificationPassed ? "合格" : "不合格")}";
+
+    /// <summary>方向確認の記録を、報告詳細とゴールツリーで読める形に整形する（Issue #30）。</summary>
+    private static List<string> FormatDirectionLines(
+        DirectionCheckRecord record, string indent = "")
+    {
+        var lines = new List<string>
+        {
+            $"{indent}- {DirectionText.Label(record)}（{record.CheckedAt:yyyy/MM/dd HH:mm:ss}）",
+        };
+        if (!record.OnTrack && !string.IsNullOrWhiteSpace(record.DriftReason))
+        {
+            lines.Add($"{indent}  逸脱の理由: {record.DriftReason}");
+        }
+        if (!string.IsNullOrWhiteSpace(record.Evidence))
+        {
+            lines.Add($"{indent}  判定の根拠: {record.Evidence}");
+        }
+        if (!string.IsNullOrWhiteSpace(record.Notes))
+        {
+            lines.Add($"{indent}  {record.Notes}");
+        }
+        return lines;
+    }
+
     /// <summary>
     /// 検証結果を基準単位で読める形に整形する。構造化判定がある場合は、基準ごとの
     /// 判定・根拠・不足分を並べ、参考意見と基準の曖昧さは「判定には使わない」ことを
@@ -599,7 +639,8 @@ public partial class MainWindow : System.Windows.Window
 
     /// <summary>
     /// 実現可能性の申告→判断1回分を、報告詳細とゴールツリーで読める形に整形する
-    /// （Issue #27）。基準が修正された場合は修正前後の基準を並べる。
+    /// （Issue #27、#30 で再定義）。ゴールが修正された場合は修正前後の期待成果物を並べる
+    /// （旧形式の記録では検証基準一式が入っている）。
     /// </summary>
     private static List<string> FormatFeasibilityLines(CriteriaFeasibilityRecord record)
     {
@@ -609,12 +650,12 @@ public partial class MainWindow : System.Windows.Window
             $"（{record.DecisionReason}）",
         };
         lines.AddRange(record.Declarations.Select(d =>
-            $"  申告: 基準「{d.Criterion}」: {d.Reason}"));
+            $"  申告: 「{d.Criterion}」: {d.Reason}"));
         if (record.Decision == CriteriaFeasibilityDecision.RevisedCriteria)
         {
-            lines.Add("  修正前の基準:");
+            lines.Add("  修正前の期待成果物:");
             lines.AddRange(record.CriteriaBefore.Select(c => $"  - {c}"));
-            lines.Add("  修正後の基準:");
+            lines.Add("  修正後の期待成果物:");
             lines.AddRange(record.CriteriaAfter.Select(c => $"  - {c}"));
         }
         if (record.Decision == CriteriaFeasibilityDecision.ChangedSkill)
@@ -931,9 +972,7 @@ public partial class MainWindow : System.Windows.Window
             linkedStep is not null
                 ? $"紐づくロードマップステップ: ステップ{linkedStep.Order}『{linkedStep.Title}』（{linkedStep.Status}）"
                 : "紐づくロードマップステップ: （なし）",
-            "検証基準（実行前に固定）:",
         };
-        lines.AddRange(goal.Criteria.Select(c => $"- {c}"));
         if (!string.IsNullOrWhiteSpace(goal.ResultSummary))
         {
             lines.Add($"実行結果: {goal.ResultSummary}");
@@ -951,17 +990,25 @@ public partial class MainWindow : System.Windows.Window
         var tagLines = new List<string>
         {
             $"サイクル #{report.CycleNumber}（{report.StartedAt:yyyy/MM/dd HH:mm:ss} 〜 {report.FinishedAt:HH:mm:ss}）",
-            $"結果: {report.Outcome}／自己検証: {(report.VerificationPassed ? "合格" : "不合格")}",
+            $"結果: {report.Outcome}／{ReportDirectionLabel(report)}",
             $"完了内容: {report.CompletedSummary}",
-            $"検証メモ: {report.VerificationNotes}",
             $"試行回数: {report.Attempts.Count}",
         };
-        if (report.VerificationItems.Count > 0)
+        if (report.DirectionCheck is not null)
         {
-            tagLines.Add("検証（基準ごと）:");
-            tagLines.AddRange(FormatVerificationLines(
-                report.VerificationItems, report.VerificationOpinions,
-                report.VerificationAmbiguities, string.Empty));
+            tagLines.Add("方向確認:");
+            tagLines.AddRange(FormatDirectionLines(report.DirectionCheck));
+        }
+        else
+        {
+            tagLines.Add($"検証メモ（旧形式）: {report.VerificationNotes}");
+            if (report.VerificationItems.Count > 0)
+            {
+                tagLines.Add("検証（基準ごと、旧形式）:");
+                tagLines.AddRange(FormatVerificationLines(
+                    report.VerificationItems, report.VerificationOpinions,
+                    report.VerificationAmbiguities, string.Empty));
+            }
         }
         if (report.RoadmapStepTitle is not null)
         {
@@ -977,7 +1024,7 @@ public partial class MainWindow : System.Windows.Window
         }
         var node = new System.Windows.Controls.TreeViewItem
         {
-            Header = $"サイクル #{report.CycleNumber}（{report.Outcome}／検証 {(report.VerificationPassed ? "合格" : "不合格")}）",
+            Header = $"サイクル #{report.CycleNumber}（{report.Outcome}／{ReportDirectionLabel(report)}）",
             Tag = string.Join(Environment.NewLine, tagLines),
         };
         // フェーズ記録がある報告は、フェーズノードを時系列で並べ、実行フェーズの
@@ -1002,13 +1049,13 @@ public partial class MainWindow : System.Windows.Window
         {
             node.Items.Add(BuildAttemptNode(attempt));
         }
-        // 基準の実現可能性の申告と判断（Issue #27）。フェーズノードにも出るが、
-        // 修正前後の基準まで見えるよう専用ノードもぶら下げる
+        // ゴールの実現可能性の申告と判断（Issue #27、#30 で再定義）。フェーズノードにも
+        // 出るが、修正前後の期待成果物まで見えるよう専用ノードもぶら下げる
         foreach (var record in report.CriteriaFeasibilityRecords)
         {
             node.Items.Add(new System.Windows.Controls.TreeViewItem
             {
-                Header = $"基準の実現可能性 {record.Round}回目: " +
+                Header = $"ゴールの実現可能性 {record.Round}回目: " +
                          GoalCycleEngine.FeasibilityDecisionLabel(record.Decision),
                 Tag = string.Join(Environment.NewLine, FormatFeasibilityLines(record)),
             });
@@ -1078,24 +1125,32 @@ public partial class MainWindow : System.Windows.Window
     {
         var lines = new List<string>
         {
-            $"試行 {attempt.AttemptNumber}（{(attempt.VerificationPassed ? "合格" : "不合格")}）",
+            $"試行 {attempt.AttemptNumber}（{AttemptDirectionLabel(attempt)}）",
             $"実行概要: {attempt.ExecutionSummary}",
-            $"検証メモ: {attempt.VerificationNotes}",
         };
-        if (attempt.VerificationItems.Count > 0)
+        if (attempt.DirectionCheck is not null)
         {
-            lines.Add("検証（基準ごと）:");
-            lines.AddRange(FormatVerificationLines(
-                attempt.VerificationItems, attempt.VerificationOpinions,
-                attempt.VerificationAmbiguities, string.Empty));
+            lines.Add("方向確認:");
+            lines.AddRange(FormatDirectionLines(attempt.DirectionCheck));
         }
-        lines.Add("証拠:");
+        else
+        {
+            lines.Add($"検証メモ（旧形式）: {attempt.VerificationNotes}");
+            if (attempt.VerificationItems.Count > 0)
+            {
+                lines.Add("検証（基準ごと、旧形式）:");
+                lines.AddRange(FormatVerificationLines(
+                    attempt.VerificationItems, attempt.VerificationOpinions,
+                    attempt.VerificationAmbiguities, string.Empty));
+            }
+        }
+        lines.Add("証拠（成果物の所在）:");
         lines.AddRange(attempt.Evidence.Select(e => $"- {e}"));
         lines.Add($"ステップ数: {attempt.Steps.Count}");
         lines.Add($"トークン: 入力 {attempt.InputTokens:N0} / 出力 {attempt.OutputTokens:N0} / 合計 {attempt.TotalTokens:N0}");
         var node = new System.Windows.Controls.TreeViewItem
         {
-            Header = $"試行 {attempt.AttemptNumber}（{(attempt.VerificationPassed ? "合格" : "不合格")}／ステップ {attempt.Steps.Count} 件）",
+            Header = $"試行 {attempt.AttemptNumber}（{AttemptDirectionLabel(attempt)}／ステップ {attempt.Steps.Count} 件）",
             Tag = string.Join(Environment.NewLine, lines),
         };
         foreach (var step in attempt.Steps)
@@ -1695,7 +1750,7 @@ public partial class MainWindow : System.Windows.Window
         CyclePhase.Assessing => "現状把握",
         CyclePhase.Proposing => "短期ゴール提案",
         CyclePhase.Executing => "実行",
-        CyclePhase.Verifying => "自己検証",
+        CyclePhase.DirectionChecking => "方向確認",
         CyclePhase.Updating => "振り返り",
         CyclePhase.Completed => "完了",
         CyclePhase.Escalated => "エスカレーション",

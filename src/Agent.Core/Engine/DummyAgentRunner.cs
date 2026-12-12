@@ -7,16 +7,19 @@ namespace Agent.Core.Engine;
 /// 骨格用のダミー実装。MAF／Azure 接続前の配線確認に使う。
 /// 決定的な再現ルール:
 /// - 3の倍数のサイクルでは長期ゴール変更提案を出し、確認型報告（確認待ち）を再現する。
-/// - 最初のサイクルの短期ゴールは「検証フィードバックループ」の再現用に、初回の検証で
-///   証跡不足を指摘して不合格になり、指摘を受けて再実行すると合格する。
 /// - ロードマップは固定の3ステップを返し、評価は「そのサイクルの短期ゴールが紐づく
-///   ステップを、検証合格なら完了にする」規則で進める。そのため素直に回すと
-///   4サイクル目（3サイクル目の確認待ちへ承認で応答した後）に長期ゴール達成まで届く。
-/// - 検証基準の実現可能性（Issue #27）: 基準の文面にマーカーがある場合に決定的に再現する。
-///   「（ツールで実現不可能）」を含む基準は実行冒頭に申告され、プランナー判断で
-///   実現可能な基準へ修正されて合格まで進む。「（申告を退ける）」を含む基準は申告が
-///   却下され、そのまま実行して合格する。「（往復上限）」を含む基準は修正後もマーカーが
-///   残るため申告が繰り返され、往復上限で確認待ちになる。
+///   ステップを、方向確認が軌道上なら完了、軽微な逸脱なら進行中のままにする」規則で
+///   進める。そのため素直に回すと4サイクル目（3サイクル目の確認待ちへ承認で応答した後）に
+///   長期ゴール達成まで届く。
+/// - 方向確認（Issue #30）: 短期ゴールのタイトル／期待成果物に「（重大な逸脱）」が
+///   あれば重大な逸脱（確認待ち）、「（逸脱）」があれば軽微な逸脱（プランナー報告で
+///   軌道修正）として決定的に再現する。それ以外は軌道上。
+/// - ゴールの実現可能性（Issue #27、#30 で再定義）: 短期ゴールのタイトル／期待成果物に
+///   マーカーがある場合に決定的に再現する。「（ツールで実現不可能）」は実行冒頭に
+///   申告され、プランナー判断で実現可能なゴールへ修正されて完了まで進む。
+///   「（申告を退ける）」は申告が却下され、そのまま実行して完了する。
+///   「（往復上限）」は修正後もマーカーが残るため申告が繰り返され、往復上限で
+///   確認待ちになる。
 /// - 共有ナレッジ（Issue #25）: KnowledgeStore が渡された場合、各役割の呼び出しで
 ///   配布タグに合う分類の配布イベントを発火する（検証者は環境系のみ。フェーズ記録と
 ///   画面の可視化の配線確認用）。窓口キーワード「ナレッジ追記: 分類 | 内容」で追記、
@@ -28,10 +31,6 @@ namespace Agent.Core.Engine;
 /// </summary>
 public sealed class DummyAgentRunner : IAgentRunner
 {
-    private readonly HashSet<string> _proposedFrameworkIds = new();
-    private readonly Dictionary<string, string> _feedbackDemoGoalTitles = new();
-    private readonly HashSet<string> _feedbackDemoArmedFrameworkIds = new();
-    private readonly Dictionary<string, int> _executionCounts = new();
     private readonly KnowledgeStore? _knowledge;
     private readonly Dictionary<KnowledgeRole, string> _knowledgeHashes = new();
     // ワーカー文脈の継続状態（Issue #29 の配線確認用）
@@ -234,26 +233,28 @@ public sealed class DummyAgentRunner : IAgentRunner
                 Array.Empty<RoadmapStepEvaluation>(), false,
                 "（ダミー評価）ロードマップが無いため評価しません。", TokenUsage.Zero));
         }
-        // 決定的規則: このサイクルの短期ゴールが紐づくステップは、検証合格なら完了、
-        // 不合格なら進行中のままにする。他のステップは据え置き。
+        // 決定的規則: このサイクルの短期ゴールが紐づくステップは、方向確認が軌道上なら
+        // 完了、軽微な逸脱なら進行中のまま（次の短期ゴールで軌道修正）にする。
+        // 他のステップは据え置き。
         var evaluations = new List<RoadmapStepEvaluation>();
         var linkedGoal = report.ShortTermGoalId is not null
             ? framework.ShortTermGoals.FirstOrDefault(g => g.Id == report.ShortTermGoalId)
             : null;
+        var onTrack = report.DirectionCheck?.OnTrack ?? report.Outcome == ShortTermGoalStatus.Completed;
         if (linkedGoal?.RoadmapStepId is { } stepId
             && roadmap.Steps.FirstOrDefault(s => s.Id == stepId) is { } step)
         {
-            evaluations.Add(report.VerificationPassed
+            evaluations.Add(onTrack
                 ? new RoadmapStepEvaluation(step.Id, RoadmapStepStatus.Completed,
-                    "（ダミー評価）紐づく短期ゴールが検証合格のため完了と判定。")
+                    "（ダミー評価）紐づく短期ゴールが方向確認で軌道上のため完了と判定。")
                 : new RoadmapStepEvaluation(step.Id, RoadmapStepStatus.InProgress,
-                    "（ダミー評価）紐づく短期ゴールが検証不合格のため完了にしない。"));
+                    "（ダミー評価）方向確認で逸脱が検知されたため、完了にせず軌道修正を待つ。"));
         }
         // 達成判定は、今回の評価を反映した後の状態で見る（エンジン側でも全ステップ完了を要求する）
         var completedAfter = roadmap.Steps.Count(s =>
             s.Status == RoadmapStepStatus.Completed
             || evaluations.Any(e => e.StepId == s.Id && e.Status == RoadmapStepStatus.Completed));
-        var achieved = report.VerificationPassed
+        var achieved = onTrack
                        && roadmap.Steps.Count > 0
                        && completedAfter == roadmap.Steps.Count;
         var notes = $"（ダミー評価）ステップ {completedAfter}/{roadmap.Steps.Count} 完了" +
@@ -277,26 +278,16 @@ public sealed class DummyAgentRunner : IAgentRunner
                 Title: $"現状棚卸し: {goalTitle}",
                 Rationale: "長期ゴールの現在地を把握し、次の作業の前提を固める",
                 ExpectedArtifact: "現状メモ（Markdown）",
-                Criteria: new[] { "棚卸しメモが作成されている", "未解決事項が列挙されている" },
                 BudgetSteps: 10,
                 RoadmapStepId: StepIdAt(0)),
             new ShortTermGoalProposal(
                 Title: "対象フォルダの文書抽出と要約レポート作成",
                 Rationale: "最初のスキル doc-summary の実地確認",
                 ExpectedArtifact: "要約レポート（Markdown）",
-                Criteria: new[] { "棚卸し件数 = 要約件数 + スキップ件数" },
                 BudgetSteps: 20,
                 SkillName: "doc-summary",
                 RoadmapStepId: StepIdAt(1)),
         };
-        if (_proposedFrameworkIds.Add(framework.Id))
-        {
-            // 検証フィードバックループの再現対象は、その枠組みの最初のサイクルで
-            // 選ばれる短期ゴール。同じタイトルのゴールが次サイクル以降も提案される
-            // ため、再現は枠組みごとに初回の一度きりにする。
-            _feedbackDemoGoalTitles[framework.Id] = proposals[0].Title;
-            _feedbackDemoArmedFrameworkIds.Add(framework.Id);
-        }
         // ダミーは API を呼ばないためトークン消費は 0
         // 決定的ルール: 3の倍数のサイクルでは長期ゴール変更提案を出し、確認型報告（確認待ち）を再現する。
         // それ以外のサイクルは通常報告として止まらず流れる。
@@ -322,11 +313,6 @@ public sealed class DummyAgentRunner : IAgentRunner
         // ダミーは継続文脈を持たないため、報告の投入は行わない（決定的な再現を保つ）
         return Task.FromResult(TokenUsage.Zero);
     }
-
-    public Task<ExecutionResult> ExecuteAsync(
-        GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
-        CancellationToken cancellationToken)
-        => ExecuteAsync(framework, goal, verificationFeedback, null, cancellationToken);
 
     /// <summary>
     /// ワーカー文脈の継続状態を判定して記録し、表示用ラベルを返す（Issue #29）。
@@ -371,61 +357,43 @@ public sealed class DummyAgentRunner : IAgentRunner
     }
 
     public Task<ExecutionResult> ExecuteAsync(
-        GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
-        string? feasibilityDirective, CancellationToken cancellationToken)
+        GoalFramework framework, ShortTermGoal goal, string? feasibilityDirective,
+        CancellationToken cancellationToken)
     {
         DistributeKnowledge(KnowledgeRole.Worker);
         var contextLabel = TrackWorkerContext(framework, goal);
-        // 実現可能性の申告の決定的再現（Issue #27）: 実行冒頭（検証フィードバック無し）に、
-        // マーカー付き基準があれば作業を始めず申告だけを返す。却下の指示が付いた再実行では
-        // 「（申告を退ける）」の申告は繰り返さない（判断に従って実行する）。
-        // 「（往復上限）」は指示が付いても申告し続け、往復上限の再現にする。
-        if (verificationFeedback is null)
+        // ゴールの実現可能性の申告の決定的再現（Issue #27、#30 で再定義）:
+        // 実行冒頭に、タイトル／期待成果物へマーカー付きのゴールがあれば作業を
+        // 始めず申告だけを返す。却下の指示が付いた再実行では「（申告を退ける）」の
+        // 申告は繰り返さない（判断に従って実行する）。「（往復上限）」は指示が
+        // 付いても申告し続け、往復上限の再現にする。
+        var markerText = goal.Title + "／" + goal.ExpectedArtifact;
+        var declares = markerText.Contains("（往復上限）")
+                       || feasibilityDirective is null
+                       && (markerText.Contains("（ツールで実現不可能）")
+                           || markerText.Contains("（申告を退ける）"));
+        if (declares)
         {
-            var declarations = goal.Criteria
-                .Where(c => c.Contains("（往復上限）")
-                            || feasibilityDirective is null
-                            && (c.Contains("（ツールで実現不可能）") || c.Contains("（申告を退ける）")))
-                .Select(c => new CriteriaInfeasibilityDeclaration
+            var declarations = new List<CriteriaInfeasibilityDeclaration>
+            {
+                new()
                 {
-                    Criterion = c,
-                    Reason = "（ダミー申告）与えられたツールではこの基準の証拠を作れません。",
-                })
-                .ToList();
-            if (declarations.Count > 0)
-            {
-                return Task.FromResult(new ExecutionResult(
-                    Succeeded: false,
-                    Summary: "（ダミー実行）検証基準の実現可能性を申告しました（作業は未開始）。",
-                    Evidence: Array.Empty<string>(),
-                    Usage: TokenUsage.Zero,
-                    Steps: Array.Empty<AttemptStep>(),
-                    InfeasibleCriteria: declarations));
-            }
-        }
-        _executionCounts[goal.Id] = _executionCounts.GetValueOrDefault(goal.Id) + 1;
-        if (verificationFeedback is not null)
-        {
-            // 指摘を受けての再実行: 証跡を補って改善した体にする
-            var improved = new ExecutionResult(
-                Succeeded: true,
-                Summary: $"（ダミー実行・改善版／{contextLabel}）検証の指摘を踏まえて『{goal.Title}』を改善し、証跡を補って再実行しました。",
-                Evidence: new[] { "dummy://no-artifact", "dummy://inventory-memo", "dummy://open-issues-list" },
+                    Criterion = goal.ExpectedArtifact,
+                    Reason = "（ダミー申告）与えられたツールではこのゴールを実現できません。",
+                },
+            };
+            return Task.FromResult(new ExecutionResult(
+                Succeeded: false,
+                Summary: "（ダミー実行）ゴールの実現可能性を申告しました（作業は未開始）。",
+                Evidence: Array.Empty<string>(),
                 Usage: TokenUsage.Zero,
-                Steps: DummySteps(
-                    ("file_read", "path=inventory-memo.md", "（ダミー）既存の棚卸しメモを読みました"),
-                    ("file_write", "path=inventory-memo.md, content（128 文字）: （ダミー）不足していた証拠を追記",
-                        "書き込みました: inventory-memo.md（128 文字）")));
-            foreach (var step in improved.Steps!)
-            {
-                RaiseStepRecorded(step);
-            }
-            return Task.FromResult(improved);
+                Steps: Array.Empty<AttemptStep>(),
+                GoalInfeasibility: declarations));
         }
         var result = new ExecutionResult(
             Succeeded: true,
             Summary: $"（ダミー実行／{contextLabel}）短期ゴール『{goal.Title}』を実行した体で完了扱いにしました。",
-            Evidence: new[] { "dummy://no-artifact" },
+            Evidence: new[] { "dummy://inventory-memo" },
             Usage: TokenUsage.Zero,
             Steps: DummySteps(
                 ("file_list", "dir=., pattern=*", "3 件: a.xlsx / b.pdf / c.docx"),
@@ -465,105 +433,82 @@ public sealed class DummyAgentRunner : IAgentRunner
     }
 
     /// <summary>
-    /// 実現可能性の判断のダミー実装（決定的。Issue #27）。
-    /// 「（申告を退ける）」の申告だけなら却下し、それ以外は申告された基準を
-    /// 実現可能な基準へ修正する。「（往復上限）」は修正後もマーカーを残すため
+    /// 実現可能性の判断のダミー実装（決定的。Issue #27、#30 で再定義）。
+    /// 「（申告を退ける）」の申告だけなら却下し、それ以外は期待成果物を
+    /// 実現可能な形へ修正する。「（往復上限）」は修正後もマーカーを残すため
     /// 申告が繰り返され、エンジンの往復上限で確認待ちになる。
     /// </summary>
-    public Task<CriteriaFeasibilityJudgment> JudgeCriteriaFeasibilityAsync(
+    public Task<GoalFeasibilityJudgment> JudgeGoalFeasibilityAsync(
         GoalFramework framework, ShortTermGoal goal,
         IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken)
     {
         DistributeKnowledge(KnowledgeRole.Planner);
-        if (declarations.All(d => d.Criterion.Contains("（申告を退ける）")))
+        var markerText = goal.Title + "／" + goal.ExpectedArtifact;
+        if (markerText.Contains("（申告を退ける）")
+            && !markerText.Contains("（ツールで実現不可能）")
+            && !markerText.Contains("（往復上限）"))
         {
-            return Task.FromResult(new CriteriaFeasibilityJudgment(
+            return Task.FromResult(new GoalFeasibilityJudgment(
                 CriteriaFeasibilityDecision.Rejected,
-                "（ダミー判断）ファイル基本ツールの工夫で証拠を作れるため、申告を退けてそのまま実行させます。",
+                "（ダミー判断）ファイル基本ツールの工夫で実現できるため、申告を退けてそのまま実行させます。",
                 TokenUsage.Zero));
         }
-        var declared = declarations.Select(d => d.Criterion).ToHashSet();
-        var revised = goal.Criteria.Select(c => !declared.Contains(c)
-            ? c
-            : c.Contains("（往復上限）")
-                ? c + "（再申告）"
-                : "成果物が作成され、ファイル基本ツールで確認できる証拠が提示されている").ToList();
-        return Task.FromResult(new CriteriaFeasibilityJudgment(
+        var revisedArtifact = markerText.Contains("（往復上限）")
+            ? goal.ExpectedArtifact + "（再申告）"
+            : "成果物（Markdown）。ファイル基本ツールで作成・確認できる形にする";
+        return Task.FromResult(new GoalFeasibilityJudgment(
             CriteriaFeasibilityDecision.RevisedCriteria,
-            "（ダミー判断）申告された基準は与えられたツールでは証拠を作れないため、" +
-            "作業開始前の是正として実現可能な基準へ修正します。",
+            "（ダミー判断）申告されたゴールは与えられたツールでは実現できないため、" +
+            "作業開始前の是正として実現可能な期待成果物へ修正します。",
             TokenUsage.Zero,
-            RevisedCriteria: revised));
+            RevisedExpectedArtifact: revisedArtifact));
     }
 
-    public Task<VerificationResult> VerifyAsync(
+    /// <summary>
+    /// 方向確認のダミー実装（決定的。Issue #30）。短期ゴールのタイトル／期待成果物に
+    /// 「（重大な逸脱）」があれば重大な逸脱、「（逸脱）」があれば軽微な逸脱として
+    /// 再現し、それ以外は軌道上とする。品質や細部の合否は判定しない。
+    /// </summary>
+    public Task<DirectionCheckResult> CheckDirectionAsync(
         GoalFramework framework, ShortTermGoal goal, ExecutionResult result,
         CancellationToken cancellationToken)
     {
         // 検証者へ渡るのは環境系のみ（タグで絞られる）
         DistributeKnowledge(KnowledgeRole.Verifier);
-        // 検証フィードバックループの決定的再現: 再現対象ゴールは初回実行の証拠だけでは
-        // 「棚卸しメモが作成されている」を確認できないとして落とし、再実行後は合格にする。
-        // 構造化判定で返し、参考意見はリトライ指示へ渡らないことも再現に含める。
-        if (_feedbackDemoArmedFrameworkIds.Contains(framework.Id)
-            && _feedbackDemoGoalTitles.TryGetValue(framework.Id, out var demoTitle)
-            && goal.Title == demoTitle
-            && _executionCounts.GetValueOrDefault(goal.Id) <= 1)
+        var markerText = goal.Title + "／" + goal.ExpectedArtifact;
+        if (markerText.Contains("（重大な逸脱）"))
         {
-            _feedbackDemoArmedFrameworkIds.Remove(framework.Id);
-            var demoItems = goal.Criteria.Select((criterion, index) => new VerificationItem
-            {
-                Criterion = criterion,
-                Verdict = index == 0
-                    ? VerificationVerdict.Unconfirmable
-                    : VerificationVerdict.Met,
-                Evidence = index == 0
-                    ? "（ダミー検証）証拠は成果物参照（dummy://no-artifact）のみ"
-                    : "（ダミー検証）提示された証拠から確認できた",
-                Missing = index == 0
-                    ? "メモのパスと内容の抜粋を証拠に加えてください。"
-                    : string.Empty,
-            }).ToList();
-            var demoOpinions = new List<string>
-            {
-                "（ダミー参考意見）メモの見出しを整理すると読みやすくなります（合否には関係しません）。",
-            };
-            return Task.FromResult(new VerificationResult(
-                Passed: false,
-                Notes: VerificationText.ComposeNotes(demoItems, demoOpinions, null),
-                Usage: TokenUsage.Zero,
-                Items: demoItems,
-                Opinions: demoOpinions));
+            var reason = "（ダミー方向確認）作業が目的と無関係な方向へ進んでいます。";
+            var evidence = "（ダミー方向確認）作業概要と成果物の所在が短期ゴールの狙いと一致しません。";
+            return Task.FromResult(new DirectionCheckResult(
+                OnTrack: false,
+                Severity: DriftSeverity.Major,
+                DriftReason: reason,
+                Evidence: evidence,
+                Notes: DirectionText.ComposeNotes(false, DriftSeverity.Major, reason, evidence),
+                Usage: TokenUsage.Zero));
         }
-        var passed = result.Succeeded && goal.Criteria.Count > 0;
-        var items = goal.Criteria.Select(criterion => new VerificationItem
+        if (markerText.Contains("（逸脱）"))
         {
-            Criterion = criterion,
-            Verdict = passed ? VerificationVerdict.Met : VerificationVerdict.Unconfirmable,
-            Evidence = passed
-                ? "（ダミー検証）提示された証拠から確認できた"
-                : "（ダミー検証）証拠不足または検証基準未設定",
-            Missing = passed ? string.Empty : "基準を確認できる証拠を提示してください。",
-        }).ToList();
-        var notes = items.Count > 0
-            ? VerificationText.ComposeNotes(items, null, null)
-            : "（ダミー検証）証拠不足または検証基準未設定のため不合格。";
-        return Task.FromResult(new VerificationResult(
-            passed, notes, TokenUsage.Zero, items.Count > 0 ? items : null));
-    }
-
-    public Task<EscalationSummaryResult> SummarizeEscalationAsync(
-        GoalFramework framework, ShortTermGoal goal, IReadOnlyList<CycleAttempt> attempts,
-        CancellationToken cancellationToken)
-    {
-        var result = new EscalationSummaryResult(
-            RemainingIssues:
-                $"（ダミー）{attempts.Count} 回の試行でも、検証基準の一部が証拠から確認できていません。",
-            Recommendation:
-                "（ダミー推奨案）不足している証拠を成果物へ追加する方針で承認し、次サイクルで補完させることを推奨します。",
-            Usage: TokenUsage.Zero);
-        return Task.FromResult(result);
+            var reason = "（ダミー方向確認）作業の一部が現在のステップの範囲から外れています。";
+            var evidence = "（ダミー方向確認）成果物の所在の一部が短期ゴールの狙いとずれています。";
+            return Task.FromResult(new DirectionCheckResult(
+                OnTrack: false,
+                Severity: DriftSeverity.Minor,
+                DriftReason: reason,
+                Evidence: evidence,
+                Notes: DirectionText.ComposeNotes(false, DriftSeverity.Minor, reason, evidence),
+                Usage: TokenUsage.Zero));
+        }
+        var onTrackEvidence = "（ダミー方向確認）作業概要と成果物の所在が目的・短期ゴールの狙いに沿っています。";
+        return Task.FromResult(new DirectionCheckResult(
+            OnTrack: true,
+            Severity: DriftSeverity.None,
+            DriftReason: string.Empty,
+            Evidence: onTrackEvidence,
+            Notes: DirectionText.ComposeNotes(true, DriftSeverity.None, string.Empty, onTrackEvidence),
+            Usage: TokenUsage.Zero));
     }
 
     /// <summary>

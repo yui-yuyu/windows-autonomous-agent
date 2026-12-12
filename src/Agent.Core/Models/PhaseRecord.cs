@@ -11,17 +11,19 @@ public enum CyclePhaseKind
     Proposing,
     /// <summary>短期ゴールの実行（ワーカー）。試行ごとに1件。</summary>
     Executing,
-    /// <summary>自己検証（検証者）。試行ごとに1件。</summary>
+    /// <summary>旧形式の自己検証（検証者）。旧 state.json の表示互換のため残す。</summary>
     Verifying,
-    /// <summary>エスカレーション要約（推奨案の生成）。検証が最終不合格の場合のみ。</summary>
+    /// <summary>旧形式のエスカレーション要約。旧 state.json の表示互換のため残す。</summary>
     EscalationSummary,
+    /// <summary>方向確認（検証者。Issue #30）。実行の後に1件。</summary>
+    DirectionCheck,
     /// <summary>ロードマップ評価（プランナー。ステップ状態の更新と達成判定）。</summary>
     RoadmapEvaluation,
     /// <summary>サイクル結果のプランナーへの報告（文脈への蓄積）。</summary>
     CycleResultReport,
     /// <summary>
-    /// 検証基準の実現可能性の確認（Issue #27）。ワーカーの申告ターンと、
-    /// プランナーの判断（基準修正／スキル変更／却下）をそれぞれ1件として記録する。
+    /// ゴールの実現可能性の確認（Issue #27、#30 で再定義）。ワーカーの申告ターンと、
+    /// プランナーの判断（ゴール修正／スキル変更／却下）をそれぞれ1件として記録する。
     /// </summary>
     FeasibilityCheck,
 }
@@ -44,7 +46,7 @@ public sealed class PhaseRecord
     public DateTimeOffset StartedAt { get; set; }
     /// <summary>フェーズの所要時間（ミリ秒）。</summary>
     public double DurationMilliseconds { get; set; }
-    /// <summary>実行／検証フェーズでの試行番号。それ以外では null。</summary>
+    /// <summary>実行／方向確認フェーズでの試行番号。それ以外では null。</summary>
     public int? AttemptNumber { get; set; }
     /// <summary>結果の短い要約（例: 提案＝採用したゴール件名と候補数）。</summary>
     public string Summary { get; set; } = string.Empty;

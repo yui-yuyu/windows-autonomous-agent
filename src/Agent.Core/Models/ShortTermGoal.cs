@@ -11,10 +11,14 @@ public enum ShortTermGoalStatus
     Escalated,
     /// <summary>上司の介入（窓口の cancel_current_activity）で中止された。</summary>
     Cancelled,
+    // Verifying / Failed は旧形式（検証基準による合否判定、Issue #30 以前）の
+    // 状態値。旧 state.json の読み込み互換のため残すが、新規には使わない。
 }
 
 /// <summary>
-/// 短期ゴール。検証基準（Criteria）は実行前に固定し、事後に緩めない。
+/// 短期ゴール。狙いと期待する成果物を持ち、完了の判断はワーカーの自己確認と
+/// プランナーのステップ評価で行う。合否の物差しとしての検証基準は持たない
+/// （Issue #30 で廃止。旧 state.json の criteria フィールドは読み捨てる）。
 /// </summary>
 public sealed class ShortTermGoal
 {
@@ -24,8 +28,6 @@ public sealed class ShortTermGoal
     public string Rationale { get; set; } = string.Empty;
     /// <summary>期待する成果物。</summary>
     public string ExpectedArtifact { get; set; } = string.Empty;
-    /// <summary>検証基準。実行前にセットで固定する。</summary>
-    public List<string> Criteria { get; set; } = new();
     /// <summary>予算: 最大ステップ数。</summary>
     public int BudgetSteps { get; set; } = 20;
     /// <summary>予算: 最大実行時間。</summary>
@@ -43,13 +45,11 @@ public sealed class ShortTermGoal
     public DateTimeOffset? CompletedAt { get; set; }
     /// <summary>実行結果の要約。</summary>
     public string ResultSummary { get; set; } = string.Empty;
-    /// <summary>自己検証の証拠（成果物パス・ログ・数値など）。</summary>
+    /// <summary>成果物の所在・証拠（成果物パス・ログ・数値など）。方向確認とステップ評価の材料。</summary>
     public List<string> Evidence { get; set; } = new();
-    /// <summary>自己検証の判定メモ。</summary>
-    public string VerificationNotes { get; set; } = string.Empty;
     /// <summary>
-    /// 検証基準の実現可能性の申告→プランナー判断の記録（Issue #27）。
-    /// 基準が作業開始前に是正された場合は、修正前後の基準がここに残る。
+    /// ゴールの実現可能性の申告→プランナー判断の記録（Issue #27、#30 で再定義）。
+    /// ゴールが作業開始前に是正された場合は、修正前後の期待成果物がここに残る。
     /// この記録より前に保存された旧 state.json では空。
     /// </summary>
     public List<CriteriaFeasibilityRecord> FeasibilityRecords { get; set; } = new();

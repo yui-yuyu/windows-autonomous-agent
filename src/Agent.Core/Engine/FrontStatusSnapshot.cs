@@ -65,7 +65,7 @@ public static class FrontStatusSnapshot
             if (lastReport is not null)
             {
                 lines.Add($"- 直近の報告: サイクル #{lastReport.CycleNumber}『{lastReport.ShortTermGoalTitle}』" +
-                          $"結果: {lastReport.Outcome}／自己検証: {(lastReport.VerificationPassed ? "合格" : "不合格")}");
+                          $"結果: {lastReport.Outcome}／方向確認: {DirectionText.Label(lastReport.DirectionCheck)}");
                 lines.Add($"  - 完了内容: {Truncate(lastReport.CompletedSummary)}");
                 lines.Add($"  - 次の短期ゴール案: {lastReport.NextProposal}");
                 if (lastReport.InterventionNote is not null)
@@ -167,7 +167,7 @@ public static class FrontStatusSnapshot
         CyclePhase.Assessing => "現状把握",
         CyclePhase.Proposing => "短期ゴール提案",
         CyclePhase.Executing => "実行",
-        CyclePhase.Verifying => "自己検証",
+        CyclePhase.DirectionChecking => "方向確認",
         CyclePhase.Updating => "振り返り",
         CyclePhase.Completed => "完了（待機中）",
         CyclePhase.Escalated => "エスカレーション",

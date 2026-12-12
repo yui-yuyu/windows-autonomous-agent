@@ -324,27 +324,7 @@ public sealed class AgentSettings
     public int MaxStepsPerCycle { get; set; } = 20;
 
     /// <summary>
-    /// 検証不合格時に、検証の指摘をフィードバックして改善・再実行する上限回数。
-    /// 既定は2回（＝最大3回実行）。検証基準はリトライを通じて固定したままにする。
-    /// </summary>
-    public int MaxVerificationRetries { get; set; } = 2;
-
-    /// <summary>
-    /// 実際に使う改善リトライ上限。環境変数／.env の AGENT_MAX_VERIFICATION_RETRIES が
-    /// あればそちらを優先する。負値や解釈できない値は丸める／既定に倒す。
-    /// </summary>
-    public int ResolvedMaxVerificationRetries
-    {
-        get
-        {
-            var configured = GetConfiguredValue("AGENT_MAX_VERIFICATION_RETRIES");
-            var value = int.TryParse(configured, out var parsed) ? parsed : MaxVerificationRetries;
-            return Math.Max(0, value);
-        }
-    }
-
-    /// <summary>
-    /// 検証基準の実現可能性の申告→プランナー判断の往復上限（Issue #27）。
+    /// ゴールの実現可能性の申告→プランナー判断の往復上限（Issue #27、#30 で再定義）。
     /// 既定は2回。上限まで往復しても申告が解消しない場合は、確認待ち（提案形式）へ回す。
     /// </summary>
     public int MaxFeasibilityRounds { get; set; } = 2;
@@ -375,11 +355,8 @@ public sealed class AgentSettings
     /// <summary>ワーカー役割（短期ゴールの実行）の推論 effort（直接指定する場合のみ）。</summary>
     public string? ReasoningEffortWorker { get; set; }
 
-    /// <summary>検証役割（自己検証）の推論 effort（直接指定する場合のみ）。</summary>
+    /// <summary>検証者（方向確認）の推論 effort（直接指定する場合のみ）。</summary>
     public string? ReasoningEffortVerify { get; set; }
-
-    /// <summary>エスカレーション役割（推奨案生成）の推論 effort（直接指定する場合のみ）。</summary>
-    public string? ReasoningEffortEscalation { get; set; }
 
     /// <summary>窓口役割（上司役との会話）の推論 effort（直接指定する場合のみ）。</summary>
     public string? ReasoningEffortFront { get; set; }
@@ -403,15 +380,10 @@ public sealed class AgentSettings
         ResolveRoleReasoningEffort(
             GetConfiguredValue("AGENT_REASONING_EFFORT_WORKER") ?? ReasoningEffortWorker);
 
-    /// <summary>検証役割の推論 effort。役割別指定が無ければ全体指定に従う。</summary>
+    /// <summary>検証者（方向確認）の推論 effort。役割別指定が無ければ全体指定に従う。</summary>
     public string ResolvedReasoningEffortVerify =>
         ResolveRoleReasoningEffort(
             GetConfiguredValue("AGENT_REASONING_EFFORT_VERIFY") ?? ReasoningEffortVerify);
-
-    /// <summary>エスカレーション役割の推論 effort。役割別指定が無ければ全体指定に従う。</summary>
-    public string ResolvedReasoningEffortEscalation =>
-        ResolveRoleReasoningEffort(
-            GetConfiguredValue("AGENT_REASONING_EFFORT_ESCALATION") ?? ReasoningEffortEscalation);
 
     /// <summary>窓口役割の推論 effort。役割別指定が無ければ全体指定に従う。</summary>
     public string ResolvedReasoningEffortFront =>

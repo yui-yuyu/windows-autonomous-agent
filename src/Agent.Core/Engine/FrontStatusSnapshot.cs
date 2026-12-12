@@ -13,8 +13,10 @@ public static class FrontStatusSnapshot
 {
     public static string Build(
         AgentState state, CyclePhase phase,
-        EngineRunState? runState = null, string? loopError = null)
+        EngineRunState? runState = null, string? loopError = null,
+        DateTimeOffset? now = null)
     {
+        var effectiveNow = now ?? DateTimeOffset.Now;
         // 稼働状態（Issue #31）: ループは常駐しているため、「動いていない理由」は
         // この行で答えられるようにする。呼び出し側がエンジンの現在値を渡すのが正で、
         // 渡されない場合は状態ストアから推定する（一時停止・確認待ち・待機のみ）。
@@ -34,6 +36,7 @@ public static class FrontStatusSnapshot
             $"- 現在のフェーズ: {PhaseDisplayName(phase)}",
         };
         lines.AddRange(BuildFrameworkListLines(state));
+        lines.AddRange(BuildScheduleLines(state, effectiveNow));
 
         var framework = state.ActiveFramework;
         if (framework is null)
@@ -45,6 +48,17 @@ public static class FrontStatusSnapshot
         {
             var goal = framework.Goal;
             lines.Add($"- アクティブな枠組み: 『{goal.Title}』（v{goal.Version}／状態: {FrameworkStatusLabel(framework.Status)}）");
+            if (framework.ScheduleId is { } activeScheduleId
+                && state.FindSchedule(activeScheduleId) is { } activeSchedule)
+            {
+                lines.Add(framework.CurrentScheduleRunNumber is { } runNumber
+                    ? $"  - 定時実行: {ScheduleCalculator.Describe(activeSchedule)}／第{runNumber}回を実行中" +
+                      $"（発火 {framework.CurrentScheduleRunScheduledFor:yyyy/MM/dd HH:mm}）"
+                    : $"  - 定時実行: {ScheduleCalculator.Describe(activeSchedule)}／次回待ち" +
+                      (ScheduleCalculator.NextFireAt(activeSchedule, effectiveNow) is { } nextAt
+                          ? $"（次回発火 {nextAt:yyyy/MM/dd HH:mm}）"
+                          : string.Empty));
+            }
             if (!string.IsNullOrWhiteSpace(goal.Description))
             {
                 lines.Add($"  - 説明: {goal.Description}");
@@ -171,6 +185,62 @@ public static class FrontStatusSnapshot
     public static string BuildFrameworkList(AgentState state) =>
         string.Join("\n", BuildFrameworkListLines(state));
 
+    /// <summary>定時実行スケジュール一覧と実行キュー（list_schedules ツール用）。</summary>
+    public static string BuildScheduleList(AgentState state, DateTimeOffset? now = null) =>
+        string.Join("\n", BuildScheduleLines(state, now ?? DateTimeOffset.Now));
+
+    /// <summary>
+    /// 定時実行スケジュールと実行キューの状態行（Issue #32）。次回発火時刻と
+    /// 実行待ちの有無が窓口の回答根拠になる。
+    /// </summary>
+    private static List<string> BuildScheduleLines(AgentState state, DateTimeOffset now)
+    {
+        var lines = new List<string>();
+        if (state.Schedules.Count == 0)
+        {
+            lines.Add("- 定時実行スケジュール: （まだ登録なし）");
+        }
+        else
+        {
+            lines.Add($"- 定時実行スケジュール（{state.Schedules.Count} 件）:");
+            foreach (var schedule in state.Schedules)
+            {
+                var framework = state.FindFramework(schedule.FrameworkId);
+                var title = framework?.Goal.Title ?? schedule.FrameworkId;
+                var status = !schedule.Enabled
+                    ? schedule.CancelledAt is not null ? "取消済み" : "無効（一回限り実行済み等）"
+                    : framework?.CurrentScheduleRunNumber is { } runNumber
+                        ? $"第{runNumber}回を実行中"
+                        : state.ScheduleQueue.Any(q => q.ScheduleId == schedule.Id)
+                            ? "発火済み・実行待ち"
+                            : "次回待ち";
+                var next = ScheduleCalculator.NextFireAt(schedule, now);
+                var nextNote = next is { } nextAt
+                    ? $"／次回発火 {nextAt:yyyy/MM/dd}({ScheduleCalculator.DayLabel(nextAt.DayOfWeek)}) {nextAt:HH:mm}"
+                    : string.Empty;
+                var runNote = framework is { ScheduleRunCount: > 0 }
+                    ? $"／通算 {framework.ScheduleRunCount} 回実行"
+                    : string.Empty;
+                lines.Add($"  - 『{title}』（{ScheduleCalculator.Describe(schedule)}／{status}" +
+                          $"{nextNote}{runNote}／schedule id: {schedule.Id}）");
+            }
+        }
+        if (state.ScheduleQueue.Count == 0)
+        {
+            lines.Add("- 定時実行の実行キュー: （空）");
+        }
+        else
+        {
+            lines.Add($"- 定時実行の実行キュー（{state.ScheduleQueue.Count} 件、順番待ち）:");
+            foreach (var (item, index) in state.ScheduleQueue.Select((q, i) => (q, i)))
+            {
+                var title = state.FindFramework(item.FrameworkId)?.Goal.Title ?? item.FrameworkId;
+                lines.Add($"  - {index + 1}. 『{title}』（予定 {item.ScheduledFor:yyyy/MM/dd HH:mm} に発火）");
+            }
+        }
+        return lines;
+    }
+
     private static List<string> BuildFrameworkListLines(AgentState state)
     {
         var lines = new List<string>();
@@ -189,9 +259,16 @@ public static class FrontStatusSnapshot
             var pendingNote = framework.PendingAttentionReport is { } pending
                 ? $"／確認待ちあり（サイクル #{pending.CycleNumber}）"
                 : string.Empty;
+            var scheduleNote = framework.ScheduleId is { } scheduleId
+                               && state.FindSchedule(scheduleId) is { } schedule
+                ? $"／定時実行（{ScheduleCalculator.Describe(schedule)}" +
+                  (framework.CurrentScheduleRunNumber is { } runNumber
+                      ? $"／第{runNumber}回を実行中"
+                      : schedule.Enabled ? "／次回待ち" : "／無効") + "）"
+                : string.Empty;
             lines.Add($"  - {activeMark}『{framework.Goal.Title}』（v{framework.Goal.Version}／" +
                       $"{FrameworkStatusLabel(framework.Status)}／完了サイクル {framework.CycleCount}／" +
-                      $"{roadmapNote}{pendingNote}／id: {framework.Id}）");
+                      $"{roadmapNote}{pendingNote}{scheduleNote}／id: {framework.Id}）");
         }
         return lines;
     }

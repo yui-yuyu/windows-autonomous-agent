@@ -151,6 +151,43 @@ public sealed class FrontDeskToolFunctions
         return _actions.ResumeFrameworkAsync(cancellationToken);
     }
 
+    [Description("定時実行スケジュールを登録する。「月曜9時に◯◯して」のような依頼で使う。スケジュール1つに枠組み1つが作られ、発火時刻までは開始しない。発火したら実行キューへ入り、作業中なら順番待ちして実行される（並列実行はしない）。実行回ごとにロードマップを作り直し、今回分が達成したら次回待ちに戻る。呼ぶ前に add_goal と同じ作法で目的を深掘りし、聞き取った内容を引数に構造化して渡すこと。")]
+    public Task<string> AddScheduleAsync(
+        [Description("繰り返しの仕事そのもののタイトル（例: 週次レポートを作成する）")] string title,
+        [Description("発火する曜日（例: 月／月・水・金／平日／毎日）。onceAt を指定する場合は省略可")] string? daysOfWeek = null,
+        [Description("発火時刻（\"HH:mm\" 形式。例: 09:00）。onceAt を指定する場合は省略可")] string? timeOfDay = null,
+        [Description("繰り返し方: weekly（毎週）または once（一回限り）。省略時は weekly")] string? recurrence = null,
+        [Description("一回限りの発火日時（\"2026-12-14 09:00\" 形式。日付まで決まっている場合のみ）")] string? onceAt = null,
+        [Description("長期ゴールの説明（任意）")] string? description = null,
+        [Description("目的: 何のために使うか（深掘りで聞き取った内容）")] string? why = null,
+        [Description("目的: 背景・経緯（任意）")] string? background = null,
+        [Description("目的: 成果物を誰が読む／使うか")] string? audience = null,
+        [Description("目的: 何が分かったら／できたら成功か（1回分の完了の定義）")] string? successDefinition = null,
+        [Description("目的: やらなくていいこと（非ゴール）")] string? nonGoals = null,
+        CancellationToken cancellationToken = default)
+    {
+        NotifyToolCalled("add_schedule");
+        return _actions.AddScheduleAsync(title, description,
+            BuildPurpose(why, background, audience, successDefinition, nonGoals),
+            daysOfWeek, timeOfDay, recurrence, onceAt, cancellationToken);
+    }
+
+    [Description("定時実行スケジュール一覧と実行キューの状態を取得する（次回発火時刻・実行待ちの有無）。読み取り専用。")]
+    public Task<string> ListSchedulesAsync(CancellationToken cancellationToken)
+    {
+        NotifyToolCalled("list_schedules");
+        return _actions.ListSchedulesAsync(cancellationToken);
+    }
+
+    [Description("定時実行スケジュールを取り消す。以後の発火が止まり、実行待ち分も取り除かれる。実行中の回はそのまま続く。枠組みと記録は残る。")]
+    public Task<string> CancelScheduleAsync(
+        [Description("取り消すスケジュールの Id、枠組みの Id、または長期ゴールのタイトル")] string scheduleIdOrFrameworkIdOrTitle,
+        CancellationToken cancellationToken)
+    {
+        NotifyToolCalled("cancel_schedule");
+        return _actions.CancelScheduleAsync(scheduleIdOrFrameworkIdOrTitle, cancellationToken);
+    }
+
     [Description("確認待ちの報告へ上司役の応答を適用する。action は approve（承認）／redirect（方向修正）／retry（やり直し）／update_goal（ゴール更新）。方向修正の場合は note に修正内容を入れる。確認待ちが無い、または変更提案が無いのに update_goal を指定した場合は適用されない。")]
     public Task<string> RespondAttentionAsync(
         [Description("応答の種類: approve / redirect / retry / update_goal")] string action,
@@ -191,6 +228,12 @@ public static class FrontDeskToolBuilder
                 "フレームワークを一時停止する。"),
             Create(host, nameof(FrontDeskToolFunctions.ResumeFrameworkAsync), "resume_framework",
                 "フレームワークを再開する。"),
+            Create(host, nameof(FrontDeskToolFunctions.AddScheduleAsync), "add_schedule",
+                "定時実行スケジュールを登録する（曜日・時刻・毎週／一回限り。発火で実行キューへ入り順番に実行される）。"),
+            Create(host, nameof(FrontDeskToolFunctions.ListSchedulesAsync), "list_schedules",
+                "定時実行スケジュール一覧と実行キューの状態を取得する（読み取り専用）。"),
+            Create(host, nameof(FrontDeskToolFunctions.CancelScheduleAsync), "cancel_schedule",
+                "定時実行スケジュールを取り消す（以後の発火と実行待ち分を止める）。"),
             Create(host, nameof(FrontDeskToolFunctions.RespondAttentionAsync), "respond_attention",
                 "確認待ちへの応答（承認／方向修正／やり直し／ゴール更新）を適用する。"),
         };

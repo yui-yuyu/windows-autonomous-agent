@@ -60,6 +60,26 @@ public interface IFrontDeskActions
     Task<string> ResumeFrameworkAsync(CancellationToken cancellationToken);
 
     /// <summary>
+    /// 定時実行スケジュールを登録する（Issue #32）。スケジュール1つに枠組み1つを
+    /// 作り、発火時刻までは開始しない。曜日・時刻・繰り返し（毎週／一回限り）と、
+    /// 深掘りで聞き取った目的を構造化して渡す。
+    /// </summary>
+    Task<string> AddScheduleAsync(
+        string title, string? description, GoalPurpose purpose,
+        string? daysOfWeek, string? timeOfDay, string? recurrence, string? onceAt,
+        CancellationToken cancellationToken);
+
+    /// <summary>定時実行スケジュール一覧と実行キューを取得する（読み取り専用）。</summary>
+    Task<string> ListSchedulesAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 定時実行スケジュールを取り消す（スケジュール Id／枠組み Id／タイトルで指定）。
+    /// 以後の発火を止め、実行待ち分も取り除く。実行中の回はそのまま続く。
+    /// </summary>
+    Task<string> CancelScheduleAsync(
+        string scheduleIdOrFrameworkIdOrTitle, CancellationToken cancellationToken);
+
+    /// <summary>
     /// アクティブな枠組みの確認待ちへの応答を適用する。action は
     /// approve／redirect／retry／update_goal。前提条件（確認待ちがあること、
     /// update_goal は変更提案があること）を満たさない場合は適用せず、

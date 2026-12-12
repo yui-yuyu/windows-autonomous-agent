@@ -102,6 +102,13 @@ public partial class MainWindow : System.Windows.Window
         _engine.CompactionRecorded += info => Dispatcher.BeginInvoke(() => OnCompactionRecorded(info));
         // 枠組みの登録簿が変わったら（窓口ツール・画面操作のどちらでも）一覧と表示を揃える
         _engine.FrameworkChanged += () => Dispatcher.BeginInvoke(RefreshFrameworkViews);
+        // 定時実行の発火・キュー変化をスケジュールタブへ反映し、状態へ保存する
+        // （発火済み予定時刻と実行キューは再起動後も引き継ぐ。Issue #32）
+        _engine.ScheduleChanged += () => Dispatcher.BeginInvoke(async () =>
+        {
+            RefreshScheduleViews();
+            await SaveStateAsync();
+        });
         // 常駐ループの稼働状態（Issue #31）: 開始ボタンは無く、状態表示とトレイで
         // 「動いている／なぜ止まっているか」が分かるようにする。制御は窓口経由
         _engine.RunStateChanged += _ => Dispatcher.BeginInvoke(UpdateRunStateText);
@@ -207,6 +214,10 @@ public partial class MainWindow : System.Windows.Window
         target.ChatHistory.Clear();
         target.ChatHistory.AddRange(source.ChatHistory);
         target.IsPaused = source.IsPaused;
+        target.Schedules.Clear();
+        target.Schedules.AddRange(source.Schedules);
+        target.ScheduleQueue.Clear();
+        target.ScheduleQueue.AddRange(source.ScheduleQueue);
         target.LastUpdatedAt = source.LastUpdatedAt;
     }
 
@@ -219,6 +230,7 @@ public partial class MainWindow : System.Windows.Window
         RefreshFrameworkCombo();
         RefreshReportsList();
         RefreshGoalTree();
+        RefreshScheduleViews();
         RefreshChatList();
         RefreshKnowledgeList();
         UpdateTokenUsageDisplay();
@@ -318,12 +330,59 @@ public partial class MainWindow : System.Windows.Window
         UpdateResponseButtons(null);
     }
 
+    /// <summary>
+    /// 定時実行スケジュール一覧と実行キューを現在の状態へ揃える（Issue #32）。
+    /// 次回発火時刻・実行中／実行待ち／次回待ちが分かる形にする。
+    /// </summary>
+    private void RefreshScheduleViews()
+    {
+        var now = _engine.Now;
+        ScheduleList.Items.Clear();
+        if (_state.Schedules.Count == 0)
+        {
+            ScheduleList.Items.Add("（まだ登録なし。窓口チャットで「月曜9時に◯◯して」と頼んでください）");
+        }
+        foreach (var schedule in _state.Schedules)
+        {
+            var framework = _state.FindFramework(schedule.FrameworkId);
+            var title = framework?.Goal.Title ?? schedule.FrameworkId;
+            var status = !schedule.Enabled
+                ? schedule.CancelledAt is not null ? "取消済み" : "無効（一回限り実行済み等）"
+                : framework?.CurrentScheduleRunNumber is { } runNumber
+                    ? $"第{runNumber}回を実行中"
+                    : _state.ScheduleQueue.Any(q => q.ScheduleId == schedule.Id)
+                        ? "発火済み・実行待ち"
+                        : "次回待ち";
+            var next = ScheduleCalculator.NextFireAt(schedule, now);
+            var nextNote = next is { } nextAt
+                ? $"／次回発火 {nextAt:yyyy/MM/dd}({ScheduleCalculator.DayLabel(nextAt.DayOfWeek)}) {nextAt:HH:mm}"
+                : string.Empty;
+            var runNote = framework is { ScheduleRunCount: > 0 }
+                ? $"／通算 {framework.ScheduleRunCount} 回実行"
+                : string.Empty;
+            ScheduleList.Items.Add(
+                $"『{title}』（{ScheduleCalculator.Describe(schedule)}／{status}{nextNote}{runNote}）");
+        }
+        ScheduleQueueList.Items.Clear();
+        if (_state.ScheduleQueue.Count == 0)
+        {
+            ScheduleQueueList.Items.Add("（空）");
+        }
+        foreach (var (item, index) in _state.ScheduleQueue.Select((q, i) => (q, i)))
+        {
+            var title = _state.FindFramework(item.FrameworkId)?.Goal.Title ?? item.FrameworkId;
+            ScheduleQueueList.Items.Add(
+                $"{index + 1}. 『{title}』（予定 {item.ScheduledFor:yyyy/MM/dd HH:mm} に発火、順番待ち）");
+        }
+    }
+
     /// <summary>登録簿が変わったときの共通再表示（一覧・報告・ツリー・トークン・トレイ）。</summary>
     private void RefreshFrameworkViews()
     {
         RefreshFrameworkCombo();
         RefreshReportsList();
         RefreshGoalTree();
+        RefreshScheduleViews();
         UpdateTokenUsageDisplay();
         UpdateTrayText();
         if (_engine.PendingAttentionReport is { } pending)
@@ -418,7 +477,10 @@ public partial class MainWindow : System.Windows.Window
         var tokens = report.TotalTokens > 0
             ? $"（トークン 入力 {report.InputTokens:N0}{cache} / 出力 {report.OutputTokens:N0} / 合計 {report.TotalTokens:N0}）"
             : string.Empty;
-        return $"#{report.CycleNumber} {mark} {report.ShortTermGoalTitle} - {report.CompletedSummary}{tokens}";
+        var scheduleMark = report.ScheduleRunNumber is { } runNumber
+            ? $"【定時実行 第{runNumber}回】"
+            : string.Empty;
+        return $"#{report.CycleNumber} {mark}{scheduleMark} {report.ShortTermGoalTitle} - {report.CompletedSummary}{tokens}";
     }
 
     /// <summary>選択した報告の詳細テキスト（完了内容・方向確認と証拠・進捗・次案・変更提案・応答履歴・上司の介入）。</summary>
@@ -428,6 +490,13 @@ public partial class MainWindow : System.Windows.Window
         {
             $"サイクル #{report.CycleNumber}（{report.StartedAt:yyyy/MM/dd HH:mm:ss} 〜 {report.FinishedAt:HH:mm:ss}）",
             $"結果: {report.Outcome} / {ReportDirectionLabel(report)}",
+        };
+        if (report.ScheduleRunNumber is { } scheduleRunNumber)
+        {
+            lines.Add($"定時実行: 第{scheduleRunNumber}回（発火 {report.ScheduleScheduledFor:yyyy/MM/dd HH:mm}）");
+        }
+        lines.AddRange(new[]
+        {
             "",
             "■ 短期ゴール",
             report.ShortTermGoalTitle,
@@ -436,7 +505,7 @@ public partial class MainWindow : System.Windows.Window
             report.CompletedSummary,
             "",
             report.DirectionCheck is not null ? "■ 方向確認" : "■ 自己検証（旧形式）",
-        };
+        });
         lines.AddRange(report.DirectionCheck is not null
             ? FormatDirectionLines(report.DirectionCheck)
             : FormatVerificationLines(
@@ -487,8 +556,16 @@ public partial class MainWindow : System.Windows.Window
         if (report.LongTermGoalAchieved)
         {
             lines.Add("");
-            lines.Add("■ 長期ゴール達成");
-            lines.Add("全ステップが完了し、長期ゴールの完了条件を満たしたため達成と判定しました。次のゴールが登録されるまで待機します。");
+            if (report.ScheduleRunNumber is { } achievedRunNumber)
+            {
+                lines.Add("■ 定時実行 今回分達成");
+                lines.Add($"第{achievedRunNumber}回の全ステップが完了し、今回分の完了条件を満たしたため達成と判定しました。次回発火まで待機します。");
+            }
+            else
+            {
+                lines.Add("■ 長期ゴール達成");
+                lines.Add("全ステップが完了し、長期ゴールの完了条件を満たしたため達成と判定しました。次のゴールが登録されるまで待機します。");
+            }
         }
         lines.Add("");
         lines.Add("■ 次の短期ゴール案");
@@ -589,6 +666,8 @@ public partial class MainWindow : System.Windows.Window
         SupervisorInterventionKind.GoalSwitched => "切り替え",
         SupervisorInterventionKind.GoalArchived => "アーカイブ",
         SupervisorInterventionKind.GoalPurposeUpdated => "目的更新",
+        SupervisorInterventionKind.ScheduleAdded => "定時実行登録",
+        SupervisorInterventionKind.ScheduleCancelled => "定時実行取消",
         _ => kind.ToString(),
     };
 
@@ -819,6 +898,17 @@ public partial class MainWindow : System.Windows.Window
         {
             tagLines.Add($"確認待ち: サイクル #{pending.CycleNumber}『{pending.ShortTermGoalTitle}』" +
                          "（この枠組みへ切り替えると応答できます）");
+        }
+        if (framework.ScheduleId is { } scheduleId
+            && _state.FindSchedule(scheduleId) is { } schedule)
+        {
+            var next = ScheduleCalculator.NextFireAt(schedule, _engine.Now);
+            tagLines.Add($"定時実行: {ScheduleCalculator.Describe(schedule)}" +
+                         (framework.CurrentScheduleRunNumber is { } runNumber
+                             ? $"／第{runNumber}回を実行中（発火 {framework.CurrentScheduleRunScheduledFor:yyyy/MM/dd HH:mm}）"
+                             : schedule.Enabled ? "／次回待ち" : "／無効") +
+                         (next is { } nextAt ? $"／次回発火 {nextAt:yyyy/MM/dd HH:mm}" : string.Empty) +
+                         $"／通算 {framework.ScheduleRunCount} 回実行");
         }
         var activeMark = detailed ? "【作業中】" : string.Empty;
         var node = new System.Windows.Controls.TreeViewItem
@@ -1061,13 +1151,23 @@ public partial class MainWindow : System.Windows.Window
         {
             tagLines.Add($"ロードマップ: {report.RoadmapNote}");
         }
+        if (report.ScheduleRunNumber is { } runNumber)
+        {
+            tagLines.Add($"定時実行: 第{runNumber}回（発火 {report.ScheduleScheduledFor:yyyy/MM/dd HH:mm}）");
+        }
         if (report.LongTermGoalAchieved)
         {
-            tagLines.Add("このサイクルで長期ゴールを達成しました。");
+            tagLines.Add(report.ScheduleRunNumber is not null
+                ? "このサイクルで定時実行の今回分を達成し、次回待ちへ戻りました。"
+                : "このサイクルで長期ゴールを達成しました。");
         }
         var node = new System.Windows.Controls.TreeViewItem
         {
-            Header = $"サイクル #{report.CycleNumber}（{report.Outcome}／{ReportDirectionLabel(report)}）",
+            Header = $"サイクル #{report.CycleNumber}" +
+                     (report.ScheduleRunNumber is { } headerRun
+                         ? $"【定時実行 第{headerRun}回】"
+                         : string.Empty) +
+                     $"（{report.Outcome}／{ReportDirectionLabel(report)}）",
             Tag = string.Join(Environment.NewLine, tagLines),
         };
         // フェーズ記録がある報告は、フェーズノードを時系列で並べ、実行フェーズの
@@ -1357,6 +1457,9 @@ public partial class MainWindow : System.Windows.Window
         "cancel_current_activity" => "中止処理をしています…",
         "pause_framework" => "一時停止しています…",
         "resume_framework" => "再開しています…",
+        "add_schedule" => "定時実行を登録しています…",
+        "list_schedules" => "スケジュールを確認しています…",
+        "cancel_schedule" => "定時実行を取り消しています…",
         "respond_attention" => "確認応答を適用しています…",
         "knowledge_append" => "ナレッジに追記しています…",
         "knowledge_update" => "ナレッジを更新しています…",
@@ -1978,6 +2081,7 @@ public partial class MainWindow : System.Windows.Window
             }
             RefreshFrameworkCombo();
             RefreshGoalTree();
+            RefreshScheduleViews();
             UpdateTokenUsageDisplay();
             UpdateTrayText();
             StatusText.Text = report.NeedsSupervisorAttention

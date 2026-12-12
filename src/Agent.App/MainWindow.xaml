@@ -157,6 +157,39 @@
                 </Grid>
             </TabItem>
 
+            <TabItem Header="スケジュール">
+                <Grid Margin="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="110" />
+                    </Grid.RowDefinitions>
+
+                    <TextBlock Grid.Row="0" Margin="0,0,0,8" TextWrapping="Wrap"
+                               Text="定時実行スケジュール（登録・取消は窓口チャットで。「月曜9時に◯◯して」と頼んでください）。発火したら実行キューへ入り、作業中は順番待ちして実行されます。" />
+
+                    <ListBox Grid.Row="1" x:Name="ScheduleList" Margin="0,0,0,8"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,2" />
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+
+                    <TextBlock Grid.Row="2" Text="実行キュー（発火済み・順番待ち）" FontWeight="Bold" Margin="0,0,0,4" />
+                    <ListBox Grid.Row="3" x:Name="ScheduleQueueList"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,2" />
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Grid>
+            </TabItem>
+
             <TabItem Header="共有ナレッジ">
                 <Grid Margin="4">
                     <Grid.RowDefinitions>

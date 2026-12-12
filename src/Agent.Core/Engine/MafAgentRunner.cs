@@ -1073,10 +1073,19 @@ public sealed class MafAgentRunner : IAgentRunner
     private static string PurposeSection(GoalFramework framework)
     {
         var lines = framework.Purpose.ToPromptLines().ToList();
-        return lines.Count == 0
+        var purpose = lines.Count == 0
             ? "- 目的: （未記録。長期ゴールの文面から判断すること）"
             : "- 目的（何のためにやるか。判断はこれに沿わせること）:\n"
               + string.Join("\n", lines.Select(l => $"  {l}"));
+        // 定時実行では、今回分（第N回）の仕事であることを全役割で共有する
+        if (framework.CurrentScheduleRunNumber is { } runNumber)
+        {
+            purpose += $"\n- 定時実行: この枠組みは定時実行で、現在は第{runNumber}回" +
+                       $"（発火 {framework.CurrentScheduleRunScheduledFor:yyyy/MM/dd HH:mm}）の実行中です。" +
+                       "長期ゴールは繰り返しの仕事そのもので、今回分の完了が達成の定義です。" +
+                       "前回までの成果物や記録があれば、差分を意識して今回分を仕上げてください。";
+        }
+        return purpose;
     }
 
     public async Task<RoadmapCreationResult> CreateRoadmapAsync(
@@ -2567,6 +2576,17 @@ public sealed class MafAgentRunner : IAgentRunner
           ループはアプリ起動時から常駐し、未完了ゴールがあれば自動で回る（開始ボタンは
           無い）。一時停止は再起動後も維持され、エラー停止からの復帰も resume_framework
           で行う。稼働状態は【現在の状態】の先頭行で確認できる。
+        - add_schedule: 「月曜9時に◯◯して」のような定時実行の依頼で使う。スケジュール
+          1つに枠組み1つが作られ、発火時刻までは開始しない。発火したら実行キューへ
+          入り、作業中・一時停止中・確認待ち中は順番待ちして実行される（並列実行は
+          しない）。実行回ごとにロードマップを作り直し、今回分が達成したら次回待ちに
+          戻る。登録前に add_goal と同じ作法で目的を深掘りし、曜日・時刻・繰り返し
+          （weekly／once）と合わせて引数に渡すこと。日付まで決まった一回限りは
+          onceAt に日時を入れる。
+        - list_schedules: 定時実行スケジュール一覧と実行キュー（次回発火時刻・実行待ち）
+          を見る（読み取り専用）。【現在の状態】にも同じ情報が載っている。
+        - cancel_schedule: 定時実行を取り消す。以後の発火と実行待ち分が止まる
+          （実行中の回はそのまま続く）。
         - knowledge_append／knowledge_update: 共有ナレッジへ書き込む。会話で得た
           人間関係・上司の情報（好み、読み手、判断の傾向）や、環境について分かった
           ことは、分類（人間関係・上司／環境／共通教訓／手続きの知恵）を選んで

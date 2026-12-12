@@ -611,6 +611,21 @@ public sealed class DummyAgentRunner : IAgentRunner
                 RaiseFrontDeskToolCalled("archive_goal");
                 toolResult = await bridge.ArchiveGoalAsync(archiveTitle, cancellationToken);
             }
+            else if (text.Contains("スケジュール一覧"))
+            {
+                RaiseFrontDeskToolCalled("list_schedules");
+                toolResult = await bridge.ListSchedulesAsync(cancellationToken);
+            }
+            else if (TryParseRegistryCommand(text, "スケジュール追加") is { } scheduleSpec)
+            {
+                RaiseFrontDeskToolCalled("add_schedule");
+                toolResult = await AddDummyScheduleAsync(bridge, scheduleSpec, cancellationToken);
+            }
+            else if (TryParseRegistryCommand(text, "スケジュール取消") is { } cancelTitle)
+            {
+                RaiseFrontDeskToolCalled("cancel_schedule");
+                toolResult = await bridge.CancelScheduleAsync(cancelTitle, cancellationToken);
+            }
             else if (TryParseRegistryCommand(text, "目的更新") is { } purposeWhy)
             {
                 RaiseFrontDeskToolCalled("update_goal_purpose");
@@ -760,6 +775,38 @@ public sealed class DummyAgentRunner : IAgentRunner
         var category = spec[..separator].Trim();
         var content = spec[(separator + 1)..].Trim();
         return _knowledge!.AppendKnowledge(category, content, KnowledgeRole.Front);
+    }
+
+    /// <summary>
+    /// ダミー窓口の「スケジュール追加: [一回限り] 曜日 時刻 タイトル（目的: 〜）」を処理する。
+    /// 例: スケジュール追加: 月 09:00 週次レポートを作成する
+    /// 解釈は本物の窓口が担うため、ここでは決定的な形式だけを受ける。
+    /// </summary>
+    private static async Task<string> AddDummyScheduleAsync(
+        IFrontDeskActions bridge, string spec, CancellationToken cancellationToken)
+    {
+        var parts = spec.Split(new[] { ' ', '　' },
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var recurrence = "weekly";
+        var index = 0;
+        if (parts.Length > 0 && parts[0] is "一回限り" or "1回限り")
+        {
+            recurrence = "once";
+            index = 1;
+        }
+        if (parts.Length < index + 3)
+        {
+            return "形式は「スケジュール追加: 曜日 時刻 タイトル」です" +
+                   "（例: スケジュール追加: 月 09:00 週次レポートを作成する）。" +
+                   "一回限りは先頭に「一回限り」を付けます。";
+        }
+        var daysOfWeek = parts[index];
+        var timeOfDay = parts[index + 1];
+        var (title, purpose) = SplitDummyGoalTitleAndPurpose(
+            string.Join(" ", parts.Skip(index + 2)));
+        return await bridge.AddScheduleAsync(
+            title, null, purpose, daysOfWeek, timeOfDay, recurrence, null,
+            cancellationToken);
     }
 
     /// <summary>「キーワード: 値」形式の登録簿コマンドを解析する（当たらなければ null）。</summary>

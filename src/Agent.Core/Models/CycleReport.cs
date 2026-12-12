@@ -68,6 +68,13 @@ public sealed class CycleReport
     public string? RoadmapNote { get; set; }
     /// <summary>このサイクルで長期ゴールが達成（Achieved）に遷移したか。</summary>
     public bool LongTermGoalAchieved { get; set; }
+    /// <summary>
+    /// 定時実行の実行回（第N回。Issue #32）。通常のサイクルや旧 state.json では null。
+    /// 定時実行であることと実行回・発火時刻を報告詳細とゴールツリーで示すために刻む。
+    /// </summary>
+    public int? ScheduleRunNumber { get; set; }
+    /// <summary>定時実行の予定時刻（発火時刻）。通常のサイクルでは null。</summary>
+    public DateTimeOffset? ScheduleScheduledFor { get; set; }
     /// <summary>次の短期ゴール案。</summary>
     public string NextProposal { get; set; } = string.Empty;
     /// <summary>長期ゴールの変更提案（根拠付き）。なければ null。</summary>

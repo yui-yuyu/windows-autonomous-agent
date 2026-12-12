@@ -21,6 +21,10 @@ public enum SupervisorInterventionKind
     GoalArchived,
     /// <summary>既存枠組みの目的の更新（update_goal_purpose）。</summary>
     GoalPurposeUpdated,
+    /// <summary>定時実行スケジュールの登録（add_schedule）。</summary>
+    ScheduleAdded,
+    /// <summary>定時実行スケジュールの取消（cancel_schedule）。</summary>
+    ScheduleCancelled,
 }
 
 /// <summary>

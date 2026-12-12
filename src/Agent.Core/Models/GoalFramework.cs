@@ -161,6 +161,28 @@ public sealed class GoalFramework
     /// <summary>この枠組みで完了したサイクル数（サイクル番号は枠組み単位で数える）。</summary>
     public int CycleCount { get; set; }
 
+    /// <summary>
+    /// 定時実行スケジュールの Id（Issue #32）。スケジュール枠組みでは、
+    /// 長期ゴールは繰り返しの仕事そのもので、発火のたびに実行回が増える。
+    /// 通常の枠組みでは null。旧 state.json でも null。
+    /// </summary>
+    public string? ScheduleId { get; set; }
+
+    /// <summary>定時実行の通算実行回数（開始した回数。次回はこの値+1 回目）。</summary>
+    public int ScheduleRunCount { get; set; }
+
+    /// <summary>
+    /// 現在実行中の定時実行の回（第N回）。実行中でなければ null
+    /// （次回待ち・未実行）。報告へ実行回を刻むための現在値。
+    /// </summary>
+    public int? CurrentScheduleRunNumber { get; set; }
+
+    /// <summary>現在実行中の定時実行の予定時刻（発火時刻）。実行中でなければ null。</summary>
+    public DateTimeOffset? CurrentScheduleRunScheduledFor { get; set; }
+
+    /// <summary>直近の定時実行が今回分を達成して次回待ちへ戻った日時。</summary>
+    public DateTimeOffset? LastScheduleRunCompletedAt { get; set; }
+
     /// <summary>この枠組みの累計トークン消費（入力）。全体累計は AgentState 側に持つ。</summary>
     public long TotalInputTokens { get; set; }
     /// <summary>この枠組みの累計トークン消費（出力）。</summary>

@@ -64,6 +64,7 @@ public sealed class GoalCycleEngine
     private readonly IAgentRunner _runner;
     private readonly AgentState _state;
     private readonly int _maxFeasibilityRounds;
+    private readonly Func<DateTimeOffset> _clock;
     private readonly object _instructionLock = new();
 
     // ライブ更新用の実行中コンテキスト（サイクルは同時に1つだけ走る前提）
@@ -96,15 +97,22 @@ public sealed class GoalCycleEngine
     private readonly object _loopLock = new();
     private CancellationTokenSource? _loopCts;
     private Task? _loopTask;
+    // 定時実行の発火判定は、サイクル実行中でもキューへ溜められるよう
+    // ループ本体とは別のタスクで定期的に回す（Issue #32）
+    private Task? _scheduleCheckTask;
+    private readonly object _scheduleLock = new();
     private EngineRunState _runState = EngineRunState.Waiting;
     private string? _loopError;
 
     public GoalCycleEngine(
-        IAgentRunner runner, AgentState state, int maxFeasibilityRounds = 2)
+        IAgentRunner runner, AgentState state, int maxFeasibilityRounds = 2,
+        Func<DateTimeOffset>? clock = null)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _state = state ?? throw new ArgumentNullException(nameof(state));
         _maxFeasibilityRounds = Math.Max(0, maxFeasibilityRounds);
+        // 時刻判定は差し替え可能にする（定時実行の発火判定をテストで再現するため）
+        _clock = clock ?? (() => DateTimeOffset.Now);
 
         // ランナーからの途中経過（ステップ記録・API 呼び出し完了）を、
         // サイクルの文脈を付けて画面向けイベントへ中継する
@@ -308,6 +316,11 @@ public sealed class GoalCycleEngine
     public event Action<EngineRunState>? RunStateChanged;
     /// <summary>常駐ループが例外で停止したときに発行する（画面・トレイ通知用）。</summary>
     public event Action<string>? LoopFailed;
+    /// <summary>スケジュール／実行キューが変わったときに発行する（画面の表示更新用）。</summary>
+    public event Action? ScheduleChanged;
+
+    /// <summary>エンジンの現在時刻（定時実行の発火判定に使う。テストでは差し替え可能）。</summary>
+    public DateTimeOffset Now => _clock();
 
     /// <summary>
     /// 一時停止する。実行中のサイクルは最後まで回し、終わったところで止まる
@@ -364,19 +377,25 @@ public sealed class GoalCycleEngine
         {
             return EngineRunState.WaitingForSupervisor;
         }
-        return HasRunnableFramework()
+        return HasRunnableFramework() || _state.ScheduleQueue.Count > 0
             ? EngineRunState.Running
             : EngineRunState.Waiting;
     }
 
-    /// <summary>アクティブな枠組みがサイクルを回せる状態かどうか。</summary>
+    /// <summary>
+    /// アクティブな枠組みがサイクルを回せる状態かどうか。
+    /// 定時実行の枠組みは、実行回が始まっている間だけ回せる（発火前・次回待ちは
+    /// 手動で切り替えても回らず、発火を待つ）。
+    /// </summary>
     private bool HasRunnableFramework()
     {
         var framework = _state.ActiveFramework;
         return framework is not null
                && framework.Status != GoalFrameworkStatus.Archived
                && framework.Status != GoalFrameworkStatus.Achieved
-               && framework.Goal.Status != LongTermGoalStatus.Achieved;
+               && framework.Goal.Status != LongTermGoalStatus.Achieved
+               && (framework.ScheduleId is null
+                   || framework.CurrentScheduleRunNumber is not null);
     }
 
     /// <summary>
@@ -397,8 +416,30 @@ public sealed class GoalCycleEngine
             _loopCts = new CancellationTokenSource();
             var token = _loopCts.Token;
             _loopTask = Task.Run(() => RunLoopAsync(token));
+            _scheduleCheckTask = Task.Run(() => RunScheduleCheckAsync(token));
         }
         SetRunState(ComputeRunState());
+    }
+
+    /// <summary>
+    /// 定時実行の発火判定を定期的に回す（Issue #32）。サイクル実行中・一時停止中・
+    /// 確認待ち中でも発火分を実行キューへ溜めるための、ループ本体とは別のタスク。
+    /// 判定自体は LLM を呼ばないため、常時回しても消費は無い。
+    /// </summary>
+    private async Task RunScheduleCheckAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                CheckSchedules();
+                await Task.Delay(500, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // アプリ完全終了による協調的キャンセルは正常系
+        }
     }
 
     /// <summary>
@@ -408,10 +449,12 @@ public sealed class GoalCycleEngine
     public async Task StopLoopAsync()
     {
         Task? task;
+        Task? scheduleCheckTask;
         CancellationTokenSource? cts;
         lock (_loopLock)
         {
             task = _loopTask;
+            scheduleCheckTask = _scheduleCheckTask;
             cts = _loopCts;
         }
         if (task is null)
@@ -422,6 +465,10 @@ public sealed class GoalCycleEngine
         try
         {
             await task;
+            if (scheduleCheckTask is not null)
+            {
+                await scheduleCheckTask;
+            }
         }
         catch (OperationCanceledException)
         {
@@ -432,6 +479,7 @@ public sealed class GoalCycleEngine
             if (_loopTask == task)
             {
                 _loopTask = null;
+                _scheduleCheckTask = null;
                 _loopCts?.Dispose();
                 _loopCts = null;
             }
@@ -1015,6 +1063,9 @@ public sealed class GoalCycleEngine
             ProgressNote = $"長期ゴール『{Fw.Goal.Title}』へ1サイクル前進（通算 {cycleNumber} サイクル）。",
             RoadmapStepId = goal.RoadmapStepId,
             RoadmapStepTitle = ResolveStepTitle(goal.RoadmapStepId),
+            // 定時実行のサイクルには実行回と発火時刻を刻む（Issue #32）
+            ScheduleRunNumber = Fw.CurrentScheduleRunNumber,
+            ScheduleScheduledFor = Fw.CurrentScheduleRunScheduledFor,
             NextProposal = Fw.Backlog
                 .Where(i => i.Status == BacklogItemStatus.Pending)
                 .OrderBy(i => i.Priority)
@@ -1080,9 +1131,16 @@ public sealed class GoalCycleEngine
             }
             // 進捗メモにもロードマップの現在地を残す（評価の成否にかかわらず）
             report.ProgressNote =
+                (report.ScheduleRunNumber is { } runNumber
+                    ? $"定時実行 第{runNumber}回（発火 {report.ScheduleScheduledFor:yyyy/MM/dd HH:mm}）: "
+                    : string.Empty) +
                 $"長期ゴール『{Fw.Goal.Title}』へ1サイクル前進（通算 {cycleNumber} サイクル）。" +
                 $"ロードマップはステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了。" +
-                (report.LongTermGoalAchieved ? "長期ゴールを達成しました。" : string.Empty);
+                (report.LongTermGoalAchieved
+                    ? Fw.ScheduleId is not null
+                        ? "今回分を達成し、次回待ちへ戻ります。"
+                        : "長期ゴールを達成しました。"
+                    : string.Empty);
             // 評価で増えたトークンを報告へ反映する
             report.InputTokens = cycleUsage.InputTokens;
             report.OutputTokens = cycleUsage.OutputTokens;
@@ -1189,6 +1247,11 @@ public sealed class GoalCycleEngine
             // 生成結果の紐づけはエンジン側でも保証する（ランナーの返し間違いに引きずられない）
             created.Roadmap.GoalId = goal.Id;
             created.Roadmap.GoalVersion = goal.Version;
+            // 定時実行ではロードマップを実行回ごとに作り直すため、版を実行回に揃える
+            if (Fw.CurrentScheduleRunNumber is { } runNumber)
+            {
+                created.Roadmap.Version = runNumber;
+            }
             Fw.Roadmap = created.Roadmap;
             if (created.GoalCompletionCriteria.Count > 0)
             {
@@ -1289,8 +1352,26 @@ public sealed class GoalCycleEngine
             Fw.Status = GoalFrameworkStatus.Achieved;
             Fw.UpdatedAt = DateTimeOffset.Now;
             report.LongTermGoalAchieved = true;
-            Log?.Invoke($"[cycle {cycleNumber}] 長期ゴール『{Fw.Goal.Title}』を達成しました。" +
-                        "全ステップ完了かつ完了条件を満たしたため、完了報告を出して待機へ戻ります。");
+            if (Fw.ScheduleId is not null && Fw.CurrentScheduleRunNumber is { } runNumber)
+            {
+                // 定時実行: 今回分が達成したら次回待ちへ戻る。次回発火までは
+                // 待機して LLM を呼ばず、発火で新しい実行回が始まる（Issue #32）
+                Fw.LastScheduleRunCompletedAt = DateTimeOffset.Now;
+                Fw.CurrentScheduleRunNumber = null;
+                Fw.CurrentScheduleRunScheduledFor = null;
+                var schedule = _state.FindSchedule(Fw.ScheduleId);
+                var nextNote = schedule is { Enabled: true }
+                               && ScheduleCalculator.NextFireAt(schedule, _clock()) is { } next
+                    ? $"次回は {next:yyyy/MM/dd HH:mm} に発火します。"
+                    : "有効な次回発火はありません。";
+                Log?.Invoke($"[cycle {cycleNumber}] 定時実行 第{runNumber}回『{Fw.Goal.Title}』が" +
+                            $"今回分を達成し、次回待ちへ戻ります。{nextNote}");
+            }
+            else
+            {
+                Log?.Invoke($"[cycle {cycleNumber}] 長期ゴール『{Fw.Goal.Title}』を達成しました。" +
+                            "全ステップ完了かつ完了条件を満たしたため、完了報告を出して待機へ戻ります。");
+            }
         }
 
         var noteLines = new List<string>
@@ -1769,6 +1850,8 @@ public sealed class GoalCycleEngine
             Attempts = new List<CycleAttempt>(_activeAttempts),
             Phases = new List<PhaseRecord>(_activePhases),
             ProgressNote = "上司の介入で中止しました。次サイクルで改めて計画します。",
+            ScheduleRunNumber = Fw.CurrentScheduleRunNumber,
+            ScheduleScheduledFor = Fw.CurrentScheduleRunScheduledFor,
             InterventionNote = $"上司の介入により中止: {reason}",
             InputTokens = usage.InputTokens,
             OutputTokens = usage.OutputTokens,
@@ -2071,6 +2154,17 @@ public sealed class GoalCycleEngine
             target.Goal.Status = LongTermGoalStatus.Suspended;
             target.Goal.UpdatedAt = DateTimeOffset.Now;
         }
+        // 定時実行の枠組みをアーカイブしたら、スケジュールも止めて
+        // 実行待ち分を取り除く（記録は残る）
+        if (target.ScheduleId is { } scheduleId
+            && _state.FindSchedule(scheduleId) is { } schedule)
+        {
+            schedule.Enabled = false;
+            schedule.CancelledAt ??= _clock();
+            _state.ScheduleQueue.RemoveAll(q => q.ScheduleId == scheduleId);
+            target.CurrentScheduleRunNumber = null;
+            target.CurrentScheduleRunScheduledFor = null;
+        }
         target.UpdatedAt = DateTimeOffset.Now;
         if (wasActive)
         {
@@ -2124,11 +2218,237 @@ public sealed class GoalCycleEngine
         }
     }
 
+    // ------------------------------------------------------------------
+    // 定時実行（スケジュール実行、Issue #32）
+    // スケジュール1つに枠組み1つ。常駐ループが時刻を見て発火分を実行キューへ
+    // 入れ、作業中・一時停止中・確認待ち中は順番待ちする（並列実行はしない）。
+    // 実行回ごとにロードマップを作り直し、今回分が達成したら次回待ちへ戻る。
+    // ------------------------------------------------------------------
+
     /// <summary>
-    /// 常駐ループ本体（Issue #31）。アプリ起動時から回り続け、未完了ゴールが
-    /// あればサイクルを回し、無ければ待機するだけ（LLM は呼ばない）。
-    /// 確認待ち・一時停止の間も待機し、条件が解けたら自動で再開する。
-    /// ゴール登録・切り替えで別の枠組みがアクティブになれば、その枠組みで回る。
+    /// 定時実行スケジュールを登録する。枠組みを1つ作るが、発火時刻までは
+    /// 開始しない（アクティブ化もしない）。目的は窓口の深掘りで聞き取った
+    /// 内容を渡し、毎回の実行で共通に使う。
+    /// </summary>
+    public (GoalSchedule Schedule, GoalFramework Framework) AddSchedule(
+        string title, string? description, GoalPurpose? purpose,
+        ScheduleRecurrence recurrence, IReadOnlyList<DayOfWeek> daysOfWeek,
+        string timeOfDay, DateTimeOffset? onceAt)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            throw new ArgumentException("長期ゴールのタイトルが空です。", nameof(title));
+        }
+        if (onceAt is null && daysOfWeek.Count == 0)
+        {
+            throw new ArgumentException("発火する曜日が指定されていません。", nameof(daysOfWeek));
+        }
+        if (onceAt is null && ScheduleCalculator.ParseTimeOfDay(timeOfDay) is null)
+        {
+            throw new ArgumentException(
+                $"発火時刻を解釈できません: {timeOfDay}（\"HH:mm\" 形式で指定してください）",
+                nameof(timeOfDay));
+        }
+        var framework = GoalFramework.Create(
+            title, description ?? string.Empty, purpose ?? new GoalPurpose());
+        var schedule = new GoalSchedule
+        {
+            FrameworkId = framework.Id,
+            Recurrence = recurrence,
+            DaysOfWeek = daysOfWeek.Distinct().ToList(),
+            TimeOfDay = onceAt is { } at
+                ? at.ToString("HH:mm")
+                : ScheduleCalculator.ParseTimeOfDay(timeOfDay)!.Value.ToString("HH:mm"),
+            OnceAt = onceAt,
+            Enabled = true,
+            CreatedAt = _clock(),
+        };
+        framework.ScheduleId = schedule.Id;
+        _state.Frameworks.Add(framework);
+        _state.Schedules.Add(schedule);
+        RecordIntervention(framework, SupervisorInterventionKind.ScheduleAdded,
+            $"定時実行を登録しました: {ScheduleCalculator.Describe(schedule)}『{framework.Goal.Title}』");
+        _state.LastUpdatedAt = _clock();
+        FrameworkChanged?.Invoke();
+        SafeInvoke(() => ScheduleChanged?.Invoke());
+        return (schedule, framework);
+    }
+
+    /// <summary>
+    /// スケジュールを取り消す（スケジュール Id／枠組み Id／長期ゴールタイトルで指定）。
+    /// 以後の発火を止め、実行待ち分も取り除く。実行中の回はそのまま続く。
+    /// 枠組みと記録は残る。
+    /// </summary>
+    public (GoalSchedule Schedule, GoalFramework? Framework) CancelSchedule(
+        string scheduleIdOrFrameworkIdOrTitle)
+    {
+        var schedule = FindSchedule(scheduleIdOrFrameworkIdOrTitle)
+                       ?? throw new InvalidOperationException(
+                           $"スケジュールが見つかりません: {scheduleIdOrFrameworkIdOrTitle}");
+        var framework = _state.FindFramework(schedule.FrameworkId);
+        var removed = _state.ScheduleQueue.RemoveAll(q => q.ScheduleId == schedule.Id);
+        schedule.Enabled = false;
+        schedule.CancelledAt = _clock();
+        RecordIntervention(framework, SupervisorInterventionKind.ScheduleCancelled,
+            $"定時実行を取り消しました: {ScheduleCalculator.Describe(schedule)}" +
+            $"『{framework?.Goal.Title ?? schedule.FrameworkId}』" +
+            (removed > 0 ? $"（実行待ち {removed} 件も取り除きました）" : string.Empty));
+        _state.LastUpdatedAt = _clock();
+        FrameworkChanged?.Invoke();
+        SafeInvoke(() => ScheduleChanged?.Invoke());
+        return (schedule, framework);
+    }
+
+    /// <summary>スケジュール Id／枠組み Id／長期ゴールタイトルでスケジュールを探す。</summary>
+    public GoalSchedule? FindSchedule(string? scheduleIdOrFrameworkIdOrTitle)
+    {
+        if (string.IsNullOrWhiteSpace(scheduleIdOrFrameworkIdOrTitle))
+        {
+            return null;
+        }
+        var key = scheduleIdOrFrameworkIdOrTitle.Trim();
+        return _state.Schedules.FirstOrDefault(s => s.Id == key)
+               ?? _state.Schedules.FirstOrDefault(s => s.FrameworkId == key)
+               ?? _state.Schedules.FirstOrDefault(s =>
+                   _state.FindFramework(s.FrameworkId)?.Goal.Title == key);
+    }
+
+    /// <summary>
+    /// 発火時刻を過ぎたスケジュールを実行キューへ入れる（常駐ループが毎回呼ぶ）。
+    /// 寝過ごしは直近1回分だけ入れる。同じスケジュールの実行待ちが既にあれば
+    /// 集約して二重に入れない。一時停止中・確認待ち中・作業中でもキューへは
+    /// 入り、条件が解けたときに順番に実行される。
+    /// </summary>
+    public void CheckSchedules()
+    {
+        lock (_scheduleLock)
+        {
+            var now = _clock();
+            var changed = false;
+            foreach (var schedule in _state.Schedules.Where(s => s.Enabled).ToList())
+            {
+                var due = ScheduleCalculator.DueOccurrence(schedule, now);
+                if (due is null)
+                {
+                    continue;
+                }
+                schedule.LastFiredScheduledFor = due;
+                schedule.LastFiredAt = now;
+                changed = true;
+                var framework = _state.FindFramework(schedule.FrameworkId);
+                if (framework is null || framework.Status == GoalFrameworkStatus.Archived)
+                {
+                    schedule.Enabled = false;
+                    Log?.Invoke($"定時実行『{framework?.Goal.Title ?? schedule.FrameworkId}』は" +
+                                "枠組みが無い／アーカイブ済みのため、スケジュールを無効化しました。");
+                    continue;
+                }
+                if (_state.ScheduleQueue.Any(q => q.ScheduleId == schedule.Id))
+                {
+                    Log?.Invoke($"定時実行『{framework.Goal.Title}』が発火しましたが、" +
+                                "実行待ちが既にあるため1件に集約しました。");
+                    continue;
+                }
+                _state.ScheduleQueue.Add(new ScheduledRunQueueItem
+                {
+                    ScheduleId = schedule.Id,
+                    FrameworkId = framework.Id,
+                    ScheduledFor = due.Value,
+                    EnqueuedAt = now,
+                });
+                Log?.Invoke($"定時実行『{framework.Goal.Title}』が発火し、実行キューへ入りました" +
+                            $"（予定 {due:yyyy/MM/dd HH:mm}／キュー {_state.ScheduleQueue.Count} 件）。");
+            }
+            if (changed)
+            {
+                _state.LastUpdatedAt = now;
+                SafeInvoke(() => ScheduleChanged?.Invoke());
+            }
+        }
+    }
+
+    /// <summary>
+    /// 実行キューの先頭を取り出して実行回を開始する。開始できたら true。
+    /// 無効化されたスケジュールやアーカイブ済み枠組みの分は捨てて次を見る。
+    /// </summary>
+    private bool TryStartNextQueuedRun()
+    {
+        lock (_scheduleLock)
+        {
+            while (_state.ScheduleQueue.Count > 0)
+            {
+                var item = _state.ScheduleQueue[0];
+                var schedule = _state.FindSchedule(item.ScheduleId);
+                var framework = _state.FindFramework(item.FrameworkId);
+                _state.ScheduleQueue.RemoveAt(0);
+                if (schedule is null || framework is null
+                    || framework.Status == GoalFrameworkStatus.Archived
+                    || (!schedule.Enabled && schedule.CancelledAt is not null))
+                {
+                    Log?.Invoke($"実行キューの定時実行（予定 {item.ScheduledFor:yyyy/MM/dd HH:mm}）は" +
+                                "スケジュール取消／枠組み不在のため実行しません。");
+                    SafeInvoke(() => ScheduleChanged?.Invoke());
+                    continue;
+                }
+                StartScheduledRun(schedule, framework, item);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 定時実行の新しい実行回を開始する。実行回を数え上げ、ロードマップを
+    /// 作り直せる状態（前回の達成を解く）にして枠組みをアクティブにする。
+    /// ワーカー／プランナーの文脈は枠組み単位で維持されるため、回をまたいで
+    /// 引き継がれる。一回限りは実行開始で無効化する。
+    /// </summary>
+    private void StartScheduledRun(
+        GoalSchedule schedule, GoalFramework framework, ScheduledRunQueueItem item)
+    {
+        var previous = _state.ActiveFramework;
+        if (previous is not null && previous.Id != framework.Id
+            && previous.Status == GoalFrameworkStatus.Active)
+        {
+            previous.Status = GoalFrameworkStatus.Suspended;
+            if (previous.Goal.Status == LongTermGoalStatus.Active)
+            {
+                previous.Goal.Status = LongTermGoalStatus.Suspended;
+                previous.Goal.UpdatedAt = DateTimeOffset.Now;
+            }
+            previous.UpdatedAt = DateTimeOffset.Now;
+        }
+
+        framework.ScheduleRunCount++;
+        framework.CurrentScheduleRunNumber = framework.ScheduleRunCount;
+        framework.CurrentScheduleRunScheduledFor = item.ScheduledFor;
+        framework.Roadmap = null;
+        framework.PendingRetryGoalId = null;
+        // 前回の落選候補は今回の計画へ持ち込まない
+        framework.Backlog.RemoveAll(b => b.Status == BacklogItemStatus.Pending);
+        framework.Goal.Status = LongTermGoalStatus.Active;
+        framework.Goal.UpdatedAt = DateTimeOffset.Now;
+        framework.Status = GoalFrameworkStatus.Active;
+        framework.UpdatedAt = DateTimeOffset.Now;
+        _state.ActiveFrameworkId = framework.Id;
+        if (schedule.Recurrence == ScheduleRecurrence.Once)
+        {
+            schedule.Enabled = false;
+        }
+        _state.LastUpdatedAt = _clock();
+        Log?.Invoke($"定時実行 第{framework.CurrentScheduleRunNumber}回『{framework.Goal.Title}』を" +
+                    $"開始します（予定 {item.ScheduledFor:yyyy/MM/dd HH:mm}）。" +
+                    "ロードマップは今回分として作り直します。");
+        FrameworkChanged?.Invoke();
+        SafeInvoke(() => ScheduleChanged?.Invoke());
+    }
+
+    /// <summary>
+    /// 常駐ループ本体（Issue #31、定時実行は #32）。アプリ起動時から回り続け、
+    /// 未完了ゴールがあればサイクルを回し、無ければ待機するだけ（LLM は呼ばない）。
+    /// 定時実行は毎回時刻を見て発火分を実行キューへ入れ、作業中・一時停止中・
+    /// 確認待ち中は順番待ちさせる（並列実行はしない）。現在の枠組みが回せない
+    /// 状態（達成・次回待ち・アクティブ無し）になったらキューの先頭を開始する。
     /// 例外で落ちた場合はエラー停止として記録し、Resume（窓口の再開指示）で
     /// 再起動するまで止まったままにする（無限リトライでトークンを燃やさない）。
     /// </summary>
@@ -2139,23 +2459,9 @@ public sealed class GoalCycleEngine
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                if (!HasRunnableFramework())
-                {
-                    var framework = _state.ActiveFramework;
-                    if (!announcedWaiting)
-                    {
-                        Log?.Invoke(framework is null
-                            ? "アクティブな枠組みが無いため、ゴールの登録を待機します。"
-                            : $"枠組み『{framework.Goal.Title}』は{(framework.Status == GoalFrameworkStatus.Archived ? "アーカイブ済み" : "達成済み")}のため、切り替えを待機します。");
-                        announcedWaiting = true;
-                    }
-                    SetRunState(IsPaused
-                        ? EngineRunState.Paused
-                        : EngineRunState.Waiting);
-                    await Task.Delay(500, cancellationToken);
-                    continue;
-                }
-                announcedWaiting = false;
+                // 定時実行の発火判定は、一時停止・確認待ち・作業中でも行い、
+                // 発火分はキューに溜める（再開・応答・作業完了後に順番に実行）
+                CheckSchedules();
 
                 if (IsPaused)
                 {
@@ -2171,6 +2477,24 @@ public sealed class GoalCycleEngine
                     await Task.Delay(500, cancellationToken);
                     continue;
                 }
+
+                if (!HasRunnableFramework() && !TryStartNextQueuedRun())
+                {
+                    var framework = _state.ActiveFramework;
+                    if (!announcedWaiting)
+                    {
+                        Log?.Invoke(framework is null
+                            ? "アクティブな枠組みが無いため、ゴールの登録を待機します。"
+                            : framework.ScheduleId is not null
+                                ? $"定時実行『{framework.Goal.Title}』は次回発火を待機します。"
+                                : $"枠組み『{framework.Goal.Title}』は{(framework.Status == GoalFrameworkStatus.Archived ? "アーカイブ済み" : "達成済み")}のため、切り替えを待機します。");
+                        announcedWaiting = true;
+                    }
+                    SetRunState(EngineRunState.Waiting);
+                    await Task.Delay(500, cancellationToken);
+                    continue;
+                }
+                announcedWaiting = false;
 
                 SetRunState(EngineRunState.Running);
                 await RunOneCycleAsync(cancellationToken);

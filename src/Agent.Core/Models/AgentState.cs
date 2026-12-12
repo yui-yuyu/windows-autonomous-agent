@@ -46,6 +46,29 @@ public sealed class AgentState
     /// </summary>
     public bool IsPaused { get; set; }
 
+    /// <summary>
+    /// 定時実行のスケジュール一覧（Issue #32）。スケジュール1つに枠組み1つで、
+    /// 時刻になったら常駐ループが実行キューへ入れる。旧 state.json では空。
+    /// </summary>
+    public List<GoalSchedule> Schedules { get; set; } = new();
+
+    /// <summary>
+    /// 発火済みで実行待ちの定時実行キュー（Issue #32）。作業中・一時停止中・
+    /// 確認待ち中はここに溜まり、条件が解けたら先頭から順番に実行される
+    /// （並列実行はしない）。同じスケジュールの分は1件に集約する。
+    /// </summary>
+    public List<ScheduledRunQueueItem> ScheduleQueue { get; set; } = new();
+
+    /// <summary>枠組みに紐づくスケジュール（無ければ null）。</summary>
+    public GoalSchedule? FindScheduleForFramework(string frameworkId) =>
+        Schedules.FirstOrDefault(s => s.FrameworkId == frameworkId);
+
+    /// <summary>Id でスケジュールを探す（無ければ null）。</summary>
+    public GoalSchedule? FindSchedule(string? scheduleId) =>
+        scheduleId is null
+            ? null
+            : Schedules.FirstOrDefault(s => s.Id == scheduleId);
+
     /// <summary>アクティブな枠組み（無ければ null）。</summary>
     [JsonIgnore]
     public GoalFramework? ActiveFramework =>

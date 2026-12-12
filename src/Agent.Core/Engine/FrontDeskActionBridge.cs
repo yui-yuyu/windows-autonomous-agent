@@ -25,7 +25,7 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
     public Task<string> GetStatusAsync(CancellationToken cancellationToken)
     {
         return Task.FromResult(FrontStatusSnapshot.Build(
-            State, _engine.Phase, _engine.RunState, _engine.LoopError));
+            State, _engine.Phase, _engine.RunState, _engine.LoopError, _engine.Now));
     }
 
     public Task<string> ListGoalsAsync(CancellationToken cancellationToken)
@@ -188,6 +188,113 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         return Task.FromResult(wasError
             ? $"エラー停止（{loopError}）からループを再起動して再開しました。"
             : "フレームワークを再開しました。未完了ゴールがあれば自動でサイクルが回ります。");
+    }
+
+    public Task<string> AddScheduleAsync(
+        string title, string? description, GoalPurpose purpose,
+        string? daysOfWeek, string? timeOfDay, string? recurrence, string? onceAt,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return Task.FromResult("長期ゴールのタイトルが空だったため、登録しませんでした。");
+        }
+        var parsedRecurrence = ScheduleCalculator.ParseRecurrence(recurrence);
+        if (parsedRecurrence is null)
+        {
+            return Task.FromResult(
+                $"繰り返し方を解釈できませんでした: {recurrence}。" +
+                "weekly（毎週）または once（一回限り）で指定してください。登録していません。");
+        }
+        DateTimeOffset? parsedOnceAt = null;
+        if (!string.IsNullOrWhiteSpace(onceAt))
+        {
+            // 日時はローカル時刻の壁時計として解釈し、エンジンの現在時刻の
+            // オフセットを付ける（実行環境のタイムゾーン設定に引きずられない）
+            if (!DateTime.TryParse(onceAt.Trim(), out var wallClock))
+            {
+                return Task.FromResult(
+                    $"一回限りの発火日時を解釈できませんでした: {onceAt}。" +
+                    "\"2026-12-14 09:00\" のような形式で指定してください。登録していません。");
+            }
+            var at = new DateTimeOffset(
+                DateTime.SpecifyKind(wallClock, DateTimeKind.Unspecified),
+                _engine.Now.Offset);
+            parsedOnceAt = at;
+            parsedRecurrence = ScheduleRecurrence.Once;
+            if (at <= _engine.Now)
+            {
+                return Task.FromResult(
+                    $"一回限りの発火日時 {at:yyyy/MM/dd HH:mm} は既に過ぎているため、登録しませんでした。" +
+                    "未来の日時を指定してください。");
+            }
+        }
+        var days = new List<DayOfWeek>();
+        if (parsedOnceAt is null)
+        {
+            var parsedDays = ScheduleCalculator.ParseDaysOfWeek(daysOfWeek);
+            if (parsedDays is null)
+            {
+                return Task.FromResult(
+                    $"発火する曜日を解釈できませんでした: {daysOfWeek}。" +
+                    "「月」「月・水・金」「平日」のような形式で指定してください。登録していません。");
+            }
+            days = parsedDays;
+            if (ScheduleCalculator.ParseTimeOfDay(timeOfDay) is null)
+            {
+                return Task.FromResult(
+                    $"発火時刻を解釈できませんでした: {timeOfDay}。" +
+                    "\"09:00\" のような形式で指定してください。登録していません。");
+            }
+        }
+        try
+        {
+            var (schedule, framework) = _engine.AddSchedule(
+                title, description, purpose, parsedRecurrence.Value, days,
+                timeOfDay ?? string.Empty, parsedOnceAt);
+            var next = ScheduleCalculator.NextFireAt(schedule, _engine.Now);
+            var nextNote = next is { } nextAt
+                ? $"次回は {nextAt:yyyy/MM/dd}({ScheduleCalculator.DayLabel(nextAt.DayOfWeek)}) {nextAt:HH:mm} に発火します。"
+                : "次回発火は未定です。";
+            var purposeNote = framework.Purpose.IsEmpty
+                ? "目的は未記録です。深掘りで聞き取れたら update_goal_purpose で記録してください。"
+                : "目的も枠組みに記録しました（毎回の実行で共通に使われます）。";
+            return Task.FromResult(
+                $"定時実行『{framework.Goal.Title}』を登録しました" +
+                $"（{ScheduleCalculator.Describe(schedule)}）。{nextNote}" +
+                "発火したら実行キューへ入り、作業中なら順番待ちして実行されます。" +
+                purposeNote);
+        }
+        catch (ArgumentException ex)
+        {
+            return Task.FromResult($"定時実行を登録できませんでした: {ex.Message}");
+        }
+    }
+
+    public Task<string> ListSchedulesAsync(CancellationToken cancellationToken)
+    {
+        return Task.FromResult(FrontStatusSnapshot.BuildScheduleList(State, _engine.Now));
+    }
+
+    public Task<string> CancelScheduleAsync(
+        string scheduleIdOrFrameworkIdOrTitle, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var (schedule, framework) = _engine.CancelSchedule(
+                scheduleIdOrFrameworkIdOrTitle);
+            var runningNote = framework?.CurrentScheduleRunNumber is { } runNumber
+                ? $"実行中の第{runNumber}回はそのまま続きます。"
+                : string.Empty;
+            return Task.FromResult(
+                $"定時実行『{framework?.Goal.Title ?? schedule.FrameworkId}』" +
+                $"（{ScheduleCalculator.Describe(schedule)}）を取り消しました。" +
+                "以後の発火は止まり、実行待ち分も取り除きました。" + runningNote);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Task.FromResult($"定時実行を取り消せませんでした: {ex.Message}");
+        }
     }
 
     public async Task<string> RespondAttentionAsync(

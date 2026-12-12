@@ -12,6 +12,11 @@ namespace Agent.Core.Engine;
 /// - ロードマップは固定の3ステップを返し、評価は「そのサイクルの短期ゴールが紐づく
 ///   ステップを、検証合格なら完了にする」規則で進める。そのため素直に回すと
 ///   4サイクル目（3サイクル目の確認待ちへ承認で応答した後）に長期ゴール達成まで届く。
+/// - 検証基準の実現可能性（Issue #27）: 基準の文面にマーカーがある場合に決定的に再現する。
+///   「（ツールで実現不可能）」を含む基準は実行冒頭に申告され、プランナー判断で
+///   実現可能な基準へ修正されて合格まで進む。「（申告を退ける）」を含む基準は申告が
+///   却下され、そのまま実行して合格する。「（往復上限）」を含む基準は修正後もマーカーが
+///   残るため申告が繰り返され、往復上限で確認待ちになる。
 /// - 共有ナレッジ（Issue #25）: KnowledgeStore が渡された場合、各役割の呼び出しで
 ///   配布タグに合う分類の配布イベントを発火する（検証者は環境系のみ。フェーズ記録と
 ///   画面の可視化の配線確認用）。窓口キーワード「ナレッジ追記: 分類 | 内容」で追記、
@@ -298,8 +303,40 @@ public sealed class DummyAgentRunner : IAgentRunner
     public Task<ExecutionResult> ExecuteAsync(
         GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
         CancellationToken cancellationToken)
+        => ExecuteAsync(framework, goal, verificationFeedback, null, cancellationToken);
+
+    public Task<ExecutionResult> ExecuteAsync(
+        GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
+        string? feasibilityDirective, CancellationToken cancellationToken)
     {
         DistributeKnowledge(KnowledgeRole.Worker);
+        // 実現可能性の申告の決定的再現（Issue #27）: 実行冒頭（検証フィードバック無し）に、
+        // マーカー付き基準があれば作業を始めず申告だけを返す。却下の指示が付いた再実行では
+        // 「（申告を退ける）」の申告は繰り返さない（判断に従って実行する）。
+        // 「（往復上限）」は指示が付いても申告し続け、往復上限の再現にする。
+        if (verificationFeedback is null)
+        {
+            var declarations = goal.Criteria
+                .Where(c => c.Contains("（往復上限）")
+                            || feasibilityDirective is null
+                            && (c.Contains("（ツールで実現不可能）") || c.Contains("（申告を退ける）")))
+                .Select(c => new CriteriaInfeasibilityDeclaration
+                {
+                    Criterion = c,
+                    Reason = "（ダミー申告）与えられたツールではこの基準の証拠を作れません。",
+                })
+                .ToList();
+            if (declarations.Count > 0)
+            {
+                return Task.FromResult(new ExecutionResult(
+                    Succeeded: false,
+                    Summary: "（ダミー実行）検証基準の実現可能性を申告しました（作業は未開始）。",
+                    Evidence: Array.Empty<string>(),
+                    Usage: TokenUsage.Zero,
+                    Steps: Array.Empty<AttemptStep>(),
+                    InfeasibleCriteria: declarations));
+            }
+        }
         _executionCounts[goal.Id] = _executionCounts.GetValueOrDefault(goal.Id) + 1;
         if (verificationFeedback is not null)
         {
@@ -359,6 +396,39 @@ public sealed class DummyAgentRunner : IAgentRunner
             StartedAt = startedAt.AddSeconds(index),
             DurationMilliseconds = 12 + index * 7,
         }).ToList();
+    }
+
+    /// <summary>
+    /// 実現可能性の判断のダミー実装（決定的。Issue #27）。
+    /// 「（申告を退ける）」の申告だけなら却下し、それ以外は申告された基準を
+    /// 実現可能な基準へ修正する。「（往復上限）」は修正後もマーカーを残すため
+    /// 申告が繰り返され、エンジンの往復上限で確認待ちになる。
+    /// </summary>
+    public Task<CriteriaFeasibilityJudgment> JudgeCriteriaFeasibilityAsync(
+        GoalFramework framework, ShortTermGoal goal,
+        IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
+        CancellationToken cancellationToken)
+    {
+        DistributeKnowledge(KnowledgeRole.Planner);
+        if (declarations.All(d => d.Criterion.Contains("（申告を退ける）")))
+        {
+            return Task.FromResult(new CriteriaFeasibilityJudgment(
+                CriteriaFeasibilityDecision.Rejected,
+                "（ダミー判断）ファイル基本ツールの工夫で証拠を作れるため、申告を退けてそのまま実行させます。",
+                TokenUsage.Zero));
+        }
+        var declared = declarations.Select(d => d.Criterion).ToHashSet();
+        var revised = goal.Criteria.Select(c => !declared.Contains(c)
+            ? c
+            : c.Contains("（往復上限）")
+                ? c + "（再申告）"
+                : "成果物が作成され、ファイル基本ツールで確認できる証拠が提示されている").ToList();
+        return Task.FromResult(new CriteriaFeasibilityJudgment(
+            CriteriaFeasibilityDecision.RevisedCriteria,
+            "（ダミー判断）申告された基準は与えられたツールでは証拠を作れないため、" +
+            "作業開始前の是正として実現可能な基準へ修正します。",
+            TokenUsage.Zero,
+            RevisedCriteria: revised));
     }
 
     public Task<VerificationResult> VerifyAsync(

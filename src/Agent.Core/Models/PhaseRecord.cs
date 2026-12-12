@@ -19,6 +19,11 @@ public enum CyclePhaseKind
     RoadmapEvaluation,
     /// <summary>サイクル結果のプランナーへの報告（文脈への蓄積）。</summary>
     CycleResultReport,
+    /// <summary>
+    /// 検証基準の実現可能性の確認（Issue #27）。ワーカーの申告ターンと、
+    /// プランナーの判断（基準修正／スキル変更／却下）をそれぞれ1件として記録する。
+    /// </summary>
+    FeasibilityCheck,
 }
 
 /// <summary>

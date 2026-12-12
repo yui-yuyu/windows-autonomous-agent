@@ -47,4 +47,10 @@ public sealed class ShortTermGoal
     public List<string> Evidence { get; set; } = new();
     /// <summary>自己検証の判定メモ。</summary>
     public string VerificationNotes { get; set; } = string.Empty;
+    /// <summary>
+    /// 検証基準の実現可能性の申告→プランナー判断の記録（Issue #27）。
+    /// 基準が作業開始前に是正された場合は、修正前後の基準がここに残る。
+    /// この記録より前に保存された旧 state.json では空。
+    /// </summary>
+    public List<CriteriaFeasibilityRecord> FeasibilityRecords { get; set; } = new();
 }

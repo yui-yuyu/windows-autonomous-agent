@@ -85,13 +85,32 @@ public sealed record RoadmapRevisionProposal(
 /// 実行結果。生出力は文脈に入れず、要約と証拠参照だけを返す前提。
 /// Steps は Execute 中のツール呼び出しトレース（ワーカーの動き）で、エンジンが
 /// 試行記録（CycleAttempt）へ移して保存する。トレースを持たない実装では null。
+/// InfeasibleCriteria は、実行冒頭でワーカーが「与えられたツールでは満たせない」と
+/// 申告した検証基準（Issue #27）。申告がある場合、そのターンは作業ではなく申告であり、
+/// エンジンがプランナーの判断（基準修正／スキル変更／却下）を仰いでから実行し直す。
+/// 申告が効くのは実行冒頭（検証フィードバック無しの初回実行）だけであり、
+/// 検証リトライ中の基準緩和には使えない（エンジン側で弾く）。
 /// </summary>
 public sealed record ExecutionResult(
     bool Succeeded,
     string Summary,
     IReadOnlyList<string> Evidence,
     TokenUsage Usage,
-    IReadOnlyList<AttemptStep>? Steps = null);
+    IReadOnlyList<AttemptStep>? Steps = null,
+    IReadOnlyList<CriteriaInfeasibilityDeclaration>? InfeasibleCriteria = null);
+
+/// <summary>
+/// 実現可能性の申告に対するプランナーの判断結果（Issue #27）。
+/// RevisedCriteria は Decision が RevisedCriteria のときの修正後の検証基準一式、
+/// NewSkillName は Decision が ChangedSkill のときの変更後のスキル名
+/// （null は「スキル無し＝ファイル基本ツールのみ」への変更を表す）。
+/// </summary>
+public sealed record CriteriaFeasibilityJudgment(
+    CriteriaFeasibilityDecision Decision,
+    string Reason,
+    TokenUsage Usage,
+    IReadOnlyList<string>? RevisedCriteria = null,
+    string? NewSkillName = null);
 
 /// <summary>
 /// 自己検証の判定。実行とは別セッションで「基準と証拠だけ」から判定させる想定。
@@ -274,6 +293,34 @@ public interface IAgentRunner
     Task<ExecutionResult> ExecuteAsync(
         GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 実現可能性の申告が却下された後の再実行など、実行冒頭に添える指示つきで実行する
+    /// （Issue #27）。feasibilityDirective は、申告へのプランナーの判断（却下の理由など）を
+    /// ワーカーへ伝える文面。既定実装は指示を無視して通常の実行へ倒すため、
+    /// 指示を文脈へ載せたい実装だけが上書きする。
+    /// </summary>
+    Task<ExecutionResult> ExecuteAsync(
+        GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
+        string? feasibilityDirective, CancellationToken cancellationToken)
+        => ExecuteAsync(framework, goal, verificationFeedback, cancellationToken);
+
+    /// <summary>
+    /// ワーカーの実現可能性の申告（与えられたツールでは満たせない検証基準）について、
+    /// プランナーが判断する（Issue #27）。判断は「基準を修正する／スキル（ツール）を
+    /// 追加・変更する／申告を退けてそのまま実行させる」のいずれか。自己申告を
+    /// 鵜呑みにせず、基準が本当にツールで実現できないのか、作業の工夫で満たせるのかを
+    /// 見分ける。基準修正は作業開始前の是正であり、目的やロードマップステップの
+    /// 完了条件そのものを緩めるものではない。既定実装は申告を退ける（安全側）。
+    /// </summary>
+    Task<CriteriaFeasibilityJudgment> JudgeCriteriaFeasibilityAsync(
+        GoalFramework framework, ShortTermGoal goal,
+        IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
+        CancellationToken cancellationToken)
+        => Task.FromResult(new CriteriaFeasibilityJudgment(
+            CriteriaFeasibilityDecision.Rejected,
+            "この実装では実現可能性の判断を行わないため、申告を退けてそのまま実行させます。",
+            TokenUsage.Zero));
 
     /// <summary>
     /// 実行前に固定された検証基準と証拠で合否を判定する。枠組みの目的も文脈として

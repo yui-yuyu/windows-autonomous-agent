@@ -962,6 +962,60 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     /// <summary>スキル名からスキルを引く。見つからなければ null（メタデータのみ読む）。</summary>
+    /// <summary>
+    /// ワーカーに実際に渡る道具の一覧を、プランナー向けのテキストに組み立てる
+    /// （Issue #27）。ファイル基本ツールは常時、CLIツールはスキルが宣言したものだけが
+    /// 渡り、検証NG（未配置・エラー）のツールは渡らない。検証基準を立てる側が
+    /// 「その道具で作れる証拠か」を判断できるよう、使用可否と理由まで含める。
+    /// スキル未指定のゴールではファイル基本ツールのみになることも明示する。
+    /// </summary>
+    private string BuildWorkerToolCatalog(IReadOnlyList<SkillMetadata> skills)
+    {
+        var lines = new List<string>
+        {
+            "- ファイル基本ツール（スキル有無にかかわらず常時）: " +
+            "file_list（作業ルート内のファイル一覧）／file_read（テキスト読み、行範囲指定可）／" +
+            "file_write（テキスト書き出し）／file_replace_regex（正規表現置換）。" +
+            "対象は作業ルート配下のみで、バイナリ形式（Excel/PDF等）の中身は直接読めない",
+            "- スキルを指定しないゴール: ファイル基本ツールのみ（CLIツールは使えない）",
+        };
+        if (skills.Count == 0)
+        {
+            lines.Add("- 利用可能なスキル: （なし）");
+            return string.Join("\n", lines);
+        }
+        foreach (var skill in skills)
+        {
+            var cliTools = skill.Tools
+                .Where(id => !id.Equals(ExecuteToolBuilder.FileToolId, StringComparison.OrdinalIgnoreCase))
+                .Select(DescribeCliToolAvailability)
+                .ToList();
+            lines.Add($"- スキル {skill.Name}: {skill.Description}" +
+                      $"（使えるCLIツール: {(cliTools.Count == 0 ? "なし（ファイル基本ツールのみ）" : string.Join("、", cliTools))}）");
+        }
+        return string.Join("\n", lines);
+    }
+
+    /// <summary>CLIツール1件の説明と使用可否（検証結果つき）を1行にする。</summary>
+    private string DescribeCliToolAvailability(string toolId)
+    {
+        if (_toolSetup is null || !_toolSetup.Registry.TryGet(toolId, out var def))
+        {
+            return $"{toolId}（台帳に未登録のため使用不可）";
+        }
+        // tools.json の説明には配置方法などの運用メモも含まれるため、
+        // プランナーへは先頭部分だけを渡す（実現可能性の判断には用途が分かれば足りる）
+        var description = string.IsNullOrWhiteSpace(def.Description)
+            ? def.DisplayName
+            : Truncate(def.Description.ReplaceLineEndings(" "));
+        if (_toolSetup.IsUsable(toolId))
+        {
+            return $"{toolId}（{description}／使用可）";
+        }
+        var status = _toolSetup.GetStatus(toolId);
+        return $"{toolId}（{description}／検証NGのため使用不可: {status.Status}）";
+    }
+
     private SkillMetadata? FindSkill(string? skillName)
     {
         if (string.IsNullOrWhiteSpace(skillName))
@@ -1142,10 +1196,10 @@ public sealed class MafAgentRunner : IAgentRunner
             .Select(i => $"- {i.Title}")
             .ToList();
         var skills = SkillLoader.Scan(_settings.ResolvedSkillsRoot);
-        var skillCatalog = skills.Count == 0
-            ? "（利用可能なスキルなし）"
-            : string.Join("\n", skills.Select(s =>
-                $"- {s.Name}: {s.Description}（使えるツール: {(s.Tools.Count == 0 ? "なし" : string.Join(", ", s.Tools))}）"));
+        // 検証基準の実現可能性（Issue #27）: 基準を立てるプランナーへ、ワーカーに
+        // 実際に渡る道具（スキルごとのCLIツールの使用可否まで）を見せる。
+        // 道具で作れない証拠を求める基準を書かせないための前提情報。
+        var skillCatalog = BuildWorkerToolCatalog(skills);
         // ロードマップがある場合は、その現在地を渡して候補を現在のステップへ寄せる
         var roadmap = framework.Roadmap;
         var roadmapSection = roadmap is null
@@ -1180,7 +1234,7 @@ public sealed class MafAgentRunner : IAgentRunner
             {(framework.Lessons.Count == 0 ? "（なし）" : string.Join("\n", framework.Lessons.Select(l => $"- {l}")))}
             - 上司役からの指示（直近。提案ではこれを優先すること）:
             {supervisorInstructionsSection}
-            - 利用可能なスキル:
+            - ワーカーに渡る道具（スキルとツール。検証基準はこの道具で作れる証拠で書くこと）:
             {skillCatalog}
 
             長期ゴールに貢献する短期ゴール候補を2〜3件提案してください。
@@ -1349,22 +1403,32 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 継続セッションが実行時エラーで使えない場合は、その回だけ従来の単発
     /// セッション（ExecuteOneShotAsync）へフォールバックして止めない。
     /// </summary>
-    public async Task<ExecutionResult> ExecuteAsync(
+    public Task<ExecutionResult> ExecuteAsync(
         GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
         CancellationToken cancellationToken)
+        => ExecuteAsync(framework, goal, verificationFeedback, null, cancellationToken);
+
+    /// <summary>
+    /// 実現可能性の申告への判断（却下理由・修正後の基準など）を添えて実行する
+    /// （Issue #27）。指示はプロンプトへそのまま載せる。
+    /// </summary>
+    public async Task<ExecutionResult> ExecuteAsync(
+        GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
+        string? feasibilityDirective, CancellationToken cancellationToken)
     {
         await _workerLock.WaitAsync(cancellationToken);
         try
         {
             return await ExecuteWithWorkerSessionAsync(
-                framework, goal, verificationFeedback, cancellationToken);
+                framework, goal, verificationFeedback, feasibilityDirective, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             InvalidateWorkerSession();
             DiagnosticLog?.Invoke(
                 $"ワーカーの継続セッションでエラーのため、この回は単発セッションで実行します: {ex.Message}");
-            return await ExecuteOneShotAsync(framework, goal, verificationFeedback, cancellationToken);
+            return await ExecuteOneShotAsync(
+                framework, goal, verificationFeedback, feasibilityDirective, cancellationToken);
         }
         finally
         {
@@ -1381,7 +1445,7 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     private async Task<ExecutionResult> ExecuteWithWorkerSessionAsync(
         GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
-        CancellationToken cancellationToken)
+        string? feasibilityDirective, CancellationToken cancellationToken)
     {
         var isNewSession = await EnsureWorkerSessionAsync(framework, goal, cancellationToken);
         var recorder = _workerRecorder!;
@@ -1394,8 +1458,10 @@ public sealed class MafAgentRunner : IAgentRunner
             KnowledgeRole.Worker, $"worker:{framework.Id}:{goal.Id}");
         var prompt = isNewSession
             ? BuildWorkerFullPrompt(
-                framework, goal, _workerToolNotes, verificationFeedback, knowledgeSection)
-            : BuildWorkerContinuationPrompt(verificationFeedback, knowledgeSection);
+                framework, goal, _workerToolNotes, verificationFeedback, knowledgeSection,
+                feasibilityDirective)
+            : BuildWorkerContinuationPrompt(
+                verificationFeedback, knowledgeSection, feasibilityDirective);
         AgentResponse response;
         try
         {
@@ -1667,10 +1733,15 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     private string BuildWorkerFullPrompt(
         GoalFramework framework, ShortTermGoal goal, IReadOnlyList<string> toolNotes,
-        string? verificationFeedback, string knowledgeSection) =>
+        string? verificationFeedback, string knowledgeSection,
+        string? feasibilityDirective = null) =>
         WithKnowledge($"""
             次の短期ゴールを実行してください。成果物は目的に沿う形にし、非ゴールに
             踏み込まないでください。
+            {(string.IsNullOrWhiteSpace(feasibilityDirective) ? string.Empty : $"""
+            - 検証基準の実現可能性に関する指示（プランナーの判断）:
+            {feasibilityDirective}
+            """)}
             - 長期ゴール: 『{framework.Goal.Title}』
             {PurposeSection(framework)}
             - 件名: {goal.Title}
@@ -1698,8 +1769,17 @@ public sealed class MafAgentRunner : IAgentRunner
     /// だけを伝える。読み直しや再抽出を繰り返させないことも明記する。
     /// </summary>
     private static string BuildWorkerContinuationPrompt(
-        string? verificationFeedback, string knowledgeSection) =>
-        WithKnowledge(string.IsNullOrWhiteSpace(verificationFeedback)
+        string? verificationFeedback, string knowledgeSection,
+        string? feasibilityDirective = null) =>
+        WithKnowledge(!string.IsNullOrWhiteSpace(feasibilityDirective)
+            ? $"""
+                検証基準の実現可能性に関する指示（プランナーの判断）:
+                {feasibilityDirective}
+                前回の作業内容・読み込んだファイル・作成した成果物は、このセッションの
+                文脈に残っています。読み直しや再抽出は繰り返さず、上記の判断に従って
+                作業を進めてください。作業が終わったら、結果を所定のJSON形式で返してください。
+                """
+            : string.IsNullOrWhiteSpace(verificationFeedback)
             ? """
                 上司役の応答により、この短期ゴールを再実行します。
                 前回の作業内容・読み込んだファイル・作成した成果物は、このセッションの
@@ -1736,7 +1816,17 @@ public sealed class MafAgentRunner : IAgentRunner
                 Usage: usage,
                 Steps: steps);
         }
-        return new ExecutionResult(dto.Succeeded, dto.Summary, dto.Evidence, usage, steps);
+        var declarations = dto.InfeasibleCriteria?
+            .Where(d => !string.IsNullOrWhiteSpace(d.Criterion))
+            .Select(d => new CriteriaInfeasibilityDeclaration
+            {
+                Criterion = d.Criterion.Trim(),
+                Reason = d.Reason?.Trim() ?? string.Empty,
+            })
+            .ToList();
+        return new ExecutionResult(
+            dto.Succeeded, dto.Summary, dto.Evidence, usage, steps,
+            declarations is { Count: > 0 } ? declarations : null);
     }
 
     /// <summary>
@@ -1745,7 +1835,7 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     private async Task<ExecutionResult> ExecuteOneShotAsync(
         GoalFramework framework, ShortTermGoal goal, string? verificationFeedback,
-        CancellationToken cancellationToken)
+        string? feasibilityDirective, CancellationToken cancellationToken)
     {
         var stepRecorder = new StepRecorder();
         // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
@@ -1753,7 +1843,8 @@ public sealed class MafAgentRunner : IAgentRunner
         var (instructions, tools, toolNotes) = await BuildWorkerAgentPartsAsync(
             goal, stepRecorder, cancellationToken);
         var prompt = BuildWorkerFullPrompt(framework, goal, toolNotes, verificationFeedback,
-            KnowledgeSectionFor(KnowledgeRole.Worker, OneShotKnowledgeKey()));
+            KnowledgeSectionFor(KnowledgeRole.Worker, OneShotKnowledgeKey()),
+            feasibilityDirective);
         var (text, usage) = await RunOnceAsync(
             "execute", "Executor", instructions, prompt, cancellationToken,
             _settings.ResolvedReasoningEffortWorker, tools);
@@ -1842,6 +1933,98 @@ public sealed class MafAgentRunner : IAgentRunner
         }
 
         return (instructions, tools, toolNotes);
+    }
+
+    /// <summary>
+    /// ワーカーの実現可能性の申告について、プランナーが判断する（Issue #27）。
+    /// 提案と同じプランナー継続セッションで判断し（基準を立てた文脈と道具の一覧を
+    /// 踏まえられる）、使えない場合は単発セッションへフォールバックする。
+    /// 応答を解釈できない場合は安全側（申告を退ける）に倒す。
+    /// </summary>
+    public async Task<CriteriaFeasibilityJudgment> JudgeCriteriaFeasibilityAsync(
+        GoalFramework framework, ShortTermGoal goal,
+        IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
+        CancellationToken cancellationToken)
+    {
+        var skills = SkillLoader.Scan(_settings.ResolvedSkillsRoot);
+        var body = $"""
+            短期ゴールの実行冒頭に、実行担当から「与えられたツールでは満たせない検証基準が
+            ある」という申告がありました。作業はまだ始まっていません。申告を鵜呑みにせず、
+            次のいずれかを判断してください。
+            - revise_criteria: 基準が本当に道具で実現できない場合。目的とステップの完了条件は
+              緩めず、道具で作れる証拠で確認できる基準へ修正する（修正後の基準一式を返す）
+            - change_skill: 別のスキル（使えるCLIツール）に替えれば基準を満たせる場合
+            - reject: 作業の工夫で満たせる、または申告の根拠が弱い場合。そのまま実行させる
+            - 長期ゴール: 『{framework.Goal.Title}』
+            {PurposeSection(framework)}
+            - 短期ゴール: {goal.Title}（狙い: {goal.Rationale}／期待する成果物: {goal.ExpectedArtifact}）
+            - 現在のスキル: {goal.SkillName ?? "（指定なし。ファイル基本ツールのみ）"}
+            - 検証基準（実行前に固定済み）:
+            {string.Join("\n", goal.Criteria.Select(c => $"- {c}"))}
+            - 実行担当の申告:
+            {string.Join("\n", declarations.Select(d => $"- 基準「{d.Criterion}」: {d.Reason}"))}
+            - ワーカーに渡る道具（スキルとツール）:
+            {BuildWorkerToolCatalog(skills)}
+            共有ナレッジ（手続きの知恵・共通教訓）に書かれたツールの制約も判断材料にしてください。
+            """;
+        try
+        {
+            var (plannerText, plannerUsage) = await RunPlannerAsync(
+                "feasibility",
+                "【依頼種別: 基準の実現可能性判断】\n" + WithKnowledge(body,
+                    KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey(framework))),
+                framework, cancellationToken);
+            if (TryParseFeasibilityJudgment(plannerText, plannerUsage) is { } parsed)
+            {
+                return parsed;
+            }
+            DiagnosticLog?.Invoke("プランナーの実現可能性判断の応答を解釈できなかったため、この回は単発セッションで再試行します。");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            InvalidatePlannerSession();
+            DiagnosticLog?.Invoke(
+                $"プランナーの継続セッションでエラーのため、実現可能性の判断は単発セッションで実行します: {ex.Message}");
+        }
+        var (text, usage) = await RunOnceAsync(
+            "feasibility", "Planner", FeasibilityInstructions,
+            WithKnowledge(body, KnowledgeSectionFor(KnowledgeRole.Planner, OneShotKnowledgeKey())),
+            cancellationToken, _settings.ResolvedReasoningEffortPlanner);
+        return TryParseFeasibilityJudgment(text, usage)
+               ?? new CriteriaFeasibilityJudgment(
+                   CriteriaFeasibilityDecision.Rejected,
+                   "実現可能性の判断応答を解釈できなかったため、安全側として申告を退けてそのまま実行させます。",
+                   usage);
+    }
+
+    /// <summary>実現可能性の判断応答をパースする。解釈できなければ null。</summary>
+    private static CriteriaFeasibilityJudgment? TryParseFeasibilityJudgment(
+        string text, TokenUsage usage)
+    {
+        var dto = ParseJson<FeasibilityJudgmentDto>(text);
+        if (dto is null || string.IsNullOrWhiteSpace(dto.Decision))
+        {
+            return null;
+        }
+        var decision = dto.Decision.Trim().ToLowerInvariant() switch
+        {
+            "revise_criteria" or "revisedcriteria" or "revise" =>
+                CriteriaFeasibilityDecision.RevisedCriteria,
+            "change_skill" or "changedskill" or "change" =>
+                CriteriaFeasibilityDecision.ChangedSkill,
+            "reject" or "rejected" => CriteriaFeasibilityDecision.Rejected,
+            _ => (CriteriaFeasibilityDecision?)null,
+        };
+        if (decision is null)
+        {
+            return null;
+        }
+        return new CriteriaFeasibilityJudgment(
+            decision.Value,
+            string.IsNullOrWhiteSpace(dto.Reason) ? "（理由の記載なし）" : dto.Reason.Trim(),
+            usage,
+            dto.RevisedCriteria,
+            string.IsNullOrWhiteSpace(dto.NewSkillName) ? null : dto.NewSkillName.Trim());
     }
 
     public async Task<VerificationResult> VerifyAsync(
@@ -2131,7 +2314,8 @@ public sealed class MafAgentRunner : IAgentRunner
         「対象（何を）／範囲・上限（どこまでか。必要な場合のみ）／確認方法（どの成果物・証拠で
         確認するか）」が分かる形で具体的に書き、「確認する」「検討する」のような判定できない
         条件は書かないでください。範囲や上限を後段の判定に委ねず、必要な場合は条件の側で
-        定めてください。
+        定めてください。確認方法は、実行担当に渡る道具（ファイル基本ツールと、スキルで
+        使えるCLIツール）で作れる証拠で書いてください。
 
         【依頼種別: 短期ゴール提案】
         応答はJSONオブジェクトのみ:
@@ -2143,6 +2327,15 @@ public sealed class MafAgentRunner : IAgentRunner
         確認方法が成果物や記録（ファイルの有無・内容、件数、ログなど）から後から確認できない
         基準は書かないでください。範囲や上限を検証担当の判断に委ねず、必要な場合は基準の側で
         定めてください（検証担当は基準に無い範囲・上限を作りません）。
+        実現可能性について: 依頼文の「ワーカーに渡る道具」に、その候補のスキルで実行担当へ
+        実際に渡るツール（ファイル基本ツールは常時、CLIツールはスキル宣言分のみで検証NGは
+        渡らない。スキル未指定ならファイル基本ツールのみ）が示されます。確認方法は、その道具で
+        作れる証拠で書いてください。道具で作れない・確認できない証拠（例: 抽出ツールが無い
+        形式の中身の件数、ファイルの更新日時やサイズのような取得手段の無いメタデータ）を求める
+        基準は書かないでください。共有ナレッジ（手続きの知恵・共通教訓）にツールの制約が
+        書かれている場合は、それも基準設定の前提にしてください。
+        基準の数について: 基準は成果物の合否が決まる最小限に絞ってください。細かい確認項目を
+        並べるほど、道具の制約や証拠の形式で原理的に合格できない基準が混ざりやすくなります。
         タスクに合うスキルが利用可能なスキル一覧にある場合は、必ず skillName にそのスキル名を
         指定してください（例: 文書の抽出・要約には doc-summary）。
         粒度について: 短期ゴールはステップを前進させる「成果物の単位」で立ててください。
@@ -2161,6 +2354,21 @@ public sealed class MafAgentRunner : IAgentRunner
         Completed で、かつ長期ゴールの完了条件をすべて満たす場合にだけ true にしてください。
         ロードマップ自体の大幅な組み替えが必要と判断した場合は、revisionNote に理由と組み替え案を
         書いてください（自動では組み替えません）。それ以外の場合は null にしてください。
+
+        【依頼種別: 基準の実現可能性判断】
+        短期ゴールの実行冒頭に、実行担当から「与えられたツールでは満たせない検証基準がある」
+        という申告があった場合の判断です。作業はまだ始まっていません。応答はJSONオブジェクトのみ:
+        {"decision":"revise_criteria|change_skill|reject","reason":"判断の理由","revisedCriteria":null,"newSkillName":null}
+        - revise_criteria: 基準が本当に道具で実現できない場合。revisedCriteria に修正後の
+          検証基準一式を入れてください。目的とステップの完了条件は緩めず、道具で作れる証拠で
+          確認できる形に直してください。基準は合否が決まる最小限に絞ってください
+        - change_skill: 別のスキル（使えるCLIツール）に替えれば基準を満たせる場合。
+          newSkillName に変更後のスキル名を入れてください（スキル無しへの変更は null）
+        - reject: 作業の工夫で満たせる、または申告の根拠が弱い場合。reason に、どう工夫すれば
+          満たせるかを具体的に書いてください（実行担当へそのまま伝わります）
+        申告を鵜呑みにしないでください。依頼文の「ワーカーに渡る道具」と共有ナレッジ
+        （手続きの知恵・共通教訓）のツールの制約を根拠に判断してください。基準修正は作業開始前の
+        是正であり、検証で不合格になった後の基準緩和ではありません。
 
         【報告: サイクル結果】
         これは次の判断材料として文脈に蓄積するための報告です。JSONは返さず、短く受領だけを
@@ -2314,6 +2522,12 @@ public sealed class MafAgentRunner : IAgentRunner
         確認方法（どの成果物・証拠で確認するか）」が分かる形で書いてください。確認方法が成果物や記録
         （ファイルの有無・内容、件数、ログなど）から確認できない基準は書かないでください。
         範囲や上限を検証担当の判断に委ねず、必要な場合は基準の側で定めてください。
+        実現可能性について: 依頼文の「ワーカーに渡る道具」に、その候補のスキルで実行担当へ実際に
+        渡るツール（ファイル基本ツールは常時、CLIツールはスキル宣言分のみで検証NGは渡らない。
+        スキル未指定ならファイル基本ツールのみ）が示されます。確認方法は、その道具で作れる証拠で
+        書いてください。道具で作れない・確認できない証拠を求める基準は書かないでください。
+        共有ナレッジ（手続きの知恵・共通教訓）にツールの制約が書かれている場合は、それも前提に
+        してください。基準は成果物の合否が決まる最小限に絞り、細かい確認項目を並べないでください。
         タスクに合うスキルが利用可能なスキル一覧にある場合は、必ず skillName にそのスキル名を指定してください
         （例: 文書の抽出・要約には doc-summary）。スキルを指定しないと、そのスキル専用のCLIツールが実行時に使えません。
         粒度について: 短期ゴールは、ロードマップのステップを前進させる「成果物の単位」で立ててください。
@@ -2355,6 +2569,15 @@ public sealed class MafAgentRunner : IAgentRunner
         応答はJSONオブジェクトのみを返してください。説明文やコードフェンスは付けないでください。
         形式: {"succeeded":true,"summary":"実行内容の要約","evidence":["成果物のパスや数値などの証拠"]}
         証拠は後段の検証担当が検証基準と照合できる具体的なもの（ファイルパス、件数、ログ参照）だけを挙げてください。
+        検証基準の実現可能性について: 作業を始める前に、検証基準の各項目が「与えられたツールで
+        満たし、証拠を作れるか」を確認してください。どう工夫しても道具では満たせない・証拠を
+        作れない基準がある場合は、作業を始めずに次の形式で申告だけを返してください。
+        形式: {"succeeded":false,"summary":"実現可能性の申告","evidence":[],"infeasibleCriteria":[{"criterion":"基準の文面（提示された基準をそのまま）","reason":"なぜ与えられたツールでは満たせないのか"}]}
+        申告はプランナーが判断し、基準の修正・スキル（ツール）の変更・申告の却下のいずれかで
+        返ってきます。単に面倒・時間がかかる・証拠の形式が手間、という理由では申告しないで
+        ください。申告が効くのは実行冒頭だけであり、検証で不合格になった後の基準緩和には
+        使えません。プランナーから申告への判断（却下理由や修正後の基準）が指示として渡された
+        場合は、その判断に従って実行してください。
         共有ナレッジについて: 依頼文に【共有ナレッジ】が添えられることがあります。役割横断で
         共有される知識（環境の事実、共通の教訓、手続きの知恵）で、作業の前提に使ってください。
         作業中にエラーなどで気付いた環境の事実（ツールの癖、ファイルの置き場所や形式など）や、
@@ -2393,6 +2616,29 @@ public sealed class MafAgentRunner : IAgentRunner
         verdict は met（満たす）／notmet（満たさない）／unconfirmable（確認できない）のいずれかです。
         items は、提示された検証基準のすべてについて1件ずつ返してください。
         passed は、全基準が met の場合にだけ true にしてください。
+        """;
+
+    /// <summary>
+    /// 実現可能性の判断を単発セッションで行う場合の指示（プランナー継続セッションが
+    /// 使えない場合のフォールバック）。判断の原則は PlannerInstructions の
+    /// 【依頼種別: 基準の実現可能性判断】と共通。
+    /// </summary>
+    private const string FeasibilityInstructions = """
+        あなたは自律エージェントのプランナー（計画担当）です。短期ゴールの実行冒頭に、
+        実行担当から「与えられたツールでは満たせない検証基準がある」という申告がありました。
+        作業はまだ始まっていません。申告を鵜呑みにせず、次のいずれかを判断してください。
+        応答はJSONオブジェクトのみを返してください。説明文やコードフェンスは付けないでください。
+        形式: {"decision":"revise_criteria|change_skill|reject","reason":"判断の理由","revisedCriteria":null,"newSkillName":null}
+        - revise_criteria: 基準が本当に道具で実現できない場合。revisedCriteria に修正後の
+          検証基準一式を入れてください。目的とステップの完了条件は緩めず、道具で作れる証拠で
+          確認できる形に直し、基準は合否が決まる最小限に絞ってください
+        - change_skill: 別のスキル（使えるCLIツール）に替えれば基準を満たせる場合。
+          newSkillName に変更後のスキル名を入れてください（スキル無しへの変更は null）
+        - reject: 作業の工夫で満たせる、または申告の根拠が弱い場合。reason に、どう工夫すれば
+          満たせるかを具体的に書いてください（実行担当へそのまま伝わります）
+        依頼文の「ワーカーに渡る道具」と共有ナレッジ（手続きの知恵・共通教訓）のツールの制約を
+        根拠に判断してください。基準修正は作業開始前の是正であり、検証で不合格になった後の
+        基準緩和ではありません。
         """;
 
     private const string EscalationInstructions = """
@@ -2511,6 +2757,22 @@ public sealed class MafAgentRunner : IAgentRunner
         public bool Succeeded { get; set; }
         public string Summary { get; set; } = string.Empty;
         public List<string> Evidence { get; set; } = new();
+        /// <summary>実現可能性の申告（Issue #27）。申告が無い通常の実行では null／空。</summary>
+        public List<InfeasibleCriterionDto>? InfeasibleCriteria { get; set; }
+    }
+
+    private sealed class InfeasibleCriterionDto
+    {
+        public string Criterion { get; set; } = string.Empty;
+        public string? Reason { get; set; }
+    }
+
+    private sealed class FeasibilityJudgmentDto
+    {
+        public string Decision { get; set; } = string.Empty;
+        public string Reason { get; set; } = string.Empty;
+        public List<string>? RevisedCriteria { get; set; }
+        public string? NewSkillName { get; set; }
     }
 
     /// <summary>

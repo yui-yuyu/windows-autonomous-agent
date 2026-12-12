@@ -40,6 +40,7 @@ public sealed class GoalCycleEngine
     private readonly IAgentRunner _runner;
     private readonly AgentState _state;
     private readonly int _maxVerificationRetries;
+    private readonly int _maxFeasibilityRounds;
     private readonly object _instructionLock = new();
 
     // ライブ更新用の実行中コンテキスト（サイクルは同時に1つだけ走る前提）
@@ -65,11 +66,14 @@ public sealed class GoalCycleEngine
     // 窓口・整理役への配布はフェーズに属さないため、ここには積まず画面へだけ流す。
     private readonly List<string> _phaseKnowledgeCategories = new();
 
-    public GoalCycleEngine(IAgentRunner runner, AgentState state, int maxVerificationRetries = 2)
+    public GoalCycleEngine(
+        IAgentRunner runner, AgentState state, int maxVerificationRetries = 2,
+        int maxFeasibilityRounds = 2)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _state = state ?? throw new ArgumentNullException(nameof(state));
         _maxVerificationRetries = Math.Max(0, maxVerificationRetries);
+        _maxFeasibilityRounds = Math.Max(0, maxFeasibilityRounds);
 
         // ランナーからの途中経過（ステップ記録・API 呼び出し完了）を、
         // サイクルの文脈を付けて画面向けイベントへ中継する
@@ -186,6 +190,12 @@ public sealed class GoalCycleEngine
 
     /// <summary>検証不合格時の改善リトライ上限（回数）。実行は最大で 1＋この値 回まで行う。</summary>
     public int MaxVerificationRetries => _maxVerificationRetries;
+
+    /// <summary>
+    /// 検証基準の実現可能性の申告→プランナー判断の往復上限（回数。Issue #27）。
+    /// 上限まで往復しても申告が解消しない場合は確認待ち（提案形式）へ回す。
+    /// </summary>
+    public int MaxFeasibilityRounds => _maxFeasibilityRounds;
 
     /// <summary>アクティブな枠組み（無ければ null）。</summary>
     public GoalFramework? ActiveFramework => _state.ActiveFramework;
@@ -555,9 +565,18 @@ public sealed class GoalCycleEngine
         // 不合格なら検証の指摘を次の実行へ渡して改善・再実行し、再検証までを1試行とする。
         // 検証基準はリトライを通じて固定したまま（事後に緩めない）。実行自体の例外は
         // 従来どおり呼び出し側へ伝播させ、リトライ対象にしない。
+        // 実現可能性の申告（Issue #27）: 実行冒頭（検証フィードバック無しの初回実行）で
+        // ワーカーが「与えられたツールでは満たせない基準」を申告した場合は、作業に入る前に
+        // プランナーが判断する（基準修正／スキル変更／却下）。基準修正は作業開始前の是正
+        // として記録し、検証リトライ中の基準緩和には使わない。往復には上限があり、
+        // 上限まで解消しない場合は実行・検証へ進まず確認待ち（提案形式）へ回す。
         var attempts = new List<CycleAttempt>();
         _activeAttempts = attempts;
         var attemptsUsage = TokenUsage.Zero;
+        var feasibilityRecords = new List<CriteriaFeasibilityRecord>();
+        var feasibilityRounds = 0;
+        var feasibilityExhausted = false;
+        string? feasibilityDirective = null;
         ExecutionResult execution = null!;
         VerificationResult verification = null!;
         string? verificationFeedback = null;
@@ -570,12 +589,157 @@ public sealed class GoalCycleEngine
                             "前回の検証指摘をフィードバックして再実行します（検証基準は固定のまま）");
             }
             _activeAttemptNumber = attemptNo;
-            SetPhase(CyclePhase.Executing, attemptNo);
-            var executingTiming = BeginPhaseTiming();
-            execution = await _runner.ExecuteAsync(Fw, goal, verificationFeedback, cancellationToken);
-            RecordPhase(phases, CyclePhaseKind.Executing, "実行", "ワーカー", attemptNo,
-                executingTiming, execution.Usage,
-                $"ステップ {execution.Steps?.Count ?? 0} 件／{TruncateText(execution.Summary, 140)}");
+
+            // 実行。初回実行では、実現可能性の申告が出たらプランナーの判断を挟んで
+            // 同じ試行のまま実行し直す（申告ターンは試行として数えない）。
+            while (true)
+            {
+                SetPhase(CyclePhase.Executing, attemptNo);
+                var executingTiming = BeginPhaseTiming();
+                execution = await _runner.ExecuteAsync(
+                    Fw, goal, verificationFeedback, feasibilityDirective, cancellationToken);
+                feasibilityDirective = null;
+                var declarations = attemptNo == 1 && verificationFeedback is null
+                    ? FilterFeasibilityDeclarations(goal, execution.InfeasibleCriteria)
+                    : new List<CriteriaInfeasibilityDeclaration>();
+                if (declarations.Count == 0)
+                {
+                    if (execution.InfeasibleCriteria is { Count: > 0 })
+                    {
+                        // 固定済み基準に無い基準への申告、または検証リトライ中の申告は
+                        // 基準緩和の口にしないため受け付けず、通常の実行結果として扱う
+                        Log?.Invoke($"[cycle {cycleNumber}] 実現可能性の申告を受け付けませんでした" +
+                                    "（実行冒頭でない、または固定済み基準に無い基準への申告）。");
+                    }
+                    RecordPhase(phases, CyclePhaseKind.Executing, "実行", "ワーカー", attemptNo,
+                        executingTiming, execution.Usage,
+                        $"ステップ {execution.Steps?.Count ?? 0} 件／{TruncateText(execution.Summary, 140)}");
+                    break;
+                }
+
+                feasibilityRounds++;
+                attemptsUsage = attemptsUsage.Add(execution.Usage);
+                _activeAttemptsUsage = attemptsUsage;
+                Log?.Invoke($"[cycle {cycleNumber}] 実現可能性の申告（{feasibilityRounds} 回目）: " +
+                            string.Join(" / ", declarations.Select(
+                                d => $"基準「{TruncateText(d.Criterion, 60)}」: {TruncateText(d.Reason, 80)}")));
+                RecordPhase(phases, CyclePhaseKind.FeasibilityCheck, "基準の実現可能性確認", "ワーカー",
+                    attemptNo, executingTiming, execution.Usage,
+                    $"実現可能性の申告 {declarations.Count} 件: " +
+                    string.Join(" / ", declarations.Select(d => $"「{TruncateText(d.Criterion, 60)}」")));
+
+                var criteriaBefore = goal.Criteria.ToList();
+                var skillBefore = goal.SkillName;
+                if (feasibilityRounds > _maxFeasibilityRounds)
+                {
+                    // 往復上限: 判断を重ねず、確認待ち（提案形式）へ回す
+                    feasibilityExhausted = true;
+                    var exhaustedRecord = new CriteriaFeasibilityRecord
+                    {
+                        Round = feasibilityRounds,
+                        Declarations = declarations,
+                        Decision = CriteriaFeasibilityDecision.Escalated,
+                        DecisionReason =
+                            $"申告→判断の往復上限（{_maxFeasibilityRounds} 回）に達したため、" +
+                            "判断を重ねず確認待ち（提案形式）へ回しました。",
+                        CriteriaBefore = criteriaBefore,
+                        CriteriaAfter = criteriaBefore.ToList(),
+                        SkillBefore = skillBefore,
+                        SkillAfter = skillBefore,
+                    };
+                    feasibilityRecords.Add(exhaustedRecord);
+                    goal.FeasibilityRecords.Add(exhaustedRecord);
+                    Log?.Invoke($"[cycle {cycleNumber}] 実現可能性の往復上限に達したため確認待ちへ回します。");
+                    break;
+                }
+
+                var judgingTiming = BeginPhaseTiming();
+                var judgment = await _runner.JudgeCriteriaFeasibilityAsync(
+                    Fw, goal, declarations, cancellationToken);
+                attemptsUsage = attemptsUsage.Add(judgment.Usage);
+                _activeAttemptsUsage = attemptsUsage;
+
+                // 判断の適用。成立しない判断（空の修正基準、変更になっていないスキル変更）は
+                // 却下として扱い、理由を記録に残す（自己申告の鵜呑みも、空の是正もしない）。
+                var decision = judgment.Decision;
+                var decisionReason = judgment.Reason;
+                var revisedCriteria = judgment.RevisedCriteria?
+                    .Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim()).ToList();
+                if (decision == CriteriaFeasibilityDecision.RevisedCriteria
+                    && (revisedCriteria is null || revisedCriteria.Count == 0))
+                {
+                    decision = CriteriaFeasibilityDecision.Rejected;
+                    decisionReason += "（修正後の基準が空だったため、エンジン側で却下として扱いました）";
+                }
+                if (decision == CriteriaFeasibilityDecision.ChangedSkill
+                    && string.Equals(judgment.NewSkillName, goal.SkillName,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    decision = CriteriaFeasibilityDecision.Rejected;
+                    decisionReason += "（変更後のスキルが現在と同じだったため、エンジン側で却下として扱いました）";
+                }
+
+                switch (decision)
+                {
+                    case CriteriaFeasibilityDecision.RevisedCriteria:
+                        goal.Criteria = revisedCriteria!;
+                        feasibilityDirective =
+                            "検証基準の実現可能性の申告を受け、プランナーが作業開始前の是正として" +
+                            $"基準を修正しました。理由: {decisionReason}\n" +
+                            "修正後の検証基準（この基準で実行してください）:\n" +
+                            string.Join("\n", goal.Criteria.Select(c => $"- {c}"));
+                        break;
+                    case CriteriaFeasibilityDecision.ChangedSkill:
+                        goal.SkillName = judgment.NewSkillName;
+                        feasibilityDirective =
+                            "検証基準の実現可能性の申告を受け、プランナーがスキル（使えるツール）を" +
+                            $"変更しました。変更後のスキル: {goal.SkillName ?? "（指定なし。ファイル基本ツールのみ）"}。" +
+                            $"理由: {decisionReason}\n検証基準は変更されていません。この構成で実行してください。";
+                        break;
+                    default:
+                        feasibilityDirective =
+                            "検証基準の実現可能性の申告は、プランナーの判断で退けられました。" +
+                            $"理由: {decisionReason}\n検証基準とスキルは変更されていません。" +
+                            "与えられたツールの範囲で工夫して、そのまま実行してください。";
+                        break;
+                }
+                if (decision != CriteriaFeasibilityDecision.Rejected)
+                {
+                    // 基準／ツール構成が変わったため、旧構成の文脈を持つワーカー
+                    // セッションは破棄し、新しい構成のフルプロンプトから実行し直す
+                    await _runner.DiscardWorkerSessionAsync(Fw.Id, goal.Id, cancellationToken);
+                }
+
+                var record = new CriteriaFeasibilityRecord
+                {
+                    Round = feasibilityRounds,
+                    Declarations = declarations,
+                    Decision = decision,
+                    DecisionReason = decisionReason,
+                    CriteriaBefore = criteriaBefore,
+                    CriteriaAfter = goal.Criteria.ToList(),
+                    SkillBefore = skillBefore,
+                    SkillAfter = goal.SkillName,
+                };
+                feasibilityRecords.Add(record);
+                goal.FeasibilityRecords.Add(record);
+                Log?.Invoke($"[cycle {cycleNumber}] 実現可能性の判断: {FeasibilityDecisionLabel(decision)}" +
+                            $" - {TruncateText(decisionReason, 120)}");
+                RecordPhase(phases, CyclePhaseKind.FeasibilityCheck, "基準の実現可能性確認", "プランナー",
+                    attemptNo, judgingTiming, judgment.Usage,
+                    $"{FeasibilityDecisionLabel(decision)}: {TruncateText(decisionReason, 140)}");
+                // 同じ試行のまま実行し直す
+            }
+            if (feasibilityExhausted)
+            {
+                // 実行・検証へ進まず、確認待ちの報告として組み立てる（後段で提案形式にする）
+                verification = new VerificationResult(
+                    Passed: false,
+                    Notes: "検証基準の実現可能性の申告が往復上限まで解消しなかったため、" +
+                           "実行と検証を行わず確認待ちへ回しました。",
+                    Usage: TokenUsage.Zero);
+                break;
+            }
 
             SetPhase(CyclePhase.Verifying, attemptNo);
             goal.Status = ShortTermGoalStatus.Verifying;
@@ -623,17 +787,19 @@ public sealed class GoalCycleEngine
         goal.Status = verification.Passed ? ShortTermGoalStatus.Completed : ShortTermGoalStatus.Failed;
         goal.CompletedAt = DateTimeOffset.Now;
 
-        if (verification.Passed)
+        if (verification.Passed || feasibilityExhausted)
         {
             // ゴール完了: ワーカーの継続セッションは役目を終えたため破棄する。
-            // 不合格の場合は確認待ち（やり直しの可能性）があるため、ここでは残す
+            // 実現可能性の往復上限で止まった場合も、基準／構成が是正された後の
+            // やり直しで旧構成の文脈を引き継がないよう破棄する。
+            // 検証不合格の場合は確認待ち（やり直しの可能性）があるため、ここでは残す
             await _runner.DiscardWorkerSessionAsync(Fw.Id, goal.Id, cancellationToken);
         }
 
         // リトライ上限まで不合格なら、上司役へは「質問」ではなく提案形式で出す材料を作る。
         // 生成に失敗してもエスカレーション自体は止めず、テンプレート文へフォールバックする。
         EscalationSummaryResult? escalationSummary = null;
-        if (!verification.Passed)
+        if (!verification.Passed && !feasibilityExhausted)
         {
             var escalationTiming = BeginPhaseTiming();
             try
@@ -670,7 +836,12 @@ public sealed class GoalCycleEngine
         // 変更提案がある場合は上司役の確認が要る。検証不合格の場合は「方針を教えて」
         // ではなく、試行の経過・残る論点・推奨案を添えた提案形式で出す。
         var escalationReasons = new List<string>();
-        if (!verification.Passed)
+        if (feasibilityExhausted)
+        {
+            escalationReasons.Add(BuildFeasibilityEscalation(feasibilityRecords));
+            goal.Status = ShortTermGoalStatus.Escalated;
+        }
+        else if (!verification.Passed)
         {
             escalationReasons.Add(BuildVerificationEscalation(attempts, escalationSummary));
             goal.Status = ShortTermGoalStatus.Escalated;
@@ -683,9 +854,12 @@ public sealed class GoalCycleEngine
         }
         string? escalation = escalationReasons.Count > 0 ? string.Join(" ", escalationReasons) : null;
         string? noEscalationReason = escalation is null
-            ? attempts.Count > 1
+            ? (attempts.Count > 1
                 ? $"検証不合格から改善リトライ {attempts.Count - 1} 回で立て直し、検証基準を満たしたため自己完結で進行。"
-                : "検証基準を満たし、不可逆操作も無かったため自己完結で進行。"
+                : "検証基準を満たし、不可逆操作も無かったため自己完結で進行。") +
+              (feasibilityRecords.Count > 0
+                  ? $"実現可能性の申告 {feasibilityRecords.Count} 件は作業開始前にプランナーが判断して解消した。"
+                  : string.Empty)
             : null;
 
         var report = new CycleReport
@@ -704,6 +878,7 @@ public sealed class GoalCycleEngine
             VerificationOpinions = verification.Opinions?.ToList() ?? new List<string>(),
             VerificationAmbiguities = verification.Ambiguities?.ToList() ?? new List<string>(),
             Attempts = attempts,
+            CriteriaFeasibilityRecords = feasibilityRecords,
             Phases = phases,
             ProgressNote = $"長期ゴール『{Fw.Goal.Title}』へ1サイクル前進（通算 {cycleNumber} サイクル）。",
             RoadmapStepId = goal.RoadmapStepId,
@@ -1248,6 +1423,87 @@ public sealed class GoalCycleEngine
     /// 推奨案の生成に失敗していた場合（summary が null）は、試行要約と最後の検証指摘から
     /// テンプレートで代替し、エスカレーション自体は止めない。
     /// </summary>
+    /// <summary>
+    /// ワーカーの実現可能性の申告を、固定済み基準に実在するものだけに絞る（Issue #27）。
+    /// 基準の文面は完全一致を優先し、部分一致（申告側が基準文を含む／含まれる）も
+    /// 拾って、記録には固定済み基準の文面そのものを使う。実在しない基準への申告は
+    /// 基準緩和の口にしないため落とす。
+    /// </summary>
+    private static List<CriteriaInfeasibilityDeclaration> FilterFeasibilityDeclarations(
+        ShortTermGoal goal,
+        IReadOnlyList<CriteriaInfeasibilityDeclaration>? declarations)
+    {
+        var filtered = new List<CriteriaInfeasibilityDeclaration>();
+        if (declarations is null)
+        {
+            return filtered;
+        }
+        foreach (var declaration in declarations)
+        {
+            var claimed = declaration.Criterion?.Trim() ?? string.Empty;
+            if (claimed.Length == 0)
+            {
+                continue;
+            }
+            var matched = goal.Criteria.FirstOrDefault(c =>
+                              string.Equals(c.Trim(), claimed, StringComparison.Ordinal))
+                          ?? goal.Criteria.FirstOrDefault(c =>
+                              c.Contains(claimed, StringComparison.Ordinal)
+                              || claimed.Contains(c.Trim(), StringComparison.Ordinal));
+            if (matched is null
+                || filtered.Any(d => d.Criterion == matched))
+            {
+                continue;
+            }
+            filtered.Add(new CriteriaInfeasibilityDeclaration
+            {
+                Criterion = matched,
+                Reason = declaration.Reason?.Trim() ?? string.Empty,
+            });
+        }
+        return filtered;
+    }
+
+    /// <summary>実現可能性の判断の表示名。</summary>
+    public static string FeasibilityDecisionLabel(CriteriaFeasibilityDecision decision) => decision switch
+    {
+        CriteriaFeasibilityDecision.RevisedCriteria => "基準を修正",
+        CriteriaFeasibilityDecision.ChangedSkill => "スキル（ツール）を変更",
+        CriteriaFeasibilityDecision.Rejected => "申告を却下",
+        CriteriaFeasibilityDecision.Escalated => "往復上限のため確認待ちへ",
+        _ => decision.ToString(),
+    };
+
+    /// <summary>
+    /// 実現可能性の往復上限で確認待ちにする際の、提案形式の確認事項を組み立てる。
+    /// 試行の経過（申告と判断）・残る論点・推奨案の形にする。
+    /// </summary>
+    private static string BuildFeasibilityEscalation(
+        IReadOnlyList<CriteriaFeasibilityRecord> records)
+    {
+        var lines = new List<string>
+        {
+            "検証基準の実現可能性について、ワーカーの申告とプランナーの判断が往復上限まで" +
+            "解消しなかったため、実行と検証を行わず確認に回します。",
+            "【申告と判断の経過】",
+        };
+        foreach (var record in records)
+        {
+            lines.Add($"- {record.Round}回目: {FeasibilityDecisionLabel(record.Decision)}" +
+                      $"（{TruncateForEscalation(record.DecisionReason)}）");
+            lines.AddRange(record.Declarations.Select(d =>
+                $"  - 申告: 基準「{TruncateForEscalation(d.Criterion)}」: {TruncateForEscalation(d.Reason)}"));
+        }
+        lines.Add("【残る論点】");
+        lines.Add("現在の検証基準とスキル（使えるツール）の組み合わせでは、ワーカーが" +
+                  "基準を満たす証拠を作れないと申告し続けています。基準の置き方か、" +
+                  "使えるツールの範囲か、どちらを動かすかの判断が必要です。");
+        lines.Add("【推奨案】");
+        lines.Add("方向修正で基準の見直し方針や使うツールの指定を伝えるか、ゴール自体の" +
+                  "見直し（ゴール更新）を検討してください。そのまま実行させる場合は承認で応答してください。");
+        return string.Join("\n", lines);
+    }
+
     private static string BuildVerificationEscalation(
         IReadOnlyList<CycleAttempt> attempts, EscalationSummaryResult? summary)
     {

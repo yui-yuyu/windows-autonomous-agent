@@ -68,7 +68,9 @@ public partial class MainWindow : System.Windows.Window
                 () => StatusText.Text = $"状態: {message}");
         }
         _runnerName = runner is MafAgentRunner ? "MAF（Azure OpenAI）" : "ダミー";
-        _engine = new GoalCycleEngine(runner, _state, _settings.ResolvedMaxVerificationRetries);
+        _engine = new GoalCycleEngine(
+            runner, _state, _settings.ResolvedMaxVerificationRetries,
+            _settings.ResolvedMaxFeasibilityRounds);
         // 窓口の枠組みツール（Phase C）: 状態への作用はブリッジ経由でエンジン／
         // 状態ストアを通す。ランナーへ作用先として設定し、窓口セッションの
         // 関数ツール（MAF）／ダミーのツール相当経路から使えるようにする
@@ -388,6 +390,12 @@ public partial class MainWindow : System.Windows.Window
             report.VerificationAmbiguities, report.VerificationNotes));
         lines.Add("証拠:");
         lines.AddRange(report.VerificationEvidence.Select(e => $"- {e}"));
+        if (report.CriteriaFeasibilityRecords.Count > 0)
+        {
+            lines.Add("");
+            lines.Add("■ 基準の実現可能性（申告と判断）");
+            lines.AddRange(report.CriteriaFeasibilityRecords.SelectMany(FormatFeasibilityLines));
+        }
         if (report.Attempts.Count > 1)
         {
             lines.Add("");
@@ -571,6 +579,33 @@ public partial class MainWindow : System.Windows.Window
             return lines;
         }
         lines.Add(string.IsNullOrWhiteSpace(notes) ? $"{indent}（メモなし）" : notes);
+        return lines;
+    }
+
+    /// <summary>
+    /// 実現可能性の申告→判断1回分を、報告詳細とゴールツリーで読める形に整形する
+    /// （Issue #27）。基準が修正された場合は修正前後の基準を並べる。
+    /// </summary>
+    private static List<string> FormatFeasibilityLines(CriteriaFeasibilityRecord record)
+    {
+        var lines = new List<string>
+        {
+            $"- {record.Round}回目: {GoalCycleEngine.FeasibilityDecisionLabel(record.Decision)}" +
+            $"（{record.DecisionReason}）",
+        };
+        lines.AddRange(record.Declarations.Select(d =>
+            $"  申告: 基準「{d.Criterion}」: {d.Reason}"));
+        if (record.Decision == CriteriaFeasibilityDecision.RevisedCriteria)
+        {
+            lines.Add("  修正前の基準:");
+            lines.AddRange(record.CriteriaBefore.Select(c => $"  - {c}"));
+            lines.Add("  修正後の基準:");
+            lines.AddRange(record.CriteriaAfter.Select(c => $"  - {c}"));
+        }
+        if (record.Decision == CriteriaFeasibilityDecision.ChangedSkill)
+        {
+            lines.Add($"  スキル: {record.SkillBefore ?? "（指定なし）"} → {record.SkillAfter ?? "（指定なし）"}");
+        }
         return lines;
     }
 
@@ -951,6 +986,17 @@ public partial class MainWindow : System.Windows.Window
         foreach (var attempt in report.Attempts.Where(a => !attachedAttempts.Contains(a.AttemptNumber)))
         {
             node.Items.Add(BuildAttemptNode(attempt));
+        }
+        // 基準の実現可能性の申告と判断（Issue #27）。フェーズノードにも出るが、
+        // 修正前後の基準まで見えるよう専用ノードもぶら下げる
+        foreach (var record in report.CriteriaFeasibilityRecords)
+        {
+            node.Items.Add(new System.Windows.Controls.TreeViewItem
+            {
+                Header = $"基準の実現可能性 {record.Round}回目: " +
+                         GoalCycleEngine.FeasibilityDecisionLabel(record.Decision),
+                Tag = string.Join(Environment.NewLine, FormatFeasibilityLines(record)),
+            });
         }
         // このサイクルで起きた文脈圧縮（プランナー／窓口分）の行をぶら下げる。
         // ワーカー分は試行のステップ列の先頭にマーカーとして出るため、ここには出さない

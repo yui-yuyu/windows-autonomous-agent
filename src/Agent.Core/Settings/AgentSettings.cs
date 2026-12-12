@@ -343,6 +343,26 @@ public sealed class AgentSettings
         }
     }
 
+    /// <summary>
+    /// 検証基準の実現可能性の申告→プランナー判断の往復上限（Issue #27）。
+    /// 既定は2回。上限まで往復しても申告が解消しない場合は、確認待ち（提案形式）へ回す。
+    /// </summary>
+    public int MaxFeasibilityRounds { get; set; } = 2;
+
+    /// <summary>
+    /// 実際に使う実現可能性の往復上限。環境変数／.env の AGENT_MAX_FEASIBILITY_ROUNDS が
+    /// あればそちらを優先する。負値や解釈できない値は丸める／既定に倒す。
+    /// </summary>
+    public int ResolvedMaxFeasibilityRounds
+    {
+        get
+        {
+            var configured = GetConfiguredValue("AGENT_MAX_FEASIBILITY_ROUNDS");
+            var value = int.TryParse(configured, out var parsed) ? parsed : MaxFeasibilityRounds;
+            return Math.Max(0, value);
+        }
+    }
+
     /// <summary>推論 effort（reasoning effort）の安全な既定値。Namiki の決定で基本は xhigh。</summary>
     public const string DefaultReasoningEffort = "xhigh";
 

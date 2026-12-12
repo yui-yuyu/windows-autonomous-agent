@@ -135,6 +135,22 @@ public sealed class DummyAgentRunner : IAgentRunner
     /// <summary>ダミーは API を呼ばないため発火しない。</summary>
     public event Action<TokenUsage>? ApiCallCompleted;
 
+    /// <summary>ダミー窓口がツール相当の作用を行うときに発火する（窓口チャットのライブ更新用）。</summary>
+    public event Action<FrontDeskToolCallInfo>? FrontDeskToolCalled;
+
+    /// <summary>窓口ツール呼び出しの通知（例外は飲み込む）。</summary>
+    private void RaiseFrontDeskToolCalled(string toolName)
+    {
+        try
+        {
+            FrontDeskToolCalled?.Invoke(new FrontDeskToolCallInfo(toolName));
+        }
+        catch
+        {
+            // 通知の失敗で作用を止めない
+        }
+    }
+
     /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
     private void RaiseStepRecorded(AttemptStep step)
     {
@@ -568,33 +584,40 @@ public sealed class DummyAgentRunner : IAgentRunner
             string? toolResult = null;
             if (_knowledge is not null && text.Contains("ナレッジ一覧"))
             {
+                RaiseFrontDeskToolCalled("knowledge_read");
                 toolResult = BuildDummyKnowledgeIndex();
             }
             else if (_knowledge is not null
                      && TryParseRegistryCommand(text, "ナレッジ追記") is { } appendSpec)
             {
+                RaiseFrontDeskToolCalled("knowledge_append");
                 toolResult = AppendDummyKnowledge(appendSpec);
             }
             else if (text.Contains("ゴール一覧"))
             {
+                RaiseFrontDeskToolCalled("list_goals");
                 toolResult = await bridge.ListGoalsAsync(cancellationToken);
             }
             else if (TryParseRegistryCommand(text, "ゴール追加") is { } addTitle)
             {
+                RaiseFrontDeskToolCalled("add_goal");
                 var (title, purpose) = SplitDummyGoalTitleAndPurpose(addTitle);
                 toolResult = await bridge.AddGoalAsync(
                     title, null, purpose, cancellationToken);
             }
             else if (TryParseRegistryCommand(text, "切り替え") is { } switchTitle)
             {
+                RaiseFrontDeskToolCalled("switch_goal");
                 toolResult = await bridge.SwitchGoalAsync(switchTitle, cancellationToken);
             }
             else if (TryParseRegistryCommand(text, "アーカイブ") is { } archiveTitle)
             {
+                RaiseFrontDeskToolCalled("archive_goal");
                 toolResult = await bridge.ArchiveGoalAsync(archiveTitle, cancellationToken);
             }
             else if (TryParseRegistryCommand(text, "目的更新") is { } purposeWhy)
             {
+                RaiseFrontDeskToolCalled("update_goal_purpose");
                 // アクティブな枠組みの目的（Why）を部分更新する（深掘りの再現は本物の窓口が担う）
                 toolResult = await bridge.UpdateGoalPurposeAsync(
                     null, new GoalPurpose { Why = purposeWhy }, cancellationToken);
@@ -609,23 +632,28 @@ public sealed class DummyAgentRunner : IAgentRunner
                     SupervisorResponseKind.UpdateGoal => "update_goal",
                     _ => "approve",
                 };
+                RaiseFrontDeskToolCalled("respond_attention");
                 toolResult = await bridge.RespondAttentionAsync(actionKey, note, cancellationToken);
             }
             else if (instruction is not null)
             {
+                RaiseFrontDeskToolCalled("inject_directive");
                 toolResult = await bridge.InjectDirectiveAsync(instruction, cancellationToken);
             }
             else if (text.Contains("中止") || text.Contains("止めて"))
             {
+                RaiseFrontDeskToolCalled("cancel_current_activity");
                 toolResult = await bridge.CancelCurrentActivityAsync(
                     "上司指示による中止（窓口チャット）", cancellationToken);
             }
             else if (text.Contains("一時停止"))
             {
+                RaiseFrontDeskToolCalled("pause_framework");
                 toolResult = await bridge.PauseFrameworkAsync(cancellationToken);
             }
             else if (text.Contains("再開"))
             {
+                RaiseFrontDeskToolCalled("resume_framework");
                 toolResult = await bridge.ResumeFrameworkAsync(cancellationToken);
             }
 

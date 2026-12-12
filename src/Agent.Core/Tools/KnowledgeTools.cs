@@ -19,13 +19,32 @@ public sealed class KnowledgeToolFunctions
     private readonly KnowledgeStore _store;
     private readonly KnowledgeRole _writer;
     private readonly StepRecorder? _recorder;
+    private readonly Action<string>? _onToolCalled;
 
+    /// <param name="onToolCalled">
+    /// ツール呼び出しの開始通知（窓口チャットのライブ更新用。Issue #28）。
+    /// 窓口用に組み立てる場合だけ渡す。通知側の例外は飲み込む。
+    /// </param>
     public KnowledgeToolFunctions(
-        KnowledgeStore store, KnowledgeRole writer, StepRecorder? recorder = null)
+        KnowledgeStore store, KnowledgeRole writer, StepRecorder? recorder = null,
+        Action<string>? onToolCalled = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _writer = writer;
         _recorder = recorder;
+        _onToolCalled = onToolCalled;
+    }
+
+    private void NotifyToolCalled(string toolName)
+    {
+        try
+        {
+            _onToolCalled?.Invoke(toolName);
+        }
+        catch
+        {
+            // 通知の失敗でツール呼び出しを止めない
+        }
     }
 
     [Description("共有ナレッジの分類へ内容を追記する。気付いた環境の事実、一般化できる教訓、会話で得た人間関係の情報などを残すときに使う。分類は表示名（環境／人間関係・上司／共通教訓／手続きの知恵）か Id で指定する。推測は「推測:」と分かる書き方にすること。出どころは本文に書かない（更新履歴に自動で記録される）。")]
@@ -34,6 +53,7 @@ public sealed class KnowledgeToolFunctions
         [Description("追記する内容（Markdown の箇条書きなど、短く具体的に）")] string content,
         [Description("変更概要（任意。更新履歴に残る）")] string? summary = null)
     {
+        NotifyToolCalled("knowledge_append");
         string Core() => _store.AppendKnowledge(category, content, _writer, summary);
         return _recorder is null
             ? Core()
@@ -48,6 +68,7 @@ public sealed class KnowledgeToolFunctions
         [Description("置き換え後の本文全体（見出しやメタデータは含めない）")] string newBody,
         [Description("変更概要（任意。更新履歴に残る）")] string? summary = null)
     {
+        NotifyToolCalled("knowledge_update");
         string Core() => _store.UpdateCategoryBody(category, newBody, _writer, summary);
         return _recorder is null
             ? Core()
@@ -98,9 +119,10 @@ public static class KnowledgeToolBuilder
     /// 通常の役割（窓口・プランナー・ワーカー）へ渡す追記・更新ツールを組み立てる。
     /// </summary>
     public static IList<AITool> Build(
-        KnowledgeStore store, KnowledgeRole writer, StepRecorder? recorder = null)
+        KnowledgeStore store, KnowledgeRole writer, StepRecorder? recorder = null,
+        Action<string>? onToolCalled = null)
     {
-        var host = new KnowledgeToolFunctions(store, writer, recorder);
+        var host = new KnowledgeToolFunctions(store, writer, recorder, onToolCalled);
         return new List<AITool>
         {
             Create(host, nameof(KnowledgeToolFunctions.AppendKnowledge), "knowledge_append",

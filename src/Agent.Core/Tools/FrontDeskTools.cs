@@ -14,19 +14,44 @@ namespace Agent.Core.Tools;
 public sealed class FrontDeskToolFunctions
 {
     private readonly IFrontDeskActions _actions;
+    private readonly Action<string>? _onToolCalled;
 
-    public FrontDeskToolFunctions(IFrontDeskActions actions)
+    /// <param name="onToolCalled">
+    /// ツール呼び出しの開始通知（窓口チャットのライブ更新用。Issue #28）。
+    /// 引数は関数ツールの名前。通知側の例外は飲み込み、呼び出し本体は止めない。
+    /// </param>
+    public FrontDeskToolFunctions(
+        IFrontDeskActions actions, Action<string>? onToolCalled = null)
     {
         _actions = actions ?? throw new ArgumentNullException(nameof(actions));
+        _onToolCalled = onToolCalled;
+    }
+
+    private void NotifyToolCalled(string toolName)
+    {
+        try
+        {
+            _onToolCalled?.Invoke(toolName);
+        }
+        catch
+        {
+            // 通知の失敗でツール呼び出しを止めない
+        }
     }
 
     [Description("現在の状態（枠組みの登録簿、アクティブな枠組みの長期ゴールと目的、ロードマップ進捗、直近の報告、確認待ち、累計トークン、現在のフェーズ）を取得する。状況を正確に把握し直したいときに使う。")]
-    public Task<string> GetStatusAsync(CancellationToken cancellationToken) =>
-        _actions.GetStatusAsync(cancellationToken);
+    public Task<string> GetStatusAsync(CancellationToken cancellationToken)
+    {
+        NotifyToolCalled("get_status");
+        return _actions.GetStatusAsync(cancellationToken);
+    }
 
     [Description("登録簿の枠組み（長期ゴール）一覧を取得する。各枠組みの状態（下書き／作業中／休止中／達成／アーカイブ）、進捗、確認待ちの有無が分かる。読み取り専用。")]
-    public Task<string> ListGoalsAsync(CancellationToken cancellationToken) =>
-        _actions.ListGoalsAsync(cancellationToken);
+    public Task<string> ListGoalsAsync(CancellationToken cancellationToken)
+    {
+        NotifyToolCalled("list_goals");
+        return _actions.ListGoalsAsync(cancellationToken);
+    }
 
     [Description("新しい長期ゴールの枠組みを登録する。呼ぶ前に受け答えで目的を深掘りすること（何のために使うか／誰が読むか／何が分かったら成功か／やらなくていいこと）。聞き取った目的は引数に構造化して渡し、枠組みに記録される。アクティブな枠組みが無ければ登録した枠組みがそのまま動き出し、あれば下書きとして積まれる（開始は switch_goal）。")]
     public Task<string> AddGoalAsync(
@@ -37,10 +62,13 @@ public sealed class FrontDeskToolFunctions
         [Description("目的: 成果物を誰が読む／使うか")] string? audience = null,
         [Description("目的: 何が分かったら／できたら成功か")] string? successDefinition = null,
         [Description("目的: やらなくていいこと（非ゴール）")] string? nonGoals = null,
-        CancellationToken cancellationToken = default) =>
-        _actions.AddGoalAsync(title, description,
+        CancellationToken cancellationToken = default)
+    {
+        NotifyToolCalled("add_goal");
+        return _actions.AddGoalAsync(title, description,
             BuildPurpose(why, background, audience, successDefinition, nonGoals),
             cancellationToken);
+    }
 
     private static GoalPurpose BuildPurpose(
         string? why, string? background, string? audience,
@@ -60,14 +88,20 @@ public sealed class FrontDeskToolFunctions
     [Description("アクティブな枠組みを切り替える。今の枠組みは進捗ごと保存されて寝て、指定した枠組みが起きる。実行中の作業がある場合は、現在の活動を中止（介入として記録）してから切り替わる。")]
     public Task<string> SwitchGoalAsync(
         [Description("切り替え先の枠組みの Id または長期ゴールのタイトル")] string frameworkIdOrTitle,
-        CancellationToken cancellationToken) =>
-        _actions.SwitchGoalAsync(frameworkIdOrTitle, cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        NotifyToolCalled("switch_goal");
+        return _actions.SwitchGoalAsync(frameworkIdOrTitle, cancellationToken);
+    }
 
     [Description("達成／中止した枠組みをアーカイブして整理する。記録は残るが、一覧の通常表示と切り替え先からは外れる。アクティブな枠組みをアーカイブすると、実行中なら中止してから閉じ、アクティブ無しになる。")]
     public Task<string> ArchiveGoalAsync(
         [Description("アーカイブする枠組みの Id または長期ゴールのタイトル")] string frameworkIdOrTitle,
-        CancellationToken cancellationToken) =>
-        _actions.ArchiveGoalAsync(frameworkIdOrTitle, cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        NotifyToolCalled("archive_goal");
+        return _actions.ArchiveGoalAsync(frameworkIdOrTitle, cancellationToken);
+    }
 
     [Description("既存の枠組みの目的を後から更新する。目的が未記録／不足している枠組みへ、深掘りで聞き取れた項目だけを部分更新で記録する（空で渡した項目は既存の記録を保持する）。対象を省略するとアクティブな枠組みが対象になる。")]
     public Task<string> UpdateGoalPurposeAsync(
@@ -77,45 +111,64 @@ public sealed class FrontDeskToolFunctions
         [Description("目的: 成果物を誰が読む／使うか（聞き取れた場合のみ）")] string? audience = null,
         [Description("目的: 何が分かったら／できたら成功か（聞き取れた場合のみ）")] string? successDefinition = null,
         [Description("目的: やらなくていいこと（非ゴール。聞き取れた場合のみ）")] string? nonGoals = null,
-        CancellationToken cancellationToken = default) =>
-        _actions.UpdateGoalPurposeAsync(frameworkIdOrTitle,
+        CancellationToken cancellationToken = default)
+    {
+        NotifyToolCalled("update_goal_purpose");
+        return _actions.UpdateGoalPurposeAsync(frameworkIdOrTitle,
             BuildPurpose(why, background, audience, successDefinition, nonGoals),
             cancellationToken);
+    }
 
     [Description("上司役の指示（作業の進め方に関する自由文の指示）を枠組みへ差し込む。指示は状態ストアに記録され、プランナーが今後の提案で参照する。")]
     public Task<string> InjectDirectiveAsync(
         [Description("指示の内容（上司役の発話を短く要約したもの）")] string directive,
-        CancellationToken cancellationToken) =>
-        _actions.InjectDirectiveAsync(directive, cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        NotifyToolCalled("inject_directive");
+        return _actions.InjectDirectiveAsync(directive, cancellationToken);
+    }
 
     [Description("実行中のサイクル／短期ゴールを中止する（協調的キャンセル）。中止された短期ゴールは理由つきで記録され、そのサイクルの報告に介入として残る。実行中でなければ何もしない。")]
     public Task<string> CancelCurrentActivityAsync(
         [Description("中止の理由（上司役の発話から読み取れる理由）")] string reason,
-        CancellationToken cancellationToken) =>
-        _actions.CancelCurrentActivityAsync(reason, cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        NotifyToolCalled("cancel_current_activity");
+        return _actions.CancelCurrentActivityAsync(reason, cancellationToken);
+    }
 
     [Description("フレームワークを一時停止する。現在のサイクルが終わったところで止まり、再開まで新しいサイクルは始まらない。")]
-    public Task<string> PauseFrameworkAsync(CancellationToken cancellationToken) =>
-        _actions.PauseFrameworkAsync(cancellationToken);
+    public Task<string> PauseFrameworkAsync(CancellationToken cancellationToken)
+    {
+        NotifyToolCalled("pause_framework");
+        return _actions.PauseFrameworkAsync(cancellationToken);
+    }
 
     [Description("一時停止中のフレームワークを再開する。")]
-    public Task<string> ResumeFrameworkAsync(CancellationToken cancellationToken) =>
-        _actions.ResumeFrameworkAsync(cancellationToken);
+    public Task<string> ResumeFrameworkAsync(CancellationToken cancellationToken)
+    {
+        NotifyToolCalled("resume_framework");
+        return _actions.ResumeFrameworkAsync(cancellationToken);
+    }
 
     [Description("確認待ちの報告へ上司役の応答を適用する。action は approve（承認）／redirect（方向修正）／retry（やり直し）／update_goal（ゴール更新）。方向修正の場合は note に修正内容を入れる。確認待ちが無い、または変更提案が無いのに update_goal を指定した場合は適用されない。")]
     public Task<string> RespondAttentionAsync(
         [Description("応答の種類: approve / redirect / retry / update_goal")] string action,
         [Description("方向修正の内容などの補足メモ（任意）")] string? note,
-        CancellationToken cancellationToken) =>
-        _actions.RespondAttentionAsync(action, note, cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        NotifyToolCalled("respond_attention");
+        return _actions.RespondAttentionAsync(action, note, cancellationToken);
+    }
 }
 
 /// <summary>窓口セッションへ渡す関数ツール一式を組み立てる。</summary>
 public static class FrontDeskToolBuilder
 {
-    public static IList<AITool> Build(IFrontDeskActions actions)
+    public static IList<AITool> Build(
+        IFrontDeskActions actions, Action<string>? onToolCalled = null)
     {
-        var host = new FrontDeskToolFunctions(actions);
+        var host = new FrontDeskToolFunctions(actions, onToolCalled);
         return new List<AITool>
         {
             Create(host, nameof(FrontDeskToolFunctions.GetStatusAsync), "get_status",

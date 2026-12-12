@@ -32,6 +32,15 @@ public sealed record PhaseRecordedInfo(
     PhaseRecord Record);
 
 /// <summary>
+/// 窓口エージェントが枠組みツール（add_goal 等）やナレッジツールを
+/// 呼び出した通知（窓口チャットのライブ更新用。Issue #28）。
+/// 応答が全部返るまで画面が無反応に見えないよう、呼び出しの開始時点で発火する。
+/// ToolName は関数ツールの名前（add_goal / knowledge_append 等）。
+/// </summary>
+public sealed record FrontDeskToolCallInfo(
+    string ToolName);
+
+/// <summary>
 /// トークン使用量の途中経過の通知（画面のライブ更新用）。
 /// TotalsToDate は「状態に保存された累計＋今サイクルでここまでに消費した分」の
 /// 見込み累計で、API 呼び出しが終わるたびに増えていく。サイクル完了時には

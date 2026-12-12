@@ -183,6 +183,22 @@ public sealed class MafAgentRunner : IAgentRunner
     /// <summary>役割へ共有ナレッジが配布されたときに発火する（可視化用）。</summary>
     public event Action<KnowledgeDistributionInfo>? KnowledgeDistributed;
 
+    /// <summary>窓口が枠組みツール／ナレッジツールを呼び出したときに発火する（窓口チャットのライブ更新用）。</summary>
+    public event Action<FrontDeskToolCallInfo>? FrontDeskToolCalled;
+
+    /// <summary>窓口ツール呼び出しの通知（ツールホストからのコールバック。例外は飲み込む）。</summary>
+    private void RaiseFrontDeskToolCalled(string toolName)
+    {
+        try
+        {
+            FrontDeskToolCalled?.Invoke(new FrontDeskToolCallInfo(toolName));
+        }
+        catch
+        {
+            // 通知の失敗でツール呼び出しを止めない
+        }
+    }
+
     /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
     private void RaiseCompactionDetected(CompactionRole role, SessionLog log)
     {
@@ -717,8 +733,11 @@ public sealed class MafAgentRunner : IAgentRunner
                 Instructions = FrontInstructions,
                 Tools = (FrontDeskActions is null
                         ? new List<AITool>()
-                        : FrontDeskToolBuilder.Build(FrontDeskActions))
-                    .Concat(KnowledgeToolBuilder.Build(_knowledge, KnowledgeRole.Front))
+                        : FrontDeskToolBuilder.Build(
+                            FrontDeskActions, RaiseFrontDeskToolCalled))
+                    .Concat(KnowledgeToolBuilder.Build(
+                        _knowledge, KnowledgeRole.Front,
+                        onToolCalled: RaiseFrontDeskToolCalled))
                     .ToList(),
                 RawRepresentationFactory = CreateReasoningFactory(
                     _settings.ResolvedReasoningEffortFront),

@@ -21,6 +21,11 @@ public partial class MainWindow : System.Windows.Window
     private readonly FrontDeskService _frontDesk;
     private readonly string _runnerName;
     private bool _chatSending;
+    // 窓口チャットのライブ更新用（Issue #28）: 応答待ちプレースホルダの状態。
+    // プレースホルダは画面だけの表示で、状態ストアの会話履歴には保存しない
+    private bool _chatPlaceholderVisible;
+    private DateTimeOffset _chatPendingStartedAt;
+    private string? _chatPendingToolName;
     private bool _refreshingFrameworkCombo;
     private System.Windows.Controls.TreeViewItem? _activeFrameworkNode;
     private readonly System.Windows.Forms.NotifyIcon _trayIcon;
@@ -85,6 +90,9 @@ public partial class MainWindow : System.Windows.Window
         }
         // 窓口チャット（Phase C）: 会話の仲介役。状態変更はエンジン経由に統一される
         _frontDesk = new FrontDeskService(runner, _engine);
+        // 窓口チャットのライブ更新: ツール呼び出し中であることをプレースホルダへ反映する
+        runner.FrontDeskToolCalled += info => Dispatcher.BeginInvoke(
+            () => OnFrontDeskToolCalled(info));
         _engine.ReportProduced += OnReportProduced;
         _engine.Log += message => Dispatcher.Invoke(
             () => StatusText.Text = $"状態: {message}");
@@ -110,7 +118,14 @@ public partial class MainWindow : System.Windows.Window
             {
                 UpdateLiveStatusText();
             }
+            if (_chatPlaceholderVisible)
+            {
+                UpdateChatPlaceholder();
+            }
         };
+        // 窓口チャットはサイクル停止中も使うため、タイマーは常時回す
+        // （Tick 側で表示対象が無い場合は何もしない）
+        _elapsedTimer.Start();
 
         // トレイ常駐の土台: 閉じる=トレイ格納、終了はトレイメニューからのみ
         _trayIcon = new System.Windows.Forms.NotifyIcon
@@ -1197,7 +1212,11 @@ public partial class MainWindow : System.Windows.Window
 
     // ===== 窓口チャット（Phase C） =====
 
-    /// <summary>状態の会話履歴をチャット欄へ表示し直し、末尾へスクロールする。</summary>
+    /// <summary>
+    /// 状態の会話履歴をチャット欄へ表示し直し、末尾へスクロールする。
+    /// 応答待ちの間は末尾に応答待ちプレースホルダを付け直す
+    /// （ターン中に枠組み変更等で再表示されてもプレースホルダが消えないように）。
+    /// </summary>
     private void RefreshChatList()
     {
         ChatList.Items.Clear();
@@ -1206,10 +1225,67 @@ public partial class MainWindow : System.Windows.Window
             var speaker = message.Role == ChatRole.Supervisor ? "上司役" : "窓口";
             ChatList.Items.Add($"[{message.SentAt:HH:mm}] {speaker}: {message.Text}");
         }
+        if (_chatPlaceholderVisible)
+        {
+            ChatList.Items.Add(BuildChatPlaceholderText());
+        }
         if (ChatList.Items.Count > 0)
         {
             ChatList.ScrollIntoView(ChatList.Items[^1]);
         }
+    }
+
+    /// <summary>応答待ちプレースホルダの文言（考え中／ツール実行中＋経過秒）。</summary>
+    private string BuildChatPlaceholderText()
+    {
+        var elapsedSeconds = Math.Max(
+            0, (int)(DateTimeOffset.Now - _chatPendingStartedAt).TotalSeconds);
+        var activity = _chatPendingToolName is { } toolName
+            ? FrontDeskToolActivityLabel(toolName)
+            : "考えています…";
+        return $"[{_chatPendingStartedAt:HH:mm}] 窓口: {activity}（経過 {elapsedSeconds} 秒）";
+    }
+
+    /// <summary>窓口ツールの名前を「何をしているか」の表示文言へ変換する。</summary>
+    private static string FrontDeskToolActivityLabel(string toolName) => toolName switch
+    {
+        "get_status" => "状態を確認しています…",
+        "list_goals" => "ゴール一覧を確認しています…",
+        "add_goal" => "ゴールを追加しています…",
+        "switch_goal" => "枠組みを切り替えています…",
+        "archive_goal" => "アーカイブしています…",
+        "update_goal_purpose" => "目的を記録しています…",
+        "inject_directive" => "指示を差し込んでいます…",
+        "cancel_current_activity" => "中止処理をしています…",
+        "pause_framework" => "一時停止しています…",
+        "resume_framework" => "再開しています…",
+        "respond_attention" => "確認応答を適用しています…",
+        "knowledge_append" => "ナレッジに追記しています…",
+        "knowledge_update" => "ナレッジを更新しています…",
+        "knowledge_read" => "ナレッジを確認しています…",
+        _ => $"ツール（{toolName}）を実行しています…",
+    };
+
+    /// <summary>応答待ちプレースホルダ行（末尾）の文言を現在の状態へ更新する。</summary>
+    private void UpdateChatPlaceholder()
+    {
+        if (!_chatPlaceholderVisible || ChatList.Items.Count == 0)
+        {
+            return;
+        }
+        ChatList.Items[^1] = BuildChatPlaceholderText();
+        ChatList.ScrollIntoView(ChatList.Items[^1]);
+    }
+
+    /// <summary>窓口のツール呼び出し通知をプレースホルダへ反映する。</summary>
+    private void OnFrontDeskToolCalled(FrontDeskToolCallInfo info)
+    {
+        if (!_chatPlaceholderVisible)
+        {
+            return;
+        }
+        _chatPendingToolName = info.ToolName;
+        UpdateChatPlaceholder();
     }
 
     private async void ChatSendButton_Click(object sender, System.Windows.RoutedEventArgs e)
@@ -1241,9 +1317,19 @@ public partial class MainWindow : System.Windows.Window
         ChatSendButton.IsEnabled = false;
         ChatInputBox.IsEnabled = false;
         ChatInputBox.Text = string.Empty;
+        // 即時表示（Issue #28）: 応答を待たず、自分の発言と応答待ち
+        // プレースホルダを先に出す。発言の正本は SendAsync が状態履歴へ
+        // 記録するもので、完了後の RefreshChatList でそちらへ置き換わる
+        _chatPendingStartedAt = DateTimeOffset.Now;
+        _chatPendingToolName = null;
+        _chatPlaceholderVisible = true;
+        ChatList.Items.Add($"[{_chatPendingStartedAt:HH:mm}] 上司役: {text}");
+        ChatList.Items.Add(BuildChatPlaceholderText());
+        ChatList.ScrollIntoView(ChatList.Items[^1]);
         try
         {
             var result = await _frontDesk.SendAsync(text);
+            _chatPlaceholderVisible = false;
             RefreshChatList();
             if (result.FrameworkChanged)
             {
@@ -1263,7 +1349,12 @@ public partial class MainWindow : System.Windows.Window
         }
         catch (Exception ex)
         {
+            // プレースホルダを残さず、エラー表示へ置き換える（履歴には保存しない）
+            _chatPlaceholderVisible = false;
             RefreshChatList();
+            ChatList.Items.Add(
+                $"[{DateTimeOffset.Now:HH:mm}] 窓口: （送信に失敗しました: {ex.Message}）");
+            ChatList.ScrollIntoView(ChatList.Items[^1]);
             StatusText.Text = $"状態: 窓口への送信に失敗しました - {ex.Message}";
         }
         finally
@@ -1802,7 +1893,6 @@ public partial class MainWindow : System.Windows.Window
         StatusText.Text = "状態: 稼働中";
 
         _runCts = new CancellationTokenSource();
-        _elapsedTimer.Start();
         try
         {
             await _engine.RunContinuouslyAsync(_runCts.Token);
@@ -1817,7 +1907,6 @@ public partial class MainWindow : System.Windows.Window
         }
         finally
         {
-            _elapsedTimer.Stop();
             _liveCycleActive = false;
             UpdateLiveStatusText();
             StartButton.IsEnabled = true;

@@ -25,6 +25,10 @@ public enum SupervisorInterventionKind
     ScheduleAdded,
     /// <summary>定時実行スケジュールの取消（cancel_schedule）。</summary>
     ScheduleCancelled,
+    /// <summary>既存枠組みの再開・版上げ（reopen_goal。Issue #35）。</summary>
+    GoalReopened,
+    /// <summary>親枠組みからの派生登録（derive_goal。Issue #35）。</summary>
+    GoalDerived,
 }
 
 /// <summary>

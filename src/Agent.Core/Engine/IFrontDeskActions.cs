@@ -39,6 +39,24 @@ public interface IFrontDeskActions
         CancellationToken cancellationToken);
 
     /// <summary>
+    /// 既存の枠組みを再開・版上げする（Issue #35）。同じ対象の続き・追加調査は
+    /// 新しい枠組みを作らず、同じ枠組みで長期ゴールを v+1 にして目的・文脈・
+    /// 成果物を引き継ぐ。達成済み・アーカイブ済みでも再開できる。
+    /// </summary>
+    Task<string> ReopenGoalAsync(
+        string frameworkIdOrTitle, string? newTitle, string? newDescription,
+        string? reason, GoalPurpose purpose, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 親枠組みから派生した新しい枠組みを登録する（Issue #35）。
+    /// 目的は別だが素材が共通する依頼向け。親の報告要約と作業フォルダ
+    /// （読み取り専用）を引き継ぐ。
+    /// </summary>
+    Task<string> DeriveGoalAsync(
+        string parentFrameworkIdOrTitle, string title, string? description,
+        GoalPurpose purpose, CancellationToken cancellationToken);
+
+    /// <summary>
     /// アクティブな枠組みを切り替える（Id またはタイトルで指定）。
     /// 実行中の作業がある場合は中止してから切り替える。
     /// </summary>

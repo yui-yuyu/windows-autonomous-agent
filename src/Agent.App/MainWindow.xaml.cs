@@ -688,6 +688,8 @@ public partial class MainWindow : System.Windows.Window
         SupervisorInterventionKind.GoalPurposeUpdated => "目的更新",
         SupervisorInterventionKind.ScheduleAdded => "定時実行登録",
         SupervisorInterventionKind.ScheduleCancelled => "定時実行取消",
+        SupervisorInterventionKind.GoalReopened => "再開・版上げ",
+        SupervisorInterventionKind.GoalDerived => "派生登録",
         _ => kind.ToString(),
     };
 
@@ -895,6 +897,17 @@ public partial class MainWindow : System.Windows.Window
             $"この枠組みの累計トークン: 合計 {framework.TotalTokens:N0}" +
             $"（入力 {framework.TotalInputTokens:N0}／出力 {framework.TotalOutputTokens:N0}）",
         };
+        if (!string.IsNullOrWhiteSpace(framework.WorkFolderName))
+        {
+            tagLines.Add($"専用の作業フォルダ: {framework.WorkFolderName}");
+        }
+        if (framework.ParentFrameworkId is { } parentId)
+        {
+            tagLines.Add($"派生元: 『{_state.FindFramework(parentId)?.Goal.Title ?? parentId}』" +
+                         (string.IsNullOrWhiteSpace(framework.ParentWorkFolderName)
+                             ? string.Empty
+                             : $"（フォルダ {framework.ParentWorkFolderName} は読み取り専用）"));
+        }
         var purposeLines = framework.Purpose.ToPromptLines();
         if (purposeLines.Count == 0)
         {

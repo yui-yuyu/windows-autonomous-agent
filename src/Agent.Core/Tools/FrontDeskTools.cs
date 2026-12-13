@@ -94,6 +94,43 @@ public sealed class FrontDeskToolFunctions
                 .ToList(),
     };
 
+    [Description("既存の枠組みを再開・版上げする。同じ対象の続き・追加調査の依頼では、新しい枠組みを作らずこちらを使う。長期ゴールが v+1 になり、目的・これまでの文脈・成果物・作業フォルダを引き継いでロードマップだけ作り直す。達成済み・アーカイブ済みの枠組みでも再開できる。")]
+    public Task<string> ReopenGoalAsync(
+        [Description("再開する枠組みの Id または長期ゴールのタイトル")] string frameworkIdOrTitle,
+        [Description("新しい長期ゴールのタイトル（追加調査の内容に合わせて変える場合のみ）")] string? newTitle = null,
+        [Description("新しい長期ゴールの説明（任意）")] string? newDescription = null,
+        [Description("再開・版上げの理由（追加依頼の内容を短く）")] string? reason = null,
+        [Description("目的の更新: 何のために使うか（変わる場合のみ）")] string? why = null,
+        [Description("目的の更新: 背景・経緯（任意）")] string? background = null,
+        [Description("目的の更新: 成果物を誰が読む／使うか（変わる場合のみ）")] string? audience = null,
+        [Description("目的の更新: 何が分かったら／できたら成功か（変わる場合のみ）")] string? successDefinition = null,
+        [Description("目的の更新: やらなくていいこと（変わる場合のみ）")] string? nonGoals = null,
+        CancellationToken cancellationToken = default)
+    {
+        NotifyToolCalled("reopen_goal");
+        return _actions.ReopenGoalAsync(frameworkIdOrTitle, newTitle, newDescription,
+            reason, BuildPurpose(why, background, audience, successDefinition, nonGoals),
+            cancellationToken);
+    }
+
+    [Description("親枠組みから派生した新しい枠組みを登録する。目的は別だが素材（対象ファイル・調査結果）が共通する依頼で使う。親の直近報告要約と成果物の所在が文脈へ入り、親の作業フォルダを読み取り専用で参照できるため、同じ抽出・調査を繰り返さずに済む。目的を省略すると親の目的を引き継ぐ。")]
+    public Task<string> DeriveGoalAsync(
+        [Description("派生元の枠組みの Id または長期ゴールのタイトル")] string parentFrameworkIdOrTitle,
+        [Description("新しい長期ゴールのタイトル")] string title,
+        [Description("長期ゴールの説明（任意）")] string? description = null,
+        [Description("目的: 何のために使うか（親と違う場合のみ）")] string? why = null,
+        [Description("目的: 背景・経緯（任意）")] string? background = null,
+        [Description("目的: 成果物を誰が読む／使うか（親と違う場合のみ）")] string? audience = null,
+        [Description("目的: 何が分かったら／できたら成功か")] string? successDefinition = null,
+        [Description("目的: やらなくていいこと（非ゴール）")] string? nonGoals = null,
+        CancellationToken cancellationToken = default)
+    {
+        NotifyToolCalled("derive_goal");
+        return _actions.DeriveGoalAsync(parentFrameworkIdOrTitle, title, description,
+            BuildPurpose(why, background, audience, successDefinition, nonGoals),
+            cancellationToken);
+    }
+
     [Description("アクティブな枠組みを切り替える。今の枠組みは進捗ごと保存されて寝て、指定した枠組みが起きる。実行中の作業がある場合は、現在の活動を中止（介入として記録）してから切り替わる。")]
     public Task<string> SwitchGoalAsync(
         [Description("切り替え先の枠組みの Id または長期ゴールのタイトル")] string frameworkIdOrTitle,
@@ -230,6 +267,10 @@ public static class FrontDeskToolBuilder
                 "枠組みの実施内容（直近報告の要約: 完了内容・成果物の所在・次にやること）を取得する（読み取り専用）。"),
             Create(host, nameof(FrontDeskToolFunctions.AddGoalAsync), "add_goal",
                 "新しい長期ゴールの枠組みを、深掘りした目的付きで登録する。"),
+            Create(host, nameof(FrontDeskToolFunctions.ReopenGoalAsync), "reopen_goal",
+                "既存の枠組みを再開・版上げする（同じ対象の続き・追加調査。文脈と成果物を引き継ぐ）。"),
+            Create(host, nameof(FrontDeskToolFunctions.DeriveGoalAsync), "derive_goal",
+                "親枠組みから派生した新しい枠組みを登録する（素材共通・目的別。親の報告とフォルダを引き継ぐ）。"),
             Create(host, nameof(FrontDeskToolFunctions.SwitchGoalAsync), "switch_goal",
                 "アクティブな枠組みを切り替える。実行中なら中止してから切り替わる。"),
             Create(host, nameof(FrontDeskToolFunctions.ArchiveGoalAsync), "archive_goal",

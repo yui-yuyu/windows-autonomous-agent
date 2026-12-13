@@ -56,7 +56,7 @@ public sealed class ConversationChannelConfig
     /// <summary>
     /// 外部依頼で枠組みを作る前に上司の確認を挟むかどうか。
     /// true の入口では、確認の仕組みが入るまでゴール作成系ツール
-    /// （add_goal／add_schedule）を会話へ渡さない（安全側）。
+    /// （add_goal／add_schedule／reopen_goal／derive_goal）を会話へ渡さない（安全側）。
     /// </summary>
     public bool RequireApprovalForGoalCreation { get; set; }
 
@@ -69,7 +69,7 @@ public sealed class ConversationChannelConfig
     public bool IsToolAllowed(string toolName)
     {
         if (RequireApprovalForGoalCreation
-            && toolName is "add_goal" or "add_schedule")
+            && toolName is "add_goal" or "add_schedule" or "reopen_goal" or "derive_goal")
         {
             return false;
         }

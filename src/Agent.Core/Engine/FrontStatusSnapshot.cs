@@ -48,6 +48,17 @@ public static class FrontStatusSnapshot
         {
             var goal = framework.Goal;
             lines.Add($"- アクティブな枠組み: 『{goal.Title}』（v{goal.Version}／状態: {FrameworkStatusLabel(framework.Status)}）");
+            if (!string.IsNullOrWhiteSpace(framework.WorkFolderName))
+            {
+                lines.Add($"  - 専用の作業フォルダ: {framework.WorkFolderName}" +
+                          (string.IsNullOrWhiteSpace(framework.ParentWorkFolderName)
+                              ? string.Empty
+                              : $"（派生元フォルダ {framework.ParentWorkFolderName} は読み取り専用で参照可）"));
+            }
+            if (framework.ParentFrameworkId is { } parentFrameworkId)
+            {
+                lines.Add($"  - 派生元: 『{state.FindFramework(parentFrameworkId)?.Goal.Title ?? parentFrameworkId}』");
+            }
             if (framework.ScheduleId is { } activeScheduleId
                 && state.FindSchedule(activeScheduleId) is { } activeSchedule)
             {
@@ -273,9 +284,15 @@ public static class FrontStatusSnapshot
                       ? $"／第{runNumber}回を実行中"
                       : schedule.Enabled ? "／次回待ち" : "／無効") + "）"
                 : string.Empty;
+            var parentNote = framework.ParentFrameworkId is { } parentId
+                ? $"／派生元: 『{state.FindFramework(parentId)?.Goal.Title ?? parentId}』"
+                : string.Empty;
+            var folderNote = string.IsNullOrWhiteSpace(framework.WorkFolderName)
+                ? string.Empty
+                : $"／作業フォルダ: {framework.WorkFolderName}";
             lines.Add($"  - {activeMark}『{framework.Goal.Title}』（v{framework.Goal.Version}／" +
                       $"{FrameworkStatusLabel(framework.Status)}／完了サイクル {framework.CycleCount}／" +
-                      $"{roadmapNote}{pendingNote}{scheduleNote}／id: {framework.Id}）");
+                      $"{roadmapNote}{pendingNote}{scheduleNote}{parentNote}{folderNote}／id: {framework.Id}）");
         }
         return lines;
     }

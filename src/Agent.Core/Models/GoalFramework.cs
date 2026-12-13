@@ -152,6 +152,29 @@ public sealed class GoalFramework
     /// </summary>
     public ConversationOrigin? Origin { get; set; }
 
+    /// <summary>
+    /// 派生元の枠組み Id（Issue #35）。目的は別だが素材が共通する依頼を、
+    /// 親枠組みを参照する新しい枠組みとして作った場合に記録する。
+    /// 派生先は親の作業フォルダを読み取り専用で見れる。通常・旧 state.json では null。
+    /// </summary>
+    public string? ParentFrameworkId { get; set; }
+
+    /// <summary>
+    /// 派生時点の親枠組みの要約（直近報告・成果物の所在。Issue #35）。
+    /// プランナー・ワーカーの文脈へ入れ、親の中間ファイルを活用させる。
+    /// </summary>
+    public string? ParentContextSummary { get; set; }
+
+    /// <summary>
+    /// 枠組み専用の作業フォルダ名（作業ルート配下の相対パス。Issue #35）。
+    /// 中間ファイルと成果物はここへ置く。旧 state.json では null で、
+    /// 初回実行時に割り当てられる。
+    /// </summary>
+    public string? WorkFolderName { get; set; }
+
+    /// <summary>派生元の作業フォルダ名（読み取り専用で見れる範囲。派生でなければ null）。</summary>
+    public string? ParentWorkFolderName { get; set; }
+
     /// <summary>枠組みの状態。長期ゴールの状態（Goal.Status）と概ね同期する。</summary>
     public GoalFrameworkStatus Status { get; set; } = GoalFrameworkStatus.Draft;
 

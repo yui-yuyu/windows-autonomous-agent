@@ -79,6 +79,60 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
             : $"新しい長期ゴール『{framework.Goal.Title}』を下書きとして登録しました。作業を始めるには switch_goal で切り替えてください。{purposeNote}");
     }
 
+    public async Task<string> ReopenGoalAsync(
+        string frameworkIdOrTitle, string? newTitle, string? newDescription,
+        string? reason, GoalPurpose purpose, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var framework = await _engine.ReopenFrameworkAsync(
+                frameworkIdOrTitle, newTitle, newDescription, reason, purpose,
+                CurrentOrigin, cancellationToken);
+            var startNote = _engine.IsPaused
+                ? "現在は一時停止中のため、再開の指示があるまで作業は始まりません。"
+                : "ループは常駐しているため、自動で作業が始まります。";
+            return $"枠組み『{framework.Goal.Title}』を再開し、長期ゴールを " +
+                   $"v{framework.Goal.Version} にしました。目的・これまでの文脈・成果物・" +
+                   $"作業フォルダ（{framework.WorkFolderName}）を引き継ぎ、" +
+                   $"ロードマップは作り直します。{startNote}";
+        }
+        catch (InvalidOperationException ex)
+        {
+            return $"再開できませんでした: {ex.Message}";
+        }
+    }
+
+    public Task<string> DeriveGoalAsync(
+        string parentFrameworkIdOrTitle, string title, string? description,
+        GoalPurpose purpose, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return Task.FromResult("長期ゴールのタイトルが空だったため、登録しませんでした。");
+        }
+        try
+        {
+            var framework = _engine.DeriveFramework(
+                parentFrameworkIdOrTitle, title, description, purpose, CurrentOrigin);
+            var isActive = State.ActiveFrameworkId == framework.Id;
+            var startNote = _engine.IsPaused
+                ? "現在は一時停止中のため、再開の指示があるまで作業は始まりません。"
+                : "ループは常駐しているため、自動で作業が始まります。";
+            return Task.FromResult(isActive
+                ? $"派生元の報告要約と作業フォルダ（読み取り専用）を引き継いで、" +
+                  $"新しい長期ゴール『{framework.Goal.Title}』を登録し、アクティブにしました。" +
+                  $"専用の作業フォルダは {framework.WorkFolderName} です。{startNote}"
+                : $"派生元の報告要約と作業フォルダ（読み取り専用）を引き継いで、" +
+                  $"新しい長期ゴール『{framework.Goal.Title}』を下書きとして登録しました。" +
+                  $"作業を始めるには switch_goal で切り替えてください。" +
+                  $"専用の作業フォルダは {framework.WorkFolderName} です。");
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Task.FromResult($"派生登録できませんでした: {ex.Message}");
+        }
+    }
+
     public async Task<string> SwitchGoalAsync(
         string frameworkIdOrTitle, CancellationToken cancellationToken)
     {

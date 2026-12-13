@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
+using Agent.Core.Tools;
 
 namespace Agent.Core.Engine;
 
@@ -2027,6 +2028,9 @@ public sealed class GoalCycleEngine
             title, description ?? string.Empty, purpose ?? new GoalPurpose());
         // 出所（作った入口・相手）を記録し、完了等の報告をその入口へ返す（Issue #33）
         framework.Origin = origin?.Clone();
+        // 枠組み専用の作業フォルダを割り当てる（Issue #35。実フォルダは
+        // ランナーが初回実行時に作る）
+        FrameworkWorkspace.EnsureFolderName(framework);
         var activate = _state.ActiveFramework is null;
         _state.Frameworks.Add(framework);
         if (activate)
@@ -2039,6 +2043,175 @@ public sealed class GoalCycleEngine
         _state.LastUpdatedAt = DateTimeOffset.Now;
         FrameworkChanged?.Invoke();
         return framework;
+    }
+
+    /// <summary>
+    /// 既存の枠組みを再開・版上げする（窓口の reopen_goal 用。Issue #35）。
+    /// 同じ対象の続き・追加調査は、新しい枠組みを作らず同じ枠組みで長期ゴールを
+    /// v+1 にし、目的・文脈（セッション）・成果物・作業フォルダを引き継いで
+    /// ロードマップだけ作り直す。達成済み・アーカイブ済みでも再開できる。
+    /// 定時実行の枠組みは実行回管理と競合するため対象外。
+    /// 再開した枠組みをアクティブにする（実行中の別枠組みがあれば中止して切り替える）。
+    /// </summary>
+    public async Task<GoalFramework> ReopenFrameworkAsync(
+        string frameworkIdOrTitle, string? newTitle, string? newDescription,
+        string? reason, GoalPurpose? purposeUpdate,
+        ConversationOrigin? origin = null,
+        CancellationToken cancellationToken = default)
+    {
+        var target = FindFramework(frameworkIdOrTitle)
+            ?? throw new InvalidOperationException(
+                $"枠組みが見つかりません: {frameworkIdOrTitle}");
+        if (target.ScheduleId is not null)
+        {
+            throw new InvalidOperationException(
+                $"枠組み『{target.Goal.Title}』は定時実行のため再開・版上げできません。" +
+                "内容を変えたい場合はスケジュールを取り消してから通常ゴールとして登録してください。");
+        }
+        if (IsCycleRunning && _cycleFramework?.Id == target.Id)
+        {
+            throw new InvalidOperationException(
+                $"枠組み『{target.Goal.Title}』は現在実行中のため、再開・版上げはできません。" +
+                "追加の指示は inject_directive で差し込んでください。");
+        }
+        var goal = target.Goal;
+        var fromVersion = goal.Version;
+        if (!string.IsNullOrWhiteSpace(newTitle))
+        {
+            goal.Title = newTitle.Trim();
+        }
+        if (!string.IsNullOrWhiteSpace(newDescription))
+        {
+            goal.Description = newDescription.Trim();
+        }
+        goal.Version = fromVersion + 1;
+        goal.Status = LongTermGoalStatus.Active;
+        goal.UpdatedAt = DateTimeOffset.Now;
+        goal.ChangeHistory.Add(new GoalChangeRecord
+        {
+            ChangedAt = DateTimeOffset.Now,
+            FromVersion = fromVersion,
+            ToVersion = goal.Version,
+            Reason = string.IsNullOrWhiteSpace(reason)
+                ? "追加の依頼による再開・版上げ"
+                : reason.Trim(),
+            ApprovedBy = "上司役",
+        });
+        // ロードマップと完了条件は作り直す。目的・報告・教訓・作業フォルダ・
+        // セッション文脈は引き継ぐ（セッションは版が上がっても同じ枠組み分を
+        // 復元する。Issue #35）
+        target.Roadmap = null;
+        goal.CompletionCriteria = new List<string>();
+        target.PendingAttentionCycleNumber = null;
+        target.PendingRetryGoalId = null;
+        if (purposeUpdate is not null)
+        {
+            target.Purpose.MergeFrom(purposeUpdate);
+        }
+        if (origin is not null)
+        {
+            target.Origin = origin.Clone();
+        }
+        FrameworkWorkspace.EnsureFolderName(target);
+        target.Status = GoalFrameworkStatus.Suspended;
+        RecordIntervention(target, SupervisorInterventionKind.GoalReopened,
+            $"枠組み『{goal.Title}』を再開し、長期ゴールを v{fromVersion} → v{goal.Version} にしました" +
+            (string.IsNullOrWhiteSpace(reason) ? "。" : $"（理由: {reason.Trim()}）。"));
+        _state.LastUpdatedAt = DateTimeOffset.Now;
+        // アクティブ化（実行中の別枠組みがあれば中止して切り替える。
+        // 既にアクティブな枠組みの再開は切り替えが早期リターンするため直接起こす）
+        if (_state.ActiveFrameworkId == target.Id)
+        {
+            ActivateFramework(target);
+        }
+        else
+        {
+            await SwitchFrameworkAsync(target.Id, cancellationToken);
+        }
+        FrameworkChanged?.Invoke();
+        return target;
+    }
+
+    /// <summary>
+    /// 親枠組みから派生した新しい枠組みを登録する（窓口の derive_goal 用。Issue #35）。
+    /// 目的は別だが素材が共通する依頼向けで、親の直近報告要約と成果物の所在を
+    /// 文脈へ入れ、親の作業フォルダを読み取り専用で見れるようにする。
+    /// アクティブな枠組みが無ければ派生先が動き出し、あれば下書きとして積まれる。
+    /// </summary>
+    public GoalFramework DeriveFramework(
+        string parentFrameworkIdOrTitle, string title, string? description,
+        GoalPurpose? purpose, ConversationOrigin? origin = null)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            throw new ArgumentException("長期ゴールのタイトルが空です。", nameof(title));
+        }
+        var parent = FindFramework(parentFrameworkIdOrTitle)
+            ?? throw new InvalidOperationException(
+                $"派生元の枠組みが見つかりません: {parentFrameworkIdOrTitle}");
+        FrameworkWorkspace.EnsureFolderName(parent);
+        // 目的が渡されなければ親の目的を引き継ぐ（素材共通の派生では
+        // 受け手・成功の定義などが近いことが多いため。後から更新できる）
+        var effectivePurpose = purpose is { IsEmpty: false }
+            ? purpose
+            : ClonePurpose(parent.Purpose);
+        var framework = GoalFramework.Create(
+            title, description ?? string.Empty, effectivePurpose);
+        framework.Origin = origin?.Clone();
+        framework.ParentFrameworkId = parent.Id;
+        framework.ParentWorkFolderName = parent.WorkFolderName;
+        framework.ParentContextSummary = BuildParentContextSummary(parent);
+        FrameworkWorkspace.EnsureFolderName(framework);
+        var activate = _state.ActiveFramework is null;
+        _state.Frameworks.Add(framework);
+        if (activate)
+        {
+            ActivateFramework(framework);
+        }
+        RecordIntervention(framework, SupervisorInterventionKind.GoalDerived,
+            $"枠組み『{parent.Goal.Title}』から派生して『{framework.Goal.Title}』を登録しました" +
+            (activate ? "（アクティブにして開始）。" : "（下書きとして登録。切り替えで開始）。"));
+        RecordIntervention(parent, SupervisorInterventionKind.GoalDerived,
+            $"この枠組みから『{framework.Goal.Title}』が派生しました。");
+        _state.LastUpdatedAt = DateTimeOffset.Now;
+        FrameworkChanged?.Invoke();
+        return framework;
+    }
+
+    private static GoalPurpose ClonePurpose(GoalPurpose source) => new()
+    {
+        Why = source.Why,
+        Background = source.Background,
+        Audience = source.Audience,
+        SuccessDefinition = source.SuccessDefinition,
+        NonGoals = new List<string>(source.NonGoals),
+    };
+
+    /// <summary>派生時点の親の要約（直近報告・成果物の所在・作業フォルダ）。</summary>
+    private static string BuildParentContextSummary(GoalFramework parent)
+    {
+        var lines = new List<string>
+        {
+            $"派生元: 『{parent.Goal.Title}』（v{parent.Goal.Version}／" +
+            $"作業フォルダ: {parent.WorkFolderName}／読み取り専用で参照可）",
+        };
+        var lastReport = parent.Reports.OrderBy(r => r.CycleNumber).LastOrDefault();
+        if (lastReport is not null)
+        {
+            lines.Add($"派生元の直近報告（サイクル #{lastReport.CycleNumber}" +
+                      $"『{lastReport.ShortTermGoalTitle}』）: {lastReport.CompletedSummary}");
+            var evidence = lastReport.VerificationEvidence
+                .Where(e => !string.IsNullOrWhiteSpace(e)).Take(5).ToList();
+            if (evidence.Count > 0)
+            {
+                lines.Add($"派生元の成果物の所在・証拠: {string.Join("／", evidence)}");
+            }
+        }
+        if (parent.Lessons.Count > 0)
+        {
+            lines.Add($"派生元の教訓（直近）: {string.Join("／", parent.Lessons.TakeLast(3))}");
+        }
+        return string.Join("\n", lines);
     }
 
     /// <summary>
@@ -2269,6 +2442,7 @@ public sealed class GoalCycleEngine
             CreatedAt = _clock(),
         };
         framework.ScheduleId = schedule.Id;
+        FrameworkWorkspace.EnsureFolderName(framework);
         // 出所（作った入口・相手）を記録し、実行回の報告をその入口へ返す（Issue #33）
         framework.Origin = origin?.Clone();
         _state.Frameworks.Add(framework);

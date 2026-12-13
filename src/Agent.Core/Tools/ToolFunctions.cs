@@ -72,8 +72,8 @@ public sealed class FileToolFunctions
     {
         async Task<string> Core()
         {
-            await _files.WriteTextAsync(relativePath, content);
-            return $"書き込みました: {relativePath}（{content.Length} 文字）";
+            var saved = await _files.WriteTextAsync(relativePath, content);
+            return $"書き込みました: {saved}（{content.Length} 文字）";
         }
         return _recorder is null
             ? await Core()

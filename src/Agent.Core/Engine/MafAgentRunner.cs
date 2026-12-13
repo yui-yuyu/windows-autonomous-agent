@@ -521,7 +521,7 @@ public sealed class MafAgentRunner : IAgentRunner
     /// （file_list / file_read）＋CompactionProvider（要約圧縮）付き。
     /// 指示は生成・提案・評価・報告受領を1つに統合した PlannerInstructions を使う。
     /// </summary>
-    private AIAgent CreatePlannerAgent()
+    private AIAgent CreatePlannerAgent(GoalFramework framework)
     {
         var chatClient = CreateStoreDisabledChatClient();
         var options = new ChatClientAgentOptions
@@ -530,7 +530,7 @@ public sealed class MafAgentRunner : IAgentRunner
             ChatOptions = new ChatOptions
             {
                 Instructions = PlannerInstructions,
-                Tools = PlannerToolBuilder.Build(new FileTools(_settings.ResolvedWorkRoot))
+                Tools = PlannerToolBuilder.Build(FrameworkWorkspace.CreateScopedFileTools(_settings.ResolvedWorkRoot, framework))
                     .Concat(KnowledgeToolBuilder.Build(_knowledge, KnowledgeRole.Planner))
                     .ToList(),
                 RawRepresentationFactory = CreateReasoningFactory(
@@ -578,12 +578,14 @@ public sealed class MafAgentRunner : IAgentRunner
     {
         var goalVersion = framework.Goal.Version;
         if (_plannerSession is not null && _plannerAgent is not null
-            && _plannerFrameworkId == framework.Id && _plannerGoalVersion == goalVersion)
+            && _plannerFrameworkId == framework.Id)
         {
+            // 再開・版上げ（Issue #35）でも同じ枠組みの文脈を引き継ぐ
+            _plannerGoalVersion = goalVersion;
             return _plannerSession;
         }
         // 枠組みが切り替わった／ゴール更新された場合は、その枠組みの文脈を用意し直す
-        _plannerAgent = CreatePlannerAgent();
+        _plannerAgent = CreatePlannerAgent(framework);
         _plannerFrameworkId = framework.Id;
         _plannerGoalVersion = goalVersion;
         _plannerSession = await TryRestorePlannerSessionAsync(
@@ -620,7 +622,7 @@ public sealed class MafAgentRunner : IAgentRunner
                 var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
                 var savedGoalVersion = wrapper?["goalVersion"]?.GetValue<int>() ?? -1;
                 var frameworkMatches = savedFrameworkId is null || savedFrameworkId == frameworkId;
-                if (!frameworkMatches || savedGoalId != goalId || savedGoalVersion != goalVersion)
+                if (!frameworkMatches || savedGoalId != goalId || savedGoalVersion > goalVersion)
                 {
                     // 別の枠組み／ゴールの文脈は引き継がない
                     continue;
@@ -1100,6 +1102,14 @@ public sealed class MafAgentRunner : IAgentRunner
                        "長期ゴールは繰り返しの仕事そのもので、今回分の完了が達成の定義です。" +
                        "前回までの成果物や記録があれば、差分を意識して今回分を仕上げてください。";
         }
+        // 派生枠組みでは親の要約と作業フォルダを全役割で共有する（Issue #35）
+        if (!string.IsNullOrWhiteSpace(framework.ParentContextSummary))
+        {
+            purpose += "\n- 派生元の情報（素材を活用し、同じ抽出・調査を繰り返さないこと）:\n"
+                       + string.Join("\n", framework.ParentContextSummary
+                           .Split('\n').Select(l => $"  {l}"));
+        }
+        purpose += "\n" + FrameworkWorkspace.PromptLines(framework);
         return purpose;
     }
 
@@ -1584,14 +1594,18 @@ public sealed class MafAgentRunner : IAgentRunner
         GoalFramework framework, ShortTermGoal goal, CancellationToken cancellationToken)
     {
         if (_workerSession is not null && _workerAgent is not null
-            && _workerFrameworkId == framework.Id
-            && _workerGoalVersion == framework.Goal.Version)
+            && _workerFrameworkId == framework.Id)
         {
-            var kind = _workerGoalId == goal.Id
+            // 再開・版上げ（Issue #35）でも同じ枠組みの文脈を引き継ぐ。
+            // 版が変わった場合は指示を更新するため履歴保持で作り直す
+            var versionChanged = _workerGoalVersion != framework.Goal.Version;
+            _workerGoalVersion = framework.Goal.Version;
+            var kind = _workerGoalId == goal.Id && !versionChanged
                 ? WorkerSessionKind.SameGoal
                 : WorkerSessionKind.NextGoal;
-            if (!string.Equals(_workerSkillName, goal.SkillName, StringComparison.Ordinal)
-                && !await RebuildWorkerAgentKeepingHistoryAsync(goal, cancellationToken))
+            if ((versionChanged
+                 || !string.Equals(_workerSkillName, goal.SkillName, StringComparison.Ordinal))
+                && !await RebuildWorkerAgentKeepingHistoryAsync(framework, goal, cancellationToken))
             {
                 // 履歴の引き継ぎに失敗した場合は新規セッションで続行する
                 kind = WorkerSessionKind.New;
@@ -1605,7 +1619,7 @@ public sealed class MafAgentRunner : IAgentRunner
         var recorder = new StepRecorder();
         // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
         recorder.StepRecorded = RaiseStepRecorded;
-        var (agent, toolNotes) = await CreateWorkerAgentAsync(goal, recorder, cancellationToken);
+        var (agent, toolNotes) = await CreateWorkerAgentAsync(framework, goal, recorder, cancellationToken);
         _workerAgent = agent;
         _workerRecorder = recorder;
         _workerToolNotes = toolNotes;
@@ -1636,14 +1650,14 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 復元と同じ経路）。失敗した場合は新規セッションに切り替えて false を返す。
     /// </summary>
     private async Task<bool> RebuildWorkerAgentKeepingHistoryAsync(
-        ShortTermGoal goal, CancellationToken cancellationToken)
+        GoalFramework framework, ShortTermGoal goal, CancellationToken cancellationToken)
     {
         try
         {
             var sessionJson = await _workerAgent!.SerializeSessionAsync(
                 _workerSession!, null, cancellationToken);
             var (agent, toolNotes) = await CreateWorkerAgentAsync(
-                goal, _workerRecorder!, cancellationToken);
+                framework, goal, _workerRecorder!, cancellationToken);
             var session = await agent.DeserializeSessionAsync(
                 sessionJson, null, cancellationToken);
             _workerAgent = agent;
@@ -1659,7 +1673,7 @@ public sealed class MafAgentRunner : IAgentRunner
             var recorder = new StepRecorder();
             recorder.StepRecorded = RaiseStepRecorded;
             var (agent, toolNotes) = await CreateWorkerAgentAsync(
-                goal, recorder, cancellationToken);
+                framework, goal, recorder, cancellationToken);
             _workerAgent = agent;
             _workerRecorder = recorder;
             _workerToolNotes = toolNotes;
@@ -1676,10 +1690,11 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 組み立て（BuildWorkerAgentPartsAsync）を使う。
     /// </summary>
     private async Task<(AIAgent Agent, IReadOnlyList<string> ToolNotes)> CreateWorkerAgentAsync(
-        ShortTermGoal goal, StepRecorder stepRecorder, CancellationToken cancellationToken)
+        GoalFramework framework, ShortTermGoal goal, StepRecorder stepRecorder,
+        CancellationToken cancellationToken)
     {
         var (instructions, tools, toolNotes) = await BuildWorkerAgentPartsAsync(
-            goal, stepRecorder, cancellationToken);
+            framework, goal, stepRecorder, cancellationToken);
         var chatClient = CreateStoreDisabledChatClient();
         var options = new ChatClientAgentOptions
         {
@@ -1739,9 +1754,10 @@ public sealed class MafAgentRunner : IAgentRunner
                 }
                 if (wrapper?["goalVersion"] is JsonNode versionNode)
                 {
-                    if (versionNode.GetValue<int>() != framework.Goal.Version)
+                    if (versionNode.GetValue<int>() > framework.Goal.Version)
                     {
-                        // 長期ゴールの版が上がっているため作り直す
+                        // 保存分より古い版への巻き戻しは引き継がない。
+                        // 版上げ（再開）では同じ枠組みの文脈を引き継ぐ（Issue #35）
                         continue;
                     }
                 }
@@ -2066,7 +2082,7 @@ public sealed class MafAgentRunner : IAgentRunner
         // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
         stepRecorder.StepRecorded = RaiseStepRecorded;
         var (instructions, tools, toolNotes) = await BuildWorkerAgentPartsAsync(
-            goal, stepRecorder, cancellationToken);
+            framework, goal, stepRecorder, cancellationToken);
         var prompt = BuildWorkerFullPrompt(framework, goal, toolNotes,
             KnowledgeSectionFor(KnowledgeRole.Worker, OneShotKnowledgeKey()),
             feasibilityDirective);
@@ -2083,7 +2099,8 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     private async Task<(string Instructions, IList<AITool>? Tools, IReadOnlyList<string> ToolNotes)>
         BuildWorkerAgentPartsAsync(
-            ShortTermGoal goal, StepRecorder stepRecorder, CancellationToken cancellationToken)
+            GoalFramework framework, ShortTermGoal goal, StepRecorder stepRecorder,
+            CancellationToken cancellationToken)
     {
         var workRoot = _settings.ResolvedWorkRoot;
         var instructions = ExecuteInstructions;
@@ -2094,7 +2111,7 @@ public sealed class MafAgentRunner : IAgentRunner
         // CLI ツールはスキルが宣言したものだけを渡す（検証NGは渡さず注意書きを残す）。
         // ツール呼び出しは StepRecorder でトレースし、実行結果に載せて試行記録へ残す。
         var skill = FindSkill(goal.SkillName);
-        var fileTools = new FileTools(workRoot);
+        var fileTools = FrameworkWorkspace.CreateScopedFileTools(workRoot, framework);
         var includedCliToolIds = new List<string>();
         var built = ExecuteToolBuilder.Build(
             skill?.Tools ?? Array.Empty<string>(), fileTools, _toolSetup, toolNotes,
@@ -2554,7 +2571,7 @@ public sealed class MafAgentRunner : IAgentRunner
 
         作業依頼の受け付け方（最重要）:
         - ファイルの解析・要約・レポート作成・調査などの「作業の依頼」を受けたら、
-          自分でやろうとせず、add_goal（定時実行なら add_schedule）で枠組みを作って
+          自分でやろうとせず、下の3分類に従って枠組みへ渡して（定時実行なら add_schedule）
           内部の役割（プランナー・ワーカー）に渡してください。依頼を枠組みにすることが
           あなたの仕事です。「ゴールとして登録して」と明示されなくても、作業の依頼は
           ゴール登録として扱ってください。
@@ -2565,6 +2582,19 @@ public sealed class MafAgentRunner : IAgentRunner
           ありません。場所が分からない場合だけ、作業ルート内の相対パスを聞いてください。
         - アクティブな枠組みが無い待機中でも、作業依頼を受けたらその場で登録して
           開始させてください。登録簿が空であることは、依頼を受け付けない理由になりません。
+
+        依頼の3分類（再開・派生・新規）:
+        作業依頼を受けたら、【現在の状態】の登録簿と照らして次のどれかを判断してください。
+        - 再開・版上げ（reopen_goal）: 既存の枠組みと同じ対象の続き・追加調査。
+          達成済みでも、新しい枠組みを作らず同じ枠組みを v+1 にして文脈と成果物を
+          引き継ぐこと。タイトルや説明は追加依頼の内容に合わせて更新してよい
+        - 派生（derive_goal）: 目的は別だが、対象ファイルや調査結果など素材が
+          既存の枠組みと共通する。親の報告要約と作業フォルダ（読み取り専用）を
+          引き継げるため、同じ抽出・調査を繰り返さずに済む
+        - 新規（add_goal）: 既存の枠組みと関係が薄い依頼
+        どの枠組みの続き・派生か曖昧な場合は、ツールを呼ばずに候補を挙げて
+        上司役へ聞き返してください。直近に完了した枠組みへの追加依頼は、
+        原則として再開・版上げを優先してください。
 
         応答の作法:
         - 結論から、平易な言葉で、長くなりすぎないように答えてください。専門用語はかみ砕いてください。
@@ -2591,6 +2621,12 @@ public sealed class MafAgentRunner : IAgentRunner
           目的を聞き取り、聞き取った内容を引数に構造化して渡すこと。アクティブな枠組みが
           無ければ登録した枠組みがそのまま動き出し、あれば下書きとして積まれる
           （開始は switch_goal）。
+        - reopen_goal: 既存の枠組みを再開・版上げする（同じ対象の続き・追加調査）。
+          長期ゴールが v+1 になり、目的・文脈・成果物・作業フォルダを引き継いで
+          ロードマップだけ作り直す。達成済み・アーカイブ済みでも再開できる。
+        - derive_goal: 親枠組みから派生した新しい枠組みを登録する（目的は別・
+          素材は共通）。親の直近報告要約が文脈へ入り、親の作業フォルダを
+          読み取り専用で参照できる。目的を省略すると親の目的を引き継ぐ。
         - switch_goal: アクティブな枠組みを切り替える。実行中の作業がある場合は、
           現在の活動を中止してから切り替わる。中止してよいか曖昧な場合は、先に
           上司役へ確認すること。

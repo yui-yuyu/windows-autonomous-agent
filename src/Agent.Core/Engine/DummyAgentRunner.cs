@@ -612,6 +612,25 @@ public sealed class DummyAgentRunner : IAgentRunner
                 toolResult = await bridge.AddGoalAsync(
                     title, null, purpose, cancellationToken);
             }
+            else if (Allowed("reopen_goal")
+                     && TryParseRegistryCommand(text, "ゴール再開") is { } reopenTitle)
+            {
+                RaiseFrontDeskToolCalled("reopen_goal");
+                toolResult = await bridge.ReopenGoalAsync(
+                    reopenTitle, null, null, "追加の依頼による再開（ダミー窓口）",
+                    new GoalPurpose(), cancellationToken);
+            }
+            else if (Allowed("derive_goal")
+                     && TryParseRegistryCommand(text, "派生追加") is { } deriveSpec)
+            {
+                RaiseFrontDeskToolCalled("derive_goal");
+                var parts = deriveSpec.Split('|', 2,
+                    StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                toolResult = parts.Length == 2
+                    ? await bridge.DeriveGoalAsync(
+                        parts[0], parts[1], null, new GoalPurpose(), cancellationToken)
+                    : "形式は「派生追加: 派生元タイトル | 新タイトル」です。";
+            }
             else if (Allowed("switch_goal")
                      && TryParseRegistryCommand(text, "切り替え") is { } switchTitle)
             {

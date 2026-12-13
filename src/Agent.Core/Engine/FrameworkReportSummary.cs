@@ -8,6 +8,9 @@ namespace Agent.Core.Engine;
 /// 窓口は画面を見なくても「何が完了し、成果物はどこにあり、次に何をするか」を
 /// 状態ストアの報告から読める必要がある。スナップショット、窓口ツール
 /// （get_framework_report）、完了イベントの配達文で同じ組み立てを使う。
+/// プランナーの申し送り（Issue #36）がある報告では、それを全文・優先して見せ、
+/// 無い報告（旧形式等）ではワーカーの作業概要で代用する。どちらも切り詰めない
+/// （スナップショット側の短縮は FrontStatusSnapshot が担う）。
 /// </summary>
 public static class FrameworkReportSummary
 {
@@ -47,13 +50,22 @@ public static class FrameworkReportSummary
                 ? "- 結論: 今回分が達成し、次回待ちに戻りました。"
                 : "- 結論: 長期ゴールを達成しました。");
         }
-        lines.Add($"- 完了内容: {Truncate(report.CompletedSummary, 600)}");
+        if (!string.IsNullOrWhiteSpace(report.FrontDeskHandover))
+        {
+            // 申し送りは依頼者向け報告の本文。全文を渡し、作業概要は重ねて出さない
+            lines.Add("- 窓口への申し送り（プランナー報告）:");
+            lines.Add(report.FrontDeskHandover.Trim());
+        }
+        else
+        {
+            lines.Add($"- 完了内容: {report.CompletedSummary}");
+        }
         var evidence = report.VerificationEvidence
             .Where(e => !string.IsNullOrWhiteSpace(e)).ToList();
         if (evidence.Count > 0)
         {
             lines.Add("- 成果物の所在・証拠:");
-            lines.AddRange(evidence.Take(5).Select(e => $"  - {Truncate(e, 300)}"));
+            lines.AddRange(evidence.Take(5).Select(e => $"  - {e}"));
         }
         if (!string.IsNullOrWhiteSpace(report.ProgressNote))
         {

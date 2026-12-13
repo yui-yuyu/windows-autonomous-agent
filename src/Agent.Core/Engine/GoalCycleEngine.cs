@@ -1342,6 +1342,11 @@ public sealed class GoalCycleEngine
             step.EvaluationNote = stepEval.Rationale;
         }
         roadmap.UpdatedAt = DateTimeOffset.Now;
+        // プランナーの窓口への申し送り（Issue #36）を報告へ保存する。
+        // 空の場合は null のままにし、窓口表示では作業概要で代用する。
+        report.FrontDeskHandover = string.IsNullOrWhiteSpace(evaluation.FrontDeskHandover)
+            ? null
+            : evaluation.FrontDeskHandover.Trim();
 
         var achievedNow = evaluation.LongTermGoalAchieved
                           && roadmap.AllStepsCompleted

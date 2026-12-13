@@ -107,7 +107,16 @@ public static class FrontStatusSnapshot
             {
                 lines.Add($"- 直近の報告: サイクル #{lastReport.CycleNumber}『{lastReport.ShortTermGoalTitle}』" +
                           $"結果: {lastReport.Outcome}／方向確認: {DirectionText.Label(lastReport.DirectionCheck)}");
-                lines.Add($"  - 完了内容: {Truncate(lastReport.CompletedSummary)}");
+                // 申し送り（Issue #36）を優先する。毎ターンの分量を抑えるため
+                // スナップショットでは短くし、全文はツール／配達文で渡す
+                if (!string.IsNullOrWhiteSpace(lastReport.FrontDeskHandover))
+                {
+                    lines.Add($"  - 窓口への申し送り（プランナー報告）: {Truncate(lastReport.FrontDeskHandover)}");
+                }
+                else
+                {
+                    lines.Add($"  - 完了内容: {Truncate(lastReport.CompletedSummary)}");
+                }
                 var evidence = lastReport.VerificationEvidence
                     .Where(e => !string.IsNullOrWhiteSpace(e)).Take(3).ToList();
                 if (evidence.Count > 0)

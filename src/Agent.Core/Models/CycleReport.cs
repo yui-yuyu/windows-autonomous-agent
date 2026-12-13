@@ -13,8 +13,17 @@ public sealed class CycleReport
     /// <summary>対象の短期ゴールの Id（やり直し時に同じゴールを引くため）。旧 state.json では null。</summary>
     public string? ShortTermGoalId { get; set; }
     public ShortTermGoalStatus Outcome { get; set; }
-    /// <summary>完了内容。</summary>
+    /// <summary>完了内容（ワーカーの作業概要）。</summary>
     public string CompletedSummary { get; set; } = string.Empty;
+    /// <summary>
+    /// プランナーによる窓口への申し送り（Issue #36）。ロードマップ評価時に、
+    /// 与えられたゴールと目的に照らして書く依頼者向け報告（分かったことの要点、
+    /// 成果物ファイルのパス、次にやること）。達成サイクルでは配達文の本文になり、
+    /// 窓口ツールとスナップショットでも作業概要より優先して見せる。全文を渡し、
+    /// 切り詰めない。旧 state.json や評価が無かったサイクルでは null で、
+    /// その場合は作業概要（CompletedSummary）で代用する。
+    /// </summary>
+    public string? FrontDeskHandover { get; set; }
     /// <summary>成果物の所在・証拠。</summary>
     public List<string> VerificationEvidence { get; set; } = new();
     /// <summary>

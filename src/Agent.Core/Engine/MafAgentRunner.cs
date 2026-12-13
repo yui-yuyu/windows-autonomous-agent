@@ -1257,7 +1257,8 @@ public sealed class MafAgentRunner : IAgentRunner
             .ToList();
         return new RoadmapEvaluationResult(
             evaluations, dto.GoalAchieved, dto.Notes, usage,
-            string.IsNullOrWhiteSpace(dto.RevisionNote) ? null : dto.RevisionNote);
+            string.IsNullOrWhiteSpace(dto.RevisionNote) ? null : dto.RevisionNote,
+            string.IsNullOrWhiteSpace(dto.Handover) ? null : dto.Handover.Trim());
     }
 
     public async Task<ProposalsResult> ProposeShortTermGoalsAsync(
@@ -2524,13 +2525,19 @@ public sealed class MafAgentRunner : IAgentRunner
 
         【依頼種別: ロードマップ評価】
         応答はJSONオブジェクトのみ:
-        {"steps":[{"stepId":"...","status":"NotStarted|InProgress|Completed","rationale":"判定根拠"}],"goalAchieved":false,"notes":"全体の進捗メモ","revisionNote":null}
+        {"steps":[{"stepId":"...","status":"NotStarted|InProgress|Completed","rationale":"判定根拠"}],"goalAchieved":false,"notes":"全体の進捗メモ","revisionNote":null,"handover":"窓口への申し送り"}
         steps には、状態を変えるべきステップだけを含めてください。完了条件を証拠から確認できない
         ステップを Completed にしないでください。推測で完了にしないでください。rationale には
         どの証拠からそう判断したかを具体的に書いてください。goalAchieved は、全ステップが
         Completed で、かつ長期ゴールの完了条件をすべて満たす場合にだけ true にしてください。
         ロードマップ自体の大幅な組み替えが必要と判断した場合は、revisionNote に理由と組み替え案を
         書いてください（自動では組み替えません）。それ以外の場合は null にしてください。
+        handover は窓口への申し送りです。与えられた長期ゴールと目的に照らして、依頼者へ伝えるべき
+        報告を書いてください。内容は、分かったこと・できたことの要点、成果物をファイルにまとめた
+        場合はそのパス、次にやることです。実行担当の作業概要は材料であり、そのまま写すのではなく、
+        目的に対して何が分かり何が残っているかをあなたの言葉でまとめてください。調査結果のような
+        テキスト自体が成果の場合は、要点を省略せず本文として書いてください（切り詰められず全文が
+        窓口へ渡ります）。達成したサイクルでは、この申し送りが依頼者への完了報告の本文になります。
 
         【依頼種別: ゴールの実現可能性判断】
         短期ゴールの実行冒頭に、実行担当から「与えられたツールではゴール自体を実現できない」
@@ -2613,10 +2620,12 @@ public sealed class MafAgentRunner : IAgentRunner
         書き換えることはできません。使えるツールは次のとおりです。
         - get_status: 最新の状態スナップショットを取り直す（読み取り専用）。
         - list_goals: 登録簿の枠組み一覧（状態・進捗・確認待ちの有無）を見る（読み取り専用）。
-        - get_framework_report: 枠組みの実施内容（直近報告の要約: 完了内容・成果物の
-          所在・次にやること）を読む（読み取り専用）。作業結果や成果物について
-          聞かれたら、推測せずこれで確認してから答えること。完了・確認待ち・
-          エラー時の報告は、依頼を受けた入口へ自動で配達される。
+        - get_framework_report: 枠組みの実施内容（直近報告: プランナーの窓口への
+          申し送り全文・成果物の所在・次にやること）を読む（読み取り専用）。作業結果や
+          成果物について聞かれたら、推測せずこれで確認してから答えること。申し送りが
+          依頼者向け報告の本文であり、スナップショット側は短縮表示のため、詳しく答える
+          場合はこちらで全文を読むこと。完了・確認待ち・エラー時の報告は、依頼を受けた
+          入口へ自動で配達される。
         - add_goal: 新しい長期ゴールを登録する。登録の前に、下の「目的の深掘り」の作法で
           目的を聞き取り、聞き取った内容を引数に構造化して渡すこと。アクティブな枠組みが
           無ければ登録した枠組みがそのまま動き出し、あれば下書きとして積まれる
@@ -2786,7 +2795,7 @@ public sealed class MafAgentRunner : IAgentRunner
         あなたは自律エージェントの進捗評価担当です。実行担当とは独立に、ロードマップの各ステップが
         完了条件を満たしたかを、直近のサイクル報告と証拠だけから評価します。
         応答はJSONオブジェクトのみを返してください。説明文やコードフェンスは付けないでください。
-        形式: {"steps":[{"stepId":"...","status":"NotStarted|InProgress|Completed","rationale":"判定根拠"}],"goalAchieved":false,"notes":"全体の進捗メモ","revisionNote":null}
+        形式: {"steps":[{"stepId":"...","status":"NotStarted|InProgress|Completed","rationale":"判定根拠"}],"goalAchieved":false,"notes":"全体の進捗メモ","revisionNote":null,"handover":"窓口への申し送り"}
         steps には、状態を変えるべきステップだけを含めてください（変えないステップは省略可）。
         完了条件を証拠から確認できないステップを Completed にしないでください。推測で完了にしないでください。
         rationale には、どの証拠からそう判断したかを具体的に書いてください。
@@ -2794,6 +2803,10 @@ public sealed class MafAgentRunner : IAgentRunner
         true にしてください。
         ロードマップ自体の組み替え（ステップの追加・削除・順序変更）が必要と判断した場合は、
         revisionNote に理由と組み替え案を書いてください。それ以外の場合は null にしてください。
+        handover は窓口への申し送りです。長期ゴールと目的に照らして、依頼者へ伝えるべき報告
+        （分かったこと・できたことの要点、成果物ファイルのパス、次にやること）を書いてください。
+        実行担当の作業概要は材料であり、そのまま写さないでください。テキスト自体が成果の場合は
+        要点を省略せず本文として書いてください（切り詰められず全文が窓口へ渡ります）。
         """;
 
     private const string ExecuteInstructions = """
@@ -2967,6 +2980,8 @@ public sealed class MafAgentRunner : IAgentRunner
         public bool GoalAchieved { get; set; }
         public string Notes { get; set; } = string.Empty;
         public string? RevisionNote { get; set; }
+        /// <summary>窓口への申し送り（Issue #36）。旧形式の応答では null。</summary>
+        public string? Handover { get; set; }
     }
 
     private sealed class RoadmapStepEvaluationDto

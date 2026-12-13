@@ -150,13 +150,16 @@ public sealed record RoadmapStepEvaluation(
 /// ロードマップ評価の結果。ステップごとの状態評価と、長期ゴールの達成可否。
 /// RevisionNote はロードマップ自体の組み替えが必要と判断した場合の申し送り
 /// （エンジンが教訓へ残す。自動で組み替えることはしない）。
+/// FrontDeskHandover はプランナーがゴールと目的に照らして書く窓口への申し送り
+/// （Issue #36。依頼者向け報告として報告へ保存され、配達文の本文になる）。
 /// </summary>
 public sealed record RoadmapEvaluationResult(
     IReadOnlyList<RoadmapStepEvaluation> StepEvaluations,
     bool LongTermGoalAchieved,
     string Notes,
     TokenUsage Usage,
-    string? RevisionNote = null);
+    string? RevisionNote = null,
+    string? FrontDeskHandover = null);
 
 /// <summary>
 /// 継続セッション（プランナー／ワーカー／窓口）の呼び出し中に文脈圧縮

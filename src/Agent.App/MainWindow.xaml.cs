@@ -524,6 +524,18 @@ public partial class MainWindow : System.Windows.Window
             "■ 完了内容",
             report.CompletedSummary,
             "",
+        });
+        if (!string.IsNullOrWhiteSpace(report.FrontDeskHandover))
+        {
+            lines.AddRange(new[]
+            {
+                "■ 窓口への申し送り（プランナー報告）",
+                report.FrontDeskHandover,
+                "",
+            });
+        }
+        lines.AddRange(new[]
+        {
             report.DirectionCheck is not null ? "■ 方向確認" : "■ 自己検証（旧形式）",
         });
         lines.AddRange(report.DirectionCheck is not null

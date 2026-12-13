@@ -259,8 +259,26 @@ public sealed class DummyAgentRunner : IAgentRunner
                        && completedAfter == roadmap.Steps.Count;
         var notes = $"（ダミー評価）ステップ {completedAfter}/{roadmap.Steps.Count} 完了" +
                     (achieved ? "。全ステップ完了のため長期ゴールの達成と判定。" : "。");
+        // 窓口への申し送り（Issue #36）も決定的に生成する。ゴールと目的に照らした
+        // 依頼者向け報告として、完了内容・成果物の所在・次にやることを並べる。
+        var evidence = report.VerificationEvidence
+            .Where(e => !string.IsNullOrWhiteSpace(e)).ToList();
+        var handoverLines = new List<string>
+        {
+            $"（ダミー申し送り）長期ゴール『{framework.Goal.Title}』について、" +
+            $"短期ゴール『{report.ShortTermGoalTitle}』の結果を報告します。",
+            $"分かったこと・できたこと: {report.CompletedSummary}",
+        };
+        if (evidence.Count > 0)
+        {
+            handoverLines.Add("成果物の所在: " + string.Join("／", evidence));
+        }
+        handoverLines.Add(achieved
+            ? "次にやること: 長期ゴールを達成しました。追加の依頼があれば窓口へどうぞ。"
+            : $"次にやること: ロードマップはステップ {completedAfter}/{roadmap.Steps.Count} 完了で、残りのステップを進めます。");
         return Task.FromResult(new RoadmapEvaluationResult(
-            evaluations, achieved, notes, TokenUsage.Zero));
+            evaluations, achieved, notes, TokenUsage.Zero,
+            FrontDeskHandover: string.Join("\n", handoverLines)));
     }
 
     public Task<ProposalsResult> ProposeShortTermGoalsAsync(

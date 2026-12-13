@@ -35,6 +35,13 @@ public sealed class AgentState
     /// </summary>
     public List<ChatMessageRecord> ChatHistory { get; set; } = new();
 
+    /// <summary>
+    /// 会話の入口（チャンネル）設定の一覧（Issue #33）。発信者の許可リストと
+    /// 使えるツールの絞り込みを入口ごとに持つ。画面チャットは未登録でも
+    /// 既定設定で使えるため、旧 state.json では空でよい。
+    /// </summary>
+    public List<ConversationChannelConfig> ConversationChannels { get; set; } = new();
+
     public DateTimeOffset LastUpdatedAt { get; set; } = DateTimeOffset.Now;
 
     /// <summary>

@@ -536,8 +536,12 @@ public sealed class DummyAgentRunner : IAgentRunner
     public async Task<FrontDeskReply> ChatWithFrontDeskAsync(
         AgentState state, string userMessage, CyclePhase currentPhase,
         EngineRunState runState, string? loopError,
+        ConversationContext conversation,
         CancellationToken cancellationToken)
     {
+        // 入口ごとに使えるツールを絞る（Issue #33）。本物の窓口はツール自体を
+        // 渡さない形で制限し、ダミーはキーワード分岐の入口で同じ制限を再現する
+        bool Allowed(string toolName) => conversation.Channel.IsToolAllowed(toolName);
         var text = userMessage.Trim();
         // 窓口は指示役兼任のため目次も配る
         DistributeKnowledge(KnowledgeRole.Front, includeIndex: true);
@@ -578,62 +582,74 @@ public sealed class DummyAgentRunner : IAgentRunner
         if (FrontDeskActions is { } bridge)
         {
             string? toolResult = null;
-            if (_knowledge is not null && text.Contains("ナレッジ一覧"))
+            if (_knowledge is not null && Allowed("knowledge_read") && text.Contains("ナレッジ一覧"))
             {
                 RaiseFrontDeskToolCalled("knowledge_read");
                 toolResult = BuildDummyKnowledgeIndex();
             }
-            else if (_knowledge is not null
+            else if (_knowledge is not null && Allowed("knowledge_append")
                      && TryParseRegistryCommand(text, "ナレッジ追記") is { } appendSpec)
             {
                 RaiseFrontDeskToolCalled("knowledge_append");
                 toolResult = AppendDummyKnowledge(appendSpec);
             }
-            else if (text.Contains("ゴール一覧"))
+            else if (Allowed("get_framework_report")
+                     && (text.Contains("実施内容") || text.Contains("報告確認")))
+            {
+                RaiseFrontDeskToolCalled("get_framework_report");
+                toolResult = await bridge.GetFrameworkReportAsync(null, cancellationToken);
+            }
+            else if (Allowed("list_goals") && text.Contains("ゴール一覧"))
             {
                 RaiseFrontDeskToolCalled("list_goals");
                 toolResult = await bridge.ListGoalsAsync(cancellationToken);
             }
-            else if (TryParseRegistryCommand(text, "ゴール追加") is { } addTitle)
+            else if (Allowed("add_goal")
+                     && TryParseRegistryCommand(text, "ゴール追加") is { } addTitle)
             {
                 RaiseFrontDeskToolCalled("add_goal");
                 var (title, purpose) = SplitDummyGoalTitleAndPurpose(addTitle);
                 toolResult = await bridge.AddGoalAsync(
                     title, null, purpose, cancellationToken);
             }
-            else if (TryParseRegistryCommand(text, "切り替え") is { } switchTitle)
+            else if (Allowed("switch_goal")
+                     && TryParseRegistryCommand(text, "切り替え") is { } switchTitle)
             {
                 RaiseFrontDeskToolCalled("switch_goal");
                 toolResult = await bridge.SwitchGoalAsync(switchTitle, cancellationToken);
             }
-            else if (TryParseRegistryCommand(text, "アーカイブ") is { } archiveTitle)
+            else if (Allowed("archive_goal")
+                     && TryParseRegistryCommand(text, "アーカイブ") is { } archiveTitle)
             {
                 RaiseFrontDeskToolCalled("archive_goal");
                 toolResult = await bridge.ArchiveGoalAsync(archiveTitle, cancellationToken);
             }
-            else if (text.Contains("スケジュール一覧"))
+            else if (Allowed("list_schedules") && text.Contains("スケジュール一覧"))
             {
                 RaiseFrontDeskToolCalled("list_schedules");
                 toolResult = await bridge.ListSchedulesAsync(cancellationToken);
             }
-            else if (TryParseRegistryCommand(text, "スケジュール追加") is { } scheduleSpec)
+            else if (Allowed("add_schedule")
+                     && TryParseRegistryCommand(text, "スケジュール追加") is { } scheduleSpec)
             {
                 RaiseFrontDeskToolCalled("add_schedule");
                 toolResult = await AddDummyScheduleAsync(bridge, scheduleSpec, cancellationToken);
             }
-            else if (TryParseRegistryCommand(text, "スケジュール取消") is { } cancelTitle)
+            else if (Allowed("cancel_schedule")
+                     && TryParseRegistryCommand(text, "スケジュール取消") is { } cancelTitle)
             {
                 RaiseFrontDeskToolCalled("cancel_schedule");
                 toolResult = await bridge.CancelScheduleAsync(cancelTitle, cancellationToken);
             }
-            else if (TryParseRegistryCommand(text, "目的更新") is { } purposeWhy)
+            else if (Allowed("update_goal_purpose")
+                     && TryParseRegistryCommand(text, "目的更新") is { } purposeWhy)
             {
                 RaiseFrontDeskToolCalled("update_goal_purpose");
                 // アクティブな枠組みの目的（Why）を部分更新する（深掘りの再現は本物の窓口が担う）
                 toolResult = await bridge.UpdateGoalPurposeAsync(
                     null, new GoalPurpose { Why = purposeWhy }, cancellationToken);
             }
-            else if (action is { } kind)
+            else if (Allowed("respond_attention") && action is { } kind)
             {
                 var actionKey = kind switch
                 {
@@ -646,23 +662,24 @@ public sealed class DummyAgentRunner : IAgentRunner
                 RaiseFrontDeskToolCalled("respond_attention");
                 toolResult = await bridge.RespondAttentionAsync(actionKey, note, cancellationToken);
             }
-            else if (instruction is not null)
+            else if (Allowed("inject_directive") && instruction is not null)
             {
                 RaiseFrontDeskToolCalled("inject_directive");
                 toolResult = await bridge.InjectDirectiveAsync(instruction, cancellationToken);
             }
-            else if (text.Contains("中止") || text.Contains("止めて"))
+            else if (Allowed("cancel_current_activity")
+                     && (text.Contains("中止") || text.Contains("止めて")))
             {
                 RaiseFrontDeskToolCalled("cancel_current_activity");
                 toolResult = await bridge.CancelCurrentActivityAsync(
                     "上司指示による中止（窓口チャット）", cancellationToken);
             }
-            else if (text.Contains("一時停止"))
+            else if (Allowed("pause_framework") && text.Contains("一時停止"))
             {
                 RaiseFrontDeskToolCalled("pause_framework");
                 toolResult = await bridge.PauseFrameworkAsync(cancellationToken);
             }
-            else if (text.Contains("再開"))
+            else if (Allowed("resume_framework") && text.Contains("再開"))
             {
                 RaiseFrontDeskToolCalled("resume_framework");
                 toolResult = await bridge.ResumeFrameworkAsync(cancellationToken);

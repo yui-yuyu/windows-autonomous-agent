@@ -145,6 +145,13 @@ public sealed class GoalFramework
     /// <summary>目的（何のため／背景／受け手／成功の定義／非ゴール）。</summary>
     public GoalPurpose Purpose { get; set; } = new();
 
+    /// <summary>
+    /// この枠組みを作った会話の出所（入口・相手。Issue #33）。
+    /// 完了・確認待ち・エラー時の報告は、この入口へ返す。
+    /// 旧 state.json や画面の「ゴール追加」では null で、画面チャット宛てとして扱う。
+    /// </summary>
+    public ConversationOrigin? Origin { get; set; }
+
     /// <summary>枠組みの状態。長期ゴールの状態（Goal.Status）と概ね同期する。</summary>
     public GoalFrameworkStatus Status { get; set; } = GoalFrameworkStatus.Draft;
 

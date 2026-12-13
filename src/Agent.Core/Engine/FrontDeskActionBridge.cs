@@ -22,6 +22,14 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
 
     private AgentState State => _engine.State;
 
+    /// <summary>
+    /// 現在の会話ターンの出所（入口・相手。Issue #33）。
+    /// 会話層（FrontDeskService）がターン開始時に設定し、終了時に戻す。
+    /// add_goal／add_schedule で作る枠組みへ出所として記録される。
+    /// ターンは直列化されているため、同時実行で混ざることはない。
+    /// </summary>
+    public ConversationOrigin? CurrentOrigin { get; set; }
+
     public Task<string> GetStatusAsync(CancellationToken cancellationToken)
     {
         return Task.FromResult(FrontStatusSnapshot.Build(
@@ -33,6 +41,23 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         return Task.FromResult(FrontStatusSnapshot.BuildFrameworkList(State));
     }
 
+    public Task<string> GetFrameworkReportAsync(
+        string? frameworkIdOrTitle, CancellationToken cancellationToken)
+    {
+        var framework = string.IsNullOrWhiteSpace(frameworkIdOrTitle)
+            ? State.ActiveFramework
+            : _engine.FindFramework(frameworkIdOrTitle);
+        if (framework is null)
+        {
+            return Task.FromResult(string.IsNullOrWhiteSpace(frameworkIdOrTitle)
+                ? "アクティブな枠組み（長期ゴール）が無いため、報告を取得できませんでした。" +
+                  "list_goals で枠組みを確認し、タイトルか Id で指定してください。"
+                : $"枠組みが見つかりません: {frameworkIdOrTitle}。" +
+                  "list_goals で登録簿を確認してください。");
+        }
+        return Task.FromResult(FrameworkReportSummary.BuildLatest(framework));
+    }
+
     public Task<string> AddGoalAsync(
         string title, string? description, GoalPurpose purpose,
         CancellationToken cancellationToken)
@@ -41,7 +66,7 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         {
             return Task.FromResult("長期ゴールのタイトルが空だったため、登録しませんでした。");
         }
-        var framework = _engine.AddFramework(title, description, purpose);
+        var framework = _engine.AddFramework(title, description, purpose, CurrentOrigin);
         var isActive = State.ActiveFrameworkId == framework.Id;
         var purposeNote = framework.Purpose.IsEmpty
             ? "目的は未記録です。深掘りで聞き取れたら update_goal_purpose で記録してください。"
@@ -251,7 +276,7 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         {
             var (schedule, framework) = _engine.AddSchedule(
                 title, description, purpose, parsedRecurrence.Value, days,
-                timeOfDay ?? string.Empty, parsedOnceAt);
+                timeOfDay ?? string.Empty, parsedOnceAt, CurrentOrigin);
             var next = ScheduleCalculator.NextFireAt(schedule, _engine.Now);
             var nextNote = next is { } nextAt
                 ? $"次回は {nextAt:yyyy/MM/dd}({ScheduleCalculator.DayLabel(nextAt.DayOfWeek)}) {nextAt:HH:mm} に発火します。"

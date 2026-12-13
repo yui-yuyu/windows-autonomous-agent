@@ -53,6 +53,15 @@ public sealed class FrontDeskToolFunctions
         return _actions.ListGoalsAsync(cancellationToken);
     }
 
+    [Description("枠組みの実施内容（直近のサイクル報告の要約: 完了内容・成果物の所在・長期ゴールへの進捗・次にやること）を取得する。作業結果や成果物について聞かれたら、推測せずこれで確認すること。対象を省略するとアクティブな枠組み。読み取り専用。")]
+    public Task<string> GetFrameworkReportAsync(
+        [Description("対象の枠組みの Id または長期ゴールのタイトル（任意。省略時はアクティブな枠組み）")] string? frameworkIdOrTitle = null,
+        CancellationToken cancellationToken = default)
+    {
+        NotifyToolCalled("get_framework_report");
+        return _actions.GetFrameworkReportAsync(frameworkIdOrTitle, cancellationToken);
+    }
+
     [Description("新しい長期ゴールの枠組みを登録する。呼ぶ前に受け答えで目的を深掘りすること（何のために使うか／誰が読むか／何が分かったら成功か／やらなくていいこと）。聞き取った目的は引数に構造化して渡し、枠組みに記録される。アクティブな枠組みが無ければ登録した枠組みがそのまま動き出し、あれば下書きとして積まれる（開始は switch_goal）。")]
     public Task<string> AddGoalAsync(
         [Description("長期ゴールのタイトル")] string title,
@@ -202,16 +211,23 @@ public sealed class FrontDeskToolFunctions
 /// <summary>窓口セッションへ渡す関数ツール一式を組み立てる。</summary>
 public static class FrontDeskToolBuilder
 {
+    /// <summary>
+    /// 窓口ツール一式を組み立てる。channel を渡すと、その入口で使える
+    /// ツールだけに絞る（Issue #33 の安全面。読み取りだけの入口など）。
+    /// </summary>
     public static IList<AITool> Build(
-        IFrontDeskActions actions, Action<string>? onToolCalled = null)
+        IFrontDeskActions actions, Action<string>? onToolCalled = null,
+        ConversationChannelConfig? channel = null)
     {
         var host = new FrontDeskToolFunctions(actions, onToolCalled);
-        return new List<AITool>
+        var tools = new List<AITool>
         {
             Create(host, nameof(FrontDeskToolFunctions.GetStatusAsync), "get_status",
                 "現在の状態スナップショットを取得する（読み取り専用）。"),
             Create(host, nameof(FrontDeskToolFunctions.ListGoalsAsync), "list_goals",
                 "登録簿の枠組み（長期ゴール）一覧を取得する（読み取り専用）。"),
+            Create(host, nameof(FrontDeskToolFunctions.GetFrameworkReportAsync), "get_framework_report",
+                "枠組みの実施内容（直近報告の要約: 完了内容・成果物の所在・次にやること）を取得する（読み取り専用）。"),
             Create(host, nameof(FrontDeskToolFunctions.AddGoalAsync), "add_goal",
                 "新しい長期ゴールの枠組みを、深掘りした目的付きで登録する。"),
             Create(host, nameof(FrontDeskToolFunctions.SwitchGoalAsync), "switch_goal",
@@ -237,6 +253,13 @@ public static class FrontDeskToolBuilder
             Create(host, nameof(FrontDeskToolFunctions.RespondAttentionAsync), "respond_attention",
                 "確認待ちへの応答（承認／方向修正／やり直し／ゴール更新）を適用する。"),
         };
+        if (channel is null)
+        {
+            return tools;
+        }
+        return tools
+            .Where(t => t is AIFunction function && channel.IsToolAllowed(function.Name))
+            .ToList();
     }
 
     private static AIFunction Create(object host, string methodName, string name, string description)

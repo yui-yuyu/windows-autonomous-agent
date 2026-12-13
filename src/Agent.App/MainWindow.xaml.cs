@@ -86,8 +86,25 @@ public partial class MainWindow : System.Windows.Window
         {
             dummy.FrontDeskActions = frontActions;
         }
-        // 窓口チャット（Phase C）: 会話の仲介役。状態変更はエンジン経由に統一される
-        _frontDesk = new FrontDeskService(runner, _engine);
+        // 会話層（Phase C、汎用化は Issue #33）: 入口アダプタと作業層の仲介役。
+        // 画面チャットは入口の1実装（デバッグ・観測用）として登録し、
+        // 完了・確認待ち・エラー時の報告は依頼を受けた入口へ配達される
+        _frontDesk = new FrontDeskService(runner, _engine, frontActions);
+        _frontDesk.RegisterAdapter(new ScreenConversationAdapter(
+            (_, _) => Dispatcher.BeginInvoke(RefreshChatList)));
+        _frontDesk.ReportDelivered += delivered => Dispatcher.BeginInvoke(async () =>
+        {
+            RefreshChatList();
+            StatusText.Text = delivered.Kind switch
+            {
+                ReportDeliveryKind.Completed =>
+                    $"状態: 『{delivered.Framework?.Goal.Title}』が完了し、窓口へ報告しました",
+                ReportDeliveryKind.AttentionRequired =>
+                    $"状態: 確認待ち - {delivered.Report?.EscalationReason}",
+                _ => StatusText.Text,
+            };
+            await SaveStateAsync();
+        });
         // 窓口チャットのライブ更新: ツール呼び出し中であることをプレースホルダへ反映する
         runner.FrontDeskToolCalled += info => Dispatcher.BeginInvoke(
             () => OnFrontDeskToolCalled(info));
@@ -213,6 +230,8 @@ public partial class MainWindow : System.Windows.Window
         target.TotalCacheWriteTokens = source.TotalCacheWriteTokens;
         target.ChatHistory.Clear();
         target.ChatHistory.AddRange(source.ChatHistory);
+        target.ConversationChannels.Clear();
+        target.ConversationChannels.AddRange(source.ConversationChannels);
         target.IsPaused = source.IsPaused;
         target.Schedules.Clear();
         target.Schedules.AddRange(source.Schedules);
@@ -439,7 +458,8 @@ public partial class MainWindow : System.Windows.Window
             StatusText.Text = "状態: 新しい長期ゴールのタイトルを入力してください";
             return;
         }
-        var framework = _engine.AddFramework(title, null, null);
+        var framework = _engine.AddFramework(
+            title, null, null, ConversationOrigin.Screen());
         StatusText.Text = _state.ActiveFrameworkId == framework.Id
             ? $"状態: 新しい長期ゴール『{framework.Goal.Title}』を登録し、アクティブにしました" +
               (_engine.IsPaused
@@ -1418,7 +1438,8 @@ public partial class MainWindow : System.Windows.Window
     private void RefreshChatList()
     {
         ChatList.Items.Clear();
-        foreach (var message in _state.ChatHistory)
+        // 画面チャットは入口の1つなので、自分の会話（画面・上司役）だけを表示する
+        foreach (var message in _frontDesk.HistoryFor(ConversationOrigin.Screen()))
         {
             var speaker = message.Role == ChatRole.Supervisor ? "上司役" : "窓口";
             ChatList.Items.Add($"[{message.SentAt:HH:mm}] {speaker}: {message.Text}");
@@ -1449,6 +1470,7 @@ public partial class MainWindow : System.Windows.Window
     {
         "get_status" => "状態を確認しています…",
         "list_goals" => "ゴール一覧を確認しています…",
+        "get_framework_report" => "実施内容を確認しています…",
         "add_goal" => "ゴールを追加しています…",
         "switch_goal" => "枠組みを切り替えています…",
         "archive_goal" => "アーカイブしています…",

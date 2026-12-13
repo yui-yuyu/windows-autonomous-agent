@@ -231,6 +231,17 @@ public sealed class AgentSettings
         "WindowsAutonomousAgent", "sessions", "worker-session.json");
 
     /// <summary>
+    /// 会話（入口＋相手）単位の窓口セッションの保存先（Issue #33）。
+    /// 入口・相手ごとに文脈を分けるため、保存ファイルも会話ごとに分ける。
+    /// 画面チャット（screen:supervisor）は従来の front-session.json を引き継ぐ。
+    /// </summary>
+    public string FrontSessionFilePathFor(string conversationKey) =>
+        conversationKey == "screen:supervisor"
+            ? FrontSessionFilePath
+            : Path.Combine(SessionDirectoryOf(FrontSessionFilePath),
+                $"front-{SanitizeFileNamePart(conversationKey)}.json");
+
+    /// <summary>
     /// 枠組み単位のプランナーセッションの保存先。枠組みの一般化により、プランナーの
     /// 継続セッションは枠組みごとに別ファイルで持つ（切り替えで文脈が混ざらない）。
     /// 旧形式の単一ファイル（PlannerSessionFilePath）は移行時の読み込み元として残す。

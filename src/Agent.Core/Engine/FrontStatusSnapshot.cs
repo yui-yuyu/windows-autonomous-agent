@@ -97,6 +97,13 @@ public static class FrontStatusSnapshot
                 lines.Add($"- 直近の報告: サイクル #{lastReport.CycleNumber}『{lastReport.ShortTermGoalTitle}』" +
                           $"結果: {lastReport.Outcome}／方向確認: {DirectionText.Label(lastReport.DirectionCheck)}");
                 lines.Add($"  - 完了内容: {Truncate(lastReport.CompletedSummary)}");
+                var evidence = lastReport.VerificationEvidence
+                    .Where(e => !string.IsNullOrWhiteSpace(e)).Take(3).ToList();
+                if (evidence.Count > 0)
+                {
+                    lines.Add($"  - 成果物の所在・証拠: {string.Join("／", evidence.Select(e => Truncate(e)))}");
+                }
+                lines.Add("  - 実施内容の詳細は get_framework_report で読めます。");
                 lines.Add($"  - 次の短期ゴール案: {lastReport.NextProposal}");
                 if (lastReport.InterventionNote is not null)
                 {

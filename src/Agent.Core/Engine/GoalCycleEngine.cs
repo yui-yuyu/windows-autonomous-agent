@@ -2015,7 +2015,9 @@ public sealed class GoalCycleEngine
     /// （開始は switch_goal / 画面の切り替えで行う）。目的は窓口の深掘りで
     /// 聞き取った内容を渡す（未指定なら空で登録する）。
     /// </summary>
-    public GoalFramework AddFramework(string title, string? description, GoalPurpose? purpose)
+    public GoalFramework AddFramework(
+        string title, string? description, GoalPurpose? purpose,
+        ConversationOrigin? origin = null)
     {
         if (string.IsNullOrWhiteSpace(title))
         {
@@ -2023,6 +2025,8 @@ public sealed class GoalCycleEngine
         }
         var framework = GoalFramework.Create(
             title, description ?? string.Empty, purpose ?? new GoalPurpose());
+        // 出所（作った入口・相手）を記録し、完了等の報告をその入口へ返す（Issue #33）
+        framework.Origin = origin?.Clone();
         var activate = _state.ActiveFramework is null;
         _state.Frameworks.Add(framework);
         if (activate)
@@ -2233,7 +2237,8 @@ public sealed class GoalCycleEngine
     public (GoalSchedule Schedule, GoalFramework Framework) AddSchedule(
         string title, string? description, GoalPurpose? purpose,
         ScheduleRecurrence recurrence, IReadOnlyList<DayOfWeek> daysOfWeek,
-        string timeOfDay, DateTimeOffset? onceAt)
+        string timeOfDay, DateTimeOffset? onceAt,
+        ConversationOrigin? origin = null)
     {
         if (string.IsNullOrWhiteSpace(title))
         {
@@ -2264,6 +2269,8 @@ public sealed class GoalCycleEngine
             CreatedAt = _clock(),
         };
         framework.ScheduleId = schedule.Id;
+        // 出所（作った入口・相手）を記録し、実行回の報告をその入口へ返す（Issue #33）
+        framework.Origin = origin?.Clone();
         _state.Frameworks.Add(framework);
         _state.Schedules.Add(schedule);
         RecordIntervention(framework, SupervisorInterventionKind.ScheduleAdded,

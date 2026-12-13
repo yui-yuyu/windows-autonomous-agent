@@ -357,6 +357,7 @@ public interface IAgentRunner
     Task<FrontDeskReply> ChatWithFrontDeskAsync(
         AgentState state, string userMessage, CyclePhase currentPhase,
         EngineRunState runState, string? loopError,
+        ConversationContext conversation,
         CancellationToken cancellationToken);
 
     /// <summary>

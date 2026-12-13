@@ -140,12 +140,14 @@ public sealed class MafAgentRunner : IAgentRunner
     private string? _plannerFrameworkId;
     private int _plannerGoalVersion;
 
-    // 窓口の継続セッション（Phase C）。窓口は枠組み横断で1つのため、セッションは
-    // ゴールに紐づけず1つだけ持ち、枠組みを切り替えても会話が消えない。
+    // 窓口の継続セッション（Phase C、会話層の分離は Issue #33）。
+    // セッションは入口・相手（会話キー）ごとに分けて文脈を混ぜない。
+    // 人格（FrontInstructions）と共有ナレッジは入口によらず共通で、
+    // 使えるツールだけ入口設定で絞る。保存ファイルも会話ごとに分け、
+    // 画面チャット分は従来の front-session.json を引き継ぐ。
     // チャットはサイクル実行中にも呼ばれるため、プランナーとは別のセマフォで直列化する。
     private readonly SemaphoreSlim _frontLock = new(1, 1);
-    private AIAgent? _frontAgent;
-    private AgentSession? _frontSession;
+    private readonly Dictionary<string, (AIAgent Agent, AgentSession Session)> _frontSessions = new();
 
     // ワーカーの継続セッション（Issue #29）。枠組み＋長期ゴールの版に紐づけ、
     // 短期ゴールをまたいで文脈を維持する（同じゴールの再試行も、次のゴールも
@@ -741,7 +743,7 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 作用はすべてブリッジ経由でエンジン／状態ストアを通る。
     /// 人格と作法は FrontInstructions が定義する。
     /// </summary>
-    private AIAgent CreateFrontAgent()
+    private AIAgent CreateFrontAgent(ConversationChannelConfig channel)
     {
         var chatClient = CreateStoreDisabledChatClient();
         var options = new ChatClientAgentOptions
@@ -750,13 +752,16 @@ public sealed class MafAgentRunner : IAgentRunner
             ChatOptions = new ChatOptions
             {
                 Instructions = FrontInstructions,
+                // 入口ごとに使えるツールを絞る（Issue #33 の安全面）
                 Tools = (FrontDeskActions is null
                         ? new List<AITool>()
                         : FrontDeskToolBuilder.Build(
-                            FrontDeskActions, RaiseFrontDeskToolCalled))
+                            FrontDeskActions, RaiseFrontDeskToolCalled, channel))
                     .Concat(KnowledgeToolBuilder.Build(
-                        _knowledge, KnowledgeRole.Front,
-                        onToolCalled: RaiseFrontDeskToolCalled))
+                            _knowledge, KnowledgeRole.Front,
+                            onToolCalled: RaiseFrontDeskToolCalled)
+                        .Where(t => t is AIFunction function
+                                    && channel.IsToolAllowed(function.Name)))
                     .ToList(),
                 RawRepresentationFactory = CreateReasoningFactory(
                     _settings.ResolvedReasoningEffortFront),
@@ -775,16 +780,20 @@ public sealed class MafAgentRunner : IAgentRunner
     /// メモリ上にあればそれを使い、無ければ保存ファイルから復元する。
     /// 枠組みを切り替えても会話は消えない。
     /// </summary>
-    private async Task<AgentSession> EnsureFrontSessionAsync(CancellationToken cancellationToken)
+    private async Task<(AIAgent Agent, AgentSession Session)> EnsureFrontSessionAsync(
+        ConversationContext conversation, CancellationToken cancellationToken)
     {
-        if (_frontSession is not null && _frontAgent is not null)
+        if (_frontSessions.TryGetValue(conversation.ConversationKey, out var existing))
         {
-            return _frontSession;
+            return existing;
         }
-        _frontAgent = CreateFrontAgent();
-        _frontSession = await TryRestoreFrontSessionAsync(cancellationToken)
-                        ?? await _frontAgent.CreateSessionAsync(cancellationToken);
-        return _frontSession;
+        var agent = CreateFrontAgent(conversation.Channel);
+        var session = await TryRestoreFrontSessionAsync(
+                          agent, conversation.ConversationKey, cancellationToken)
+                      ?? await agent.CreateSessionAsync(cancellationToken);
+        var entry = (agent, session);
+        _frontSessions[conversation.ConversationKey] = entry;
+        return entry;
     }
 
     /// <summary>
@@ -793,9 +802,9 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 会話の正本は状態ストアの会話履歴にあるため、復元できなくても業務は継続できる。
     /// </summary>
     private async Task<AgentSession?> TryRestoreFrontSessionAsync(
-        CancellationToken cancellationToken)
+        AIAgent agent, string conversationKey, CancellationToken cancellationToken)
     {
-        var path = _settings.FrontSessionFilePath;
+        var path = _settings.FrontSessionFilePathFor(conversationKey);
         try
         {
             if (!File.Exists(path))
@@ -811,7 +820,7 @@ public sealed class MafAgentRunner : IAgentRunner
                 return null;
             }
             var sessionJson = JsonDocument.Parse(sessionNode.ToJsonString()).RootElement;
-            return await _frontAgent!.DeserializeSessionAsync(
+            return await agent.DeserializeSessionAsync(
                 sessionJson, null, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -826,28 +835,30 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 窓口セッションをシリアライズしてファイルへ保存する（ゴールへの紐づけ付き）。
     /// 保存に失敗しても処理は止めず、診断として通知する（文脈はプロセス内では継続する）。
     /// </summary>
-    private async Task SaveFrontSessionAsync(CancellationToken cancellationToken)
+    private async Task SaveFrontSessionAsync(
+        string conversationKey, CancellationToken cancellationToken)
     {
-        if (_frontAgent is null || _frontSession is null)
+        if (!_frontSessions.TryGetValue(conversationKey, out var entry))
         {
             return;
         }
         try
         {
-            var sessionJson = await _frontAgent.SerializeSessionAsync(
-                _frontSession, null, cancellationToken);
+            var sessionJson = await entry.Agent.SerializeSessionAsync(
+                entry.Session, null, cancellationToken);
             var wrapper = new JsonObject
             {
                 ["savedAt"] = DateTimeOffset.Now.ToString("o"),
                 ["session"] = JsonFormatting.ToFreshNode(sessionJson),
             };
-            var dir = Path.GetDirectoryName(_settings.FrontSessionFilePath);
+            var path = _settings.FrontSessionFilePathFor(conversationKey);
+            var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir))
             {
                 Directory.CreateDirectory(dir);
             }
             await File.WriteAllTextAsync(
-                _settings.FrontSessionFilePath,
+                path,
                 wrapper.ToJsonString(JsonFormatting.ReadableOptions), cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -861,11 +872,10 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 継続セッションを無効化する。保存ファイルは最後に成功した状態のまま残るため、
     /// 次回はそこから復元して再開できる。
     /// </summary>
-    private void InvalidateFrontSession()
+    private void InvalidateFrontSession(string conversationKey)
     {
-        ForgetKnowledgeDistribution("front");
-        _frontAgent = null;
-        _frontSession = null;
+        ForgetKnowledgeDistribution($"front:{conversationKey}");
+        _frontSessions.Remove(conversationKey);
     }
 
     /// <summary>
@@ -873,27 +883,29 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 実行後はセッションを保存する。セッションログの種別は front-chat とする。
     /// </summary>
     private async Task<(string Text, TokenUsage Usage)> RunFrontAsync(
-        string prompt, CancellationToken cancellationToken)
+        string prompt, ConversationContext conversation,
+        CancellationToken cancellationToken)
     {
         await _frontLock.WaitAsync(cancellationToken);
         try
         {
-            var session = await EnsureFrontSessionAsync(cancellationToken);
+            var (agent, session) = await EnsureFrontSessionAsync(
+                conversation, cancellationToken);
             using var log = SessionLog.Begin(
                 _settings.LogDirectory, "front-chat", "FrontDesk",
                 _settings.ResolvedAzureDeploymentName);
             log.CompactionMarker = FrontCompactionMarker;
-            var response = await _frontAgent!.RunAsync(
+            var response = await agent.RunAsync(
                 prompt, session, cancellationToken: cancellationToken);
             // 圧縮の要約呼び出しも含めたスコープ合計で確定する
             var usage = ResolveUsage(response.Usage, log, includeScopeTotal: true);
             RaiseApiCallCompleted(usage);
             if (log.CompactionDetected)
             {
-                ForgetKnowledgeDistribution("front");
+                ForgetKnowledgeDistribution($"front:{conversation.ConversationKey}");
                 RaiseCompactionDetected(CompactionRole.FrontDesk, log);
             }
-            await SaveFrontSessionAsync(cancellationToken);
+            await SaveFrontSessionAsync(conversation.ConversationKey, cancellationToken);
             return (response.Text, usage);
         }
         finally
@@ -911,6 +923,7 @@ public sealed class MafAgentRunner : IAgentRunner
     public async Task<FrontDeskReply> ChatWithFrontDeskAsync(
         AgentState state, string userMessage, CyclePhase currentPhase,
         EngineRunState runState, string? loopError,
+        ConversationContext conversation,
         CancellationToken cancellationToken)
     {
         // 窓口は指示役兼任のため、目次＋窓口向け分類の本文を配る
@@ -924,16 +937,18 @@ public sealed class MafAgentRunner : IAgentRunner
             【上司役の発話】
             {userMessage}
             """;
-        var prompt = BuildPrompt(
-            KnowledgeSectionFor(KnowledgeRole.Front, "front", includeIndex: true));
+        var prompt = BuildPrompt(KnowledgeSectionFor(
+            KnowledgeRole.Front, $"front:{conversation.ConversationKey}",
+            includeIndex: true));
         try
         {
-            var (text, usage) = await RunFrontAsync(prompt, cancellationToken);
+            var (text, usage) = await RunFrontAsync(
+                prompt, conversation, cancellationToken);
             return ParseFrontReply(text, usage);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            InvalidateFrontSession();
+            InvalidateFrontSession(conversation.ConversationKey);
             DiagnosticLog?.Invoke(
                 $"窓口の継続セッションでエラーのため、この回は単発セッションで応答します: {ex.Message}");
             var (text, usage) = await RunOnceAsync(
@@ -2568,6 +2583,10 @@ public sealed class MafAgentRunner : IAgentRunner
         書き換えることはできません。使えるツールは次のとおりです。
         - get_status: 最新の状態スナップショットを取り直す（読み取り専用）。
         - list_goals: 登録簿の枠組み一覧（状態・進捗・確認待ちの有無）を見る（読み取り専用）。
+        - get_framework_report: 枠組みの実施内容（直近報告の要約: 完了内容・成果物の
+          所在・次にやること）を読む（読み取り専用）。作業結果や成果物について
+          聞かれたら、推測せずこれで確認してから答えること。完了・確認待ち・
+          エラー時の報告は、依頼を受けた入口へ自動で配達される。
         - add_goal: 新しい長期ゴールを登録する。登録の前に、下の「目的の深掘り」の作法で
           目的を聞き取り、聞き取った内容を引数に構造化して渡すこと。アクティブな枠組みが
           無ければ登録した枠組みがそのまま動き出し、あれば下書きとして積まれる

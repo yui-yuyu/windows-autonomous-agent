@@ -21,6 +21,15 @@ public interface IFrontDeskActions
     Task<string> ListGoalsAsync(CancellationToken cancellationToken);
 
     /// <summary>
+    /// 枠組みの実施内容（直近のサイクル報告の要約: 完了内容・成果物の所在・
+    /// 次にやること）を取得する（読み取り専用。Issue #33）。
+    /// 対象は Id／タイトル指定、未指定ならアクティブな枠組み。
+    /// 画面はデバッグ・観測用であり、窓口はこれで実施内容を知る。
+    /// </summary>
+    Task<string> GetFrameworkReportAsync(
+        string? frameworkIdOrTitle, CancellationToken cancellationToken);
+
+    /// <summary>
     /// 新しい長期ゴールの枠組みを登録する。目的は窓口が深掘りで聞き取った内容を
     /// 構造化して渡す。アクティブな枠組みが無ければ登録した枠組みが動き出し、
     /// あれば下書きとして積まれる。

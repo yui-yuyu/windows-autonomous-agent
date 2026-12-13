@@ -84,6 +84,12 @@ public sealed class CycleReport
     public int? ScheduleRunNumber { get; set; }
     /// <summary>定時実行の予定時刻（発火時刻）。通常のサイクルでは null。</summary>
     public DateTimeOffset? ScheduleScheduledFor { get; set; }
+    /// <summary>
+    /// このサイクルで停滞検知（Issue #37）が発動したか。同じロードマップステップで
+    /// 完了ステップ数が増えないまま閾値サイクル回ったため、確認待ちへ回した報告。
+    /// 上司役の応答で停滞カウンタをリセットする判定にも使う。旧 state.json では false。
+    /// </summary>
+    public bool StagnationDetected { get; set; }
     /// <summary>次の短期ゴール案。</summary>
     public string NextProposal { get; set; } = string.Empty;
     /// <summary>長期ゴールの変更提案（根拠付き）。なければ null。</summary>

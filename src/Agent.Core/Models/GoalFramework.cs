@@ -233,6 +233,15 @@ public sealed class GoalFramework
     /// <summary>やり直し指定された短期ゴールの Id。次サイクルで同じゴールを再実行する。</summary>
     public string? PendingRetryGoalId { get; set; }
 
+    /// <summary>
+    /// 停滞検知のカウンタ（Issue #37）。ロードマップの完了ステップ数が増えないまま
+    /// 回ったサイクル数。ステップが進んだら 0 に戻り、閾値（既定5）に達したら
+    /// エンジンが確認待ちへ回す。ロードマップ改訂でステップが変わっても、
+    /// 完了数が増えていなければリセットしない（改訂で検知を逃れられないように）。
+    /// 旧 state.json では 0。
+    /// </summary>
+    public int CyclesWithoutStepProgress { get; set; }
+
     /// <summary>前回の検証結果や教訓などの自由メモ（この枠組みのもの）。</summary>
     public List<string> Lessons { get; set; } = new();
 

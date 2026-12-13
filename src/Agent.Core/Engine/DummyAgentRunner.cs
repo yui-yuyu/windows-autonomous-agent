@@ -25,6 +25,10 @@ namespace Agent.Core.Engine;
 ///   画面の可視化の配線確認用）。窓口キーワード「ナレッジ追記: 分類 | 内容」で追記、
 ///   「ナレッジ一覧」で目次を返す。整理役は重複行の除去を決定的に行う。
 ///   ストアが渡されない場合はナレッジ関連の動作を一切しない。
+/// - 停滞検知（Issue #37）: 長期ゴールのタイトルに「（停滞）」があれば、評価で
+///   ステップを完了にせず進行中のままにし、3の倍数サイクルの変更提案も出さない。
+///   完了ステップ数が増えないまま回り続け、エンジンの停滞検知（既定5サイクル）で
+///   確認待ちになる様子を決定的に再現する。
 /// - ワーカー文脈の維持（Issue #29）: 実際の文脈は持たないが、枠組み＋長期ゴールの
 ///   版に紐づく継続状態（新規／同一ゴール継続／前ゴールから引き継ぎ）を追跡し、
 ///   実行サマリーに明記する。版上げ・破棄（アーカイブ）・無効化（中止）で新規に戻る。
@@ -241,20 +245,24 @@ public sealed class DummyAgentRunner : IAgentRunner
             ? framework.ShortTermGoals.FirstOrDefault(g => g.Id == report.ShortTermGoalId)
             : null;
         var onTrack = report.DirectionCheck?.OnTrack ?? report.Outcome == ShortTermGoalStatus.Completed;
+        // 停滞マーカー（Issue #37）: ステップを完了にせず、進捗が止まった状態を再現する
+        var stagnant = framework.Goal.Title.Contains("（停滞）");
         if (linkedGoal?.RoadmapStepId is { } stepId
             && roadmap.Steps.FirstOrDefault(s => s.Id == stepId) is { } step)
         {
-            evaluations.Add(onTrack
+            evaluations.Add(onTrack && !stagnant
                 ? new RoadmapStepEvaluation(step.Id, RoadmapStepStatus.Completed,
                     "（ダミー評価）紐づく短期ゴールが方向確認で軌道上のため完了と判定。")
                 : new RoadmapStepEvaluation(step.Id, RoadmapStepStatus.InProgress,
-                    "（ダミー評価）方向確認で逸脱が検知されたため、完了にせず軌道修正を待つ。"));
+                    stagnant
+                        ? "（ダミー評価）停滞マーカーのため、ステップを完了にせず進行中のままにする。"
+                        : "（ダミー評価）方向確認で逸脱が検知されたため、完了にせず軌道修正を待つ。"));
         }
         // 達成判定は、今回の評価を反映した後の状態で見る（エンジン側でも全ステップ完了を要求する）
         var completedAfter = roadmap.Steps.Count(s =>
             s.Status == RoadmapStepStatus.Completed
             || evaluations.Any(e => e.StepId == s.Id && e.Status == RoadmapStepStatus.Completed));
-        var achieved = onTrack
+        var achieved = onTrack && !stagnant
                        && roadmap.Steps.Count > 0
                        && completedAfter == roadmap.Steps.Count;
         var notes = $"（ダミー評価）ステップ {completedAfter}/{roadmap.Steps.Count} 完了" +
@@ -310,7 +318,8 @@ public sealed class DummyAgentRunner : IAgentRunner
         // 決定的ルール: 3の倍数のサイクルでは長期ゴール変更提案を出し、確認型報告（確認待ち）を再現する。
         // それ以外のサイクルは通常報告として止まらず流れる。
         var nextCycle = framework.CycleCount + 1;
-        if (nextCycle % 3 == 0)
+        // 停滞マーカー（Issue #37）では変更提案の確認待ちを挟まず、停滞検知まで回し続ける
+        if (nextCycle % 3 == 0 && !goalTitle.Contains("（停滞）"))
         {
             var currentTitle = framework.Goal.Title;
             return Task.FromResult(new ProposalsResult(

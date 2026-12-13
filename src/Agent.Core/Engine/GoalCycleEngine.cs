@@ -65,6 +65,7 @@ public sealed class GoalCycleEngine
     private readonly IAgentRunner _runner;
     private readonly AgentState _state;
     private readonly int _maxFeasibilityRounds;
+    private readonly int _stagnationCycleLimit;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _instructionLock = new();
 
@@ -107,11 +108,12 @@ public sealed class GoalCycleEngine
 
     public GoalCycleEngine(
         IAgentRunner runner, AgentState state, int maxFeasibilityRounds = 2,
-        Func<DateTimeOffset>? clock = null)
+        Func<DateTimeOffset>? clock = null, int stagnationCycleLimit = 5)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _state = state ?? throw new ArgumentNullException(nameof(state));
         _maxFeasibilityRounds = Math.Max(0, maxFeasibilityRounds);
+        _stagnationCycleLimit = Math.Max(0, stagnationCycleLimit);
         // 時刻判定は差し替え可能にする（定時実行の発火判定をテストで再現するため）
         _clock = clock ?? (() => DateTimeOffset.Now);
 
@@ -233,6 +235,13 @@ public sealed class GoalCycleEngine
     /// 上限まで往復しても申告が解消しない場合は確認待ち（提案形式）へ回す。
     /// </summary>
     public int MaxFeasibilityRounds => _maxFeasibilityRounds;
+
+    /// <summary>
+    /// 停滞検知の閾値（サイクル数。Issue #37）。ロードマップの完了ステップ数が
+    /// 増えないままこの回数回ったら確認待ちへ回す。0 で無効。既定は5
+    /// （.env／環境変数 AGENT_STAGNATION_CYCLE_LIMIT で変更可）。
+    /// </summary>
+    public int StagnationCycleLimit => _stagnationCycleLimit;
 
     /// <summary>アクティブな枠組み（無ければ null）。</summary>
     public GoalFramework? ActiveFramework => _state.ActiveFramework;
@@ -680,6 +689,9 @@ public sealed class GoalCycleEngine
         // 場合は、短期ゴールを切り出す前に生成する。既存の進行中ゴールでも、ここで
         // 初めて生成される（旧 state.json からの移行もこの経路で吸収する）。
         var roadmapUsage = await EnsureRoadmapAsync(cycleNumber, phases, cancellationToken);
+        // 停滞検知（Issue #37）の基準: このサイクル開始時点の完了ステップ数。
+        // 評価後に増えていなければ「進んでいないサイクル」として数える
+        var completedStepsBefore = Fw.Roadmap?.CompletedCount;
 
         ShortTermGoal goal;
         ProposalsResult? proposalsResult = null;
@@ -1158,6 +1170,49 @@ public sealed class GoalCycleEngine
                 : roadmapRevisionNote + "\n" + report.RoadmapNote;
         }
 
+        // 停滞検知（Issue #37）: 検知はプランナー任せにせずコード側で決定的に行う。
+        // ロードマップ評価で完了ステップ数が増えた（または達成した）サイクルでは
+        // カウンタをリセットし、増えなかったサイクルでは数える。ロードマップ改訂で
+        // ステップが変わっても、完了数が増えていなければリセットしない
+        // （改訂で検知を逃れられないようにするため）。確認待ちに入るサイクルは
+        // 評価を持ち越すため数えず、既に止まっているので検知もしない。
+        // 閾値に達したら、無限ループを止めて確認待ちへ回し、配達で伝える。
+        if (escalation is null && Fw.Roadmap is { } roadmapNow
+            && completedStepsBefore is { } completedBefore)
+        {
+            if (report.LongTermGoalAchieved
+                || roadmapNow.CompletedCount > completedBefore)
+            {
+                Fw.CyclesWithoutStepProgress = 0;
+            }
+            else
+            {
+                Fw.CyclesWithoutStepProgress++;
+                if (_stagnationCycleLimit > 0
+                    && Fw.CyclesWithoutStepProgress >= _stagnationCycleLimit)
+                {
+                    var currentStep = roadmapNow.CurrentStep;
+                    report.StagnationDetected = true;
+                    escalation =
+                        $"停滞を検知しました。ロードマップのステップ" +
+                        (currentStep is not null
+                            ? $"『{currentStep.Title}』"
+                            : string.Empty) +
+                        $"で、完了ステップ数が増えないまま {Fw.CyclesWithoutStepProgress} サイクル回っています" +
+                        $"（ステップ {roadmapNow.CompletedCount}/{roadmapNow.Steps.Count} 完了）。" +
+                        "このままでは同じ作業を繰り返すおそれがあるため、確認待ちにしました。" +
+                        "方向修正（進め方の指示）／やり直し／ゴール更新のいずれかで応答してください。" +
+                        "ゴールやステップの完了条件が、与えられた手段では満たせない形になっていないかも" +
+                        "あわせて確認してください（例:「伝える」こと自体は配達の仕組みが担うため、" +
+                        "伝える内容を用意した時点で完了とする形が適切です）。";
+                    report.EscalationReason = escalation;
+                    report.NoEscalationReason = null;
+                    Log?.Invoke($"[cycle {cycleNumber}] 停滞検知: 完了ステップ数が増えないまま " +
+                                $"{Fw.CyclesWithoutStepProgress} サイクル回ったため確認待ちへ回します。");
+                }
+            }
+        }
+
         // サイクル結果をプランナーへ報告し、次の提案の前に文脈へ蓄積させる（Phase A）。
         // 報告に失敗してもサイクルは止めない（事実は状態側にも残っている）。
         var feedTiming = BeginPhaseTiming();
@@ -1254,6 +1309,9 @@ public sealed class GoalCycleEngine
                 created.Roadmap.Version = runNumber;
             }
             Fw.Roadmap = created.Roadmap;
+            // ロードマップを作り直した（新規・版上げ・定時実行の新しい実行回）場合は
+            // 停滞カウンタも仕切り直す（Issue #37）
+            Fw.CyclesWithoutStepProgress = 0;
             if (created.GoalCompletionCriteria.Count > 0)
             {
                 goal.CompletionCriteria = created.GoalCompletionCriteria.ToList();
@@ -1991,6 +2049,12 @@ public sealed class GoalCycleEngine
                 break;
         }
 
+        // 停滞検知で止まっていた場合は、上司役の応答を仕切り直しとして
+        // カウンタをリセットする（再開後に新しい猶予サイクルを与える。Issue #37）
+        if (report.StagnationDetected)
+        {
+            Fw.CyclesWithoutStepProgress = 0;
+        }
         Fw.PendingAttentionCycleNumber = null;
         _state.LastUpdatedAt = DateTimeOffset.Now;
         if (Phase == CyclePhase.WaitingForSupervisor)

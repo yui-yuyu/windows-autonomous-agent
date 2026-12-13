@@ -354,6 +354,27 @@ public sealed class AgentSettings
         }
     }
 
+    /// <summary>
+    /// 停滞検知の閾値（Issue #37）。ロードマップの完了ステップ数が増えないまま
+    /// このサイクル数回ったら、無限ループを止めて確認待ちへ回す。既定は5。
+    /// 0 で検知を無効化する。
+    /// </summary>
+    public int StagnationCycleLimit { get; set; } = 5;
+
+    /// <summary>
+    /// 実際に使う停滞検知の閾値。環境変数／.env の AGENT_STAGNATION_CYCLE_LIMIT が
+    /// あればそちらを優先する。負値や解釈できない値は丸める／既定に倒す。
+    /// </summary>
+    public int ResolvedStagnationCycleLimit
+    {
+        get
+        {
+            var configured = GetConfiguredValue("AGENT_STAGNATION_CYCLE_LIMIT");
+            var value = int.TryParse(configured, out var parsed) ? parsed : StagnationCycleLimit;
+            return Math.Max(0, value);
+        }
+    }
+
     /// <summary>推論 effort（reasoning effort）の安全な既定値。Namiki の決定で基本は xhigh。</summary>
     public const string DefaultReasoningEffort = "xhigh";
 

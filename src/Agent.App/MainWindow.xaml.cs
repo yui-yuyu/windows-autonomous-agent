@@ -73,7 +73,8 @@ public partial class MainWindow : System.Windows.Window
         }
         _runnerName = runner is MafAgentRunner ? "MAF（Azure OpenAI）" : "ダミー";
         _engine = new GoalCycleEngine(
-            runner, _state, _settings.ResolvedMaxFeasibilityRounds);
+            runner, _state, _settings.ResolvedMaxFeasibilityRounds,
+            stagnationCycleLimit: _settings.ResolvedStagnationCycleLimit);
         // 窓口の枠組みツール（Phase C）: 状態への作用はブリッジ経由でエンジン／
         // 状態ストアを通す。ランナーへ作用先として設定し、窓口セッションの
         // 関数ツール（MAF）／ダミーのツール相当経路から使えるようにする

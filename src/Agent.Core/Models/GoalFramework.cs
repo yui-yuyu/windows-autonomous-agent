@@ -166,9 +166,10 @@ public sealed class GoalFramework
     public string? ParentContextSummary { get; set; }
 
     /// <summary>
-    /// 枠組み専用の作業フォルダ名（作業ルート配下の相対パス。Issue #35）。
-    /// 中間ファイルと成果物はここへ置く。旧 state.json では null で、
-    /// 初回実行時に割り当てられる。
+    /// 枠組み専用の作業フォルダ名（frameworksRoot 配下のフォルダ名。Issue #35、
+    /// 置き場所は #39）。中間ファイルと成果物はここへ置く。旧形式では
+    /// frameworks/&lt;名前&gt; で保存されており、読み込み時に名前だけへ正規化する。
+    /// 旧 state.json では null で、初回実行時に割り当てられる。
     /// </summary>
     public string? WorkFolderName { get; set; }
 

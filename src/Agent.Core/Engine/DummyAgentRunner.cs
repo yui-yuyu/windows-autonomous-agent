@@ -539,6 +539,29 @@ public sealed class DummyAgentRunner : IAgentRunner
     }
 
     /// <summary>
+    /// 報告配達文のダミー生成（Issue #38）。本物の窓口は会話文脈から文面を
+    /// 書くが、ダミーは会話文脈に寄せた定型文で材料をそのまま伝える。
+    /// </summary>
+    public Task<FrontDeskReply?> ComposeFrontReportAsync(
+        FrontReportRequest request, CancellationToken cancellationToken)
+    {
+        var opening = request.Kind switch
+        {
+            ReportDeliveryKind.Completed => "依頼の作業が終わりました。",
+            ReportDeliveryKind.AttentionRequired =>
+                "確認をお願いしたいことがあります。" +
+                "承認／方向修正／やり直し／ゴール更新のどれで進めるか教えてください。",
+            _ => "エラーで止まってしまいました。再開を指示してもらえれば再起動します。",
+        };
+        var title = string.IsNullOrWhiteSpace(request.FrameworkTitle)
+            ? string.Empty
+            : $"『{request.FrameworkTitle}』について、";
+        var text = $"{title}{opening}\n{request.MaterialText}";
+        return Task.FromResult<FrontDeskReply?>(
+            new FrontDeskReply(text, TokenUsage.Zero));
+    }
+
+    /// <summary>
     /// 窓口の関数ツールの作用先（枠組みへのブリッジ）。アプリ側がエンジン生成後に
     /// 設定する。設定されている場合、ダミー窓口の作用系は本物の窓口と同じく
     /// ブリッジ（ツール相当）経由でエンジンへ作用する。未設定の場合は解釈結果を

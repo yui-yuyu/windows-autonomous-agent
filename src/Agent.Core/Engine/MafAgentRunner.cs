@@ -530,7 +530,8 @@ public sealed class MafAgentRunner : IAgentRunner
             ChatOptions = new ChatOptions
             {
                 Instructions = PlannerInstructions,
-                Tools = PlannerToolBuilder.Build(FrameworkWorkspace.CreateScopedFileTools(_settings.ResolvedWorkRoot, framework))
+                Tools = PlannerToolBuilder.Build(FrameworkWorkspace.CreateScopedFileTools(
+                        _settings.ResolvedWorkRoot, _settings.ResolvedFrameworksRoot, framework))
                     .Concat(KnowledgeToolBuilder.Build(_knowledge, KnowledgeRole.Planner))
                     .ToList(),
                 RawRepresentationFactory = CreateReasoningFactory(
@@ -745,7 +746,8 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 作用はすべてブリッジ経由でエンジン／状態ストアを通る。
     /// 人格と作法は FrontInstructions が定義する。
     /// </summary>
-    private AIAgent CreateFrontAgent(ConversationChannelConfig channel)
+    private AIAgent CreateFrontAgent(
+        ConversationChannelConfig channel, bool includeTools = true)
     {
         var chatClient = CreateStoreDisabledChatClient();
         var options = new ChatClientAgentOptions
@@ -755,16 +757,20 @@ public sealed class MafAgentRunner : IAgentRunner
             {
                 Instructions = FrontInstructions,
                 // 入口ごとに使えるツールを絞る（Issue #33 の安全面）
-                Tools = (FrontDeskActions is null
-                        ? new List<AITool>()
-                        : FrontDeskToolBuilder.Build(
-                            FrontDeskActions, RaiseFrontDeskToolCalled, channel))
-                    .Concat(KnowledgeToolBuilder.Build(
-                            _knowledge, KnowledgeRole.Front,
-                            onToolCalled: RaiseFrontDeskToolCalled)
-                        .Where(t => t is AIFunction function
-                                    && channel.IsToolAllowed(function.Name)))
-                    .ToList(),
+                // 配達文生成（Issue #38）ではツールを持たせない。報告を書く
+                // ターンで状態への作用が起きないようにするため
+                Tools = !includeTools
+                    ? new List<AITool>()
+                    : (FrontDeskActions is null
+                            ? new List<AITool>()
+                            : FrontDeskToolBuilder.Build(
+                                FrontDeskActions, RaiseFrontDeskToolCalled, channel))
+                        .Concat(KnowledgeToolBuilder.Build(
+                                _knowledge, KnowledgeRole.Front,
+                                onToolCalled: RaiseFrontDeskToolCalled)
+                            .Where(t => t is AIFunction function
+                                        && channel.IsToolAllowed(function.Name)))
+                        .ToList(),
                 RawRepresentationFactory = CreateReasoningFactory(
                     _settings.ResolvedReasoningEffortFront),
             },
@@ -886,15 +892,19 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     private async Task<(string Text, TokenUsage Usage)> RunFrontAsync(
         string prompt, ConversationContext conversation,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        AIAgent? agentOverride = null, string logKind = "front-chat")
     {
         await _frontLock.WaitAsync(cancellationToken);
         try
         {
-            var (agent, session) = await EnsureFrontSessionAsync(
+            var (sessionAgent, session) = await EnsureFrontSessionAsync(
                 conversation, cancellationToken);
+            // 配達文生成ではツール無しのエージェントで同じセッションを回す
+            // （会話文脈は引き継ぎ、状態への作用は起こさない。Issue #38）
+            var agent = agentOverride ?? sessionAgent;
             using var log = SessionLog.Begin(
-                _settings.LogDirectory, "front-chat", "FrontDesk",
+                _settings.LogDirectory, logKind, "FrontDesk",
                 _settings.ResolvedAzureDeploymentName);
             log.CompactionMarker = FrontCompactionMarker;
             var response = await agent.RunAsync(
@@ -932,7 +942,8 @@ public sealed class MafAgentRunner : IAgentRunner
         // （継続セッションでは変更が無ければ短い注記になる）
         string BuildPrompt(string knowledgeSection) => $"""
             【現在の状態】
-            {FrontStatusSnapshot.Build(state, currentPhase, runState, loopError)}
+            {FrontStatusSnapshot.Build(state, currentPhase, runState, loopError,
+                frameworksRoot: _settings.ResolvedFrameworksRoot)}
 
             {knowledgeSection}
 
@@ -959,6 +970,65 @@ public sealed class MafAgentRunner : IAgentRunner
                     KnowledgeRole.Front, OneShotKnowledgeKey(), includeIndex: true)),
                 cancellationToken, _settings.ResolvedReasoningEffortFront);
             return ParseFrontReply(text, usage);
+        }
+    }
+
+    /// <summary>
+    /// 報告配達文を窓口に書かせる（Issue #38）。出所の会話セッションで
+    /// ツール無しに1ターン回し、申し送り等の材料と依頼時の会話文脈から、
+    /// 会話の続きとして自然な報告文を作る。失敗したら null を返し、
+    /// 会話層が決定的な組み立て文へフォールバックする。
+    /// </summary>
+    public async Task<FrontDeskReply?> ComposeFrontReportAsync(
+        FrontReportRequest request, CancellationToken cancellationToken)
+    {
+        var kindNote = request.Kind switch
+        {
+            ReportDeliveryKind.Completed =>
+                "依頼されていた作業が完了しました。結果を伝えてください。",
+            ReportDeliveryKind.AttentionRequired =>
+                "確認をお願いしたい事項があります。何を確認してほしいかと、" +
+                "応答の選択肢（承認／方向修正／やり直し／ゴール更新）を" +
+                "自然に伝えてください。",
+            _ =>
+                "エラーで停止しました。理由と、再開を指示すれば再起動することを" +
+                "伝えてください。",
+        };
+        var historySection = request.RecentHistoryLines.Count == 0
+            ? "（直近の会話なし）"
+            : string.Join("\n", request.RecentHistoryLines);
+        var prompt = $"""
+            【報告配達】
+            あなたが受け付けた依頼の作業について、相手へ報告する文面を書いてください。
+            {kindNote}
+            これは新しい発話への返答ではなく、会話の続きとしてこちらから伝える
+            報告です。事務的な報告書の体裁（枠組み名・サイクル番号・状態ラベルの
+            羅列）にせず、依頼を受けたときの会話の流れに合う自然な文面に
+            してください。材料に無いことは推測で足さないでください。
+            成果物のファイルパスは、材料にあるものをそのまま含めてください。
+            ツールは呼ばず、報告文だけを返してください。
+
+            【直近の会話】
+            {historySection}
+
+            【報告の材料】
+            {(string.IsNullOrWhiteSpace(request.FrameworkTitle) ? string.Empty : $"依頼: 『{request.FrameworkTitle}』\n")}{request.MaterialText}
+            """;
+        try
+        {
+            var agent = CreateFrontAgent(request.Conversation.Channel, includeTools: false);
+            var (text, usage) = await RunFrontAsync(
+                prompt, request.Conversation, cancellationToken,
+                agentOverride: agent, logKind: "front-report");
+            var reply = ParseFrontReply(text, usage);
+            return string.IsNullOrWhiteSpace(reply.Text) ? null : reply;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            InvalidateFrontSession(request.Conversation.ConversationKey);
+            DiagnosticLog?.Invoke(
+                $"配達文の生成に失敗したため、決定的な報告文へフォールバックします: {ex.Message}");
+            return null;
         }
     }
 
@@ -1030,9 +1100,10 @@ public sealed class MafAgentRunner : IAgentRunner
         var lines = new List<string>
         {
             "- ファイル基本ツール（スキル有無にかかわらず常時）: " +
-            "file_list（作業ルート内のファイル一覧）／file_read（テキスト読み、行範囲指定可）／" +
+            "file_list（ファイル一覧）／file_read（テキスト読み、行範囲指定可）／" +
             "file_write（テキスト書き出し）／file_replace_regex（正規表現置換）。" +
-            "対象は作業ルート配下のみで、バイナリ形式（Excel/PDF等）の中身は直接読めない",
+            "対象は共有領域（作業ルート、読み取りのみ）と枠組み専用フォルダ（読み書き）で、" +
+            "バイナリ形式（Excel/PDF等）の中身は直接読めない",
             "- スキルを指定しないゴール: ファイル基本ツールのみ（CLIツールは使えない）",
         };
         if (skills.Count == 0)
@@ -1087,7 +1158,7 @@ public sealed class MafAgentRunner : IAgentRunner
     /// プランナー・ワーカー・検証者が共有する文脈で、短期ゴールの「狙い」の出所と
     /// ゴール設定の根拠になる。未記録の場合はその旨を明記する。
     /// </summary>
-    private static string PurposeSection(GoalFramework framework)
+    private string PurposeSection(GoalFramework framework)
     {
         var lines = framework.Purpose.ToPromptLines().ToList();
         var purpose = lines.Count == 0
@@ -1109,7 +1180,7 @@ public sealed class MafAgentRunner : IAgentRunner
                        + string.Join("\n", framework.ParentContextSummary
                            .Split('\n').Select(l => $"  {l}"));
         }
-        purpose += "\n" + FrameworkWorkspace.PromptLines(framework);
+        purpose += "\n" + FrameworkWorkspace.PromptLines(_settings.ResolvedFrameworksRoot, framework);
         return purpose;
     }
 
@@ -1122,7 +1193,7 @@ public sealed class MafAgentRunner : IAgentRunner
             - 長期ゴール: 『{goal.Title}』（v{goal.Version}）
             - 長期ゴールの説明: {goal.Description}
             {PurposeSection(framework)}
-            - 作業ルート: {_settings.ResolvedWorkRoot}（文書作業や成果物はこの配下で完結させる）
+            - 作業ルート: {_settings.ResolvedWorkRoot}（入力文書の共有領域。読み取りのみ。中間ファイルと成果物は専用の作業フォルダへ置く）
             ロードマップのステップと完了条件は、目的（何のためにやるか・誰が使うか・
             何が分かれば成功か）に沿って定め、非ゴールに踏み込むステップは作らないでください。
             """;
@@ -1297,7 +1368,7 @@ public sealed class MafAgentRunner : IAgentRunner
             - 長期ゴールの説明: {framework.Goal.Description}
             {PurposeSection(framework)}
             - 完了サイクル数: {framework.CycleCount}
-            - 作業ルート: {_settings.ResolvedWorkRoot}（文書作業や成果物はこの配下で完結させる）
+            - 作業ルート: {_settings.ResolvedWorkRoot}（入力文書の共有領域。読み取りのみ。中間ファイルと成果物は専用の作業フォルダへ置く）
             - ロードマップ:
             {roadmapSection}
             - 直近のサイクル:
@@ -1974,7 +2045,7 @@ public sealed class MafAgentRunner : IAgentRunner
             - 期待する成果物: {goal.ExpectedArtifact}
             - 使うスキル: {goal.SkillName ?? "（指定なし）"}
             - 予算ステップ数: {goal.BudgetSteps}
-            - 作業ルート: {_settings.ResolvedWorkRoot}（対象フォルダや成果物はこの配下に置くこと。ファイルツールのパスはこの配下の相対パス）
+            - 作業ルート: {_settings.ResolvedWorkRoot}（入力文書の共有領域。読み取りのみで、相対パスは作業ルート基準。中間ファイルと成果物は専用の作業フォルダへ絶対パスで置く）
             {(toolNotes.Count == 0 ? string.Empty : "- ツールに関する注意:\n" + string.Join("\n", toolNotes.Select(n => $"  - {n}")))}
             """, knowledgeSection);
 
@@ -2038,7 +2109,7 @@ public sealed class MafAgentRunner : IAgentRunner
             - 期待する成果物: {goal.ExpectedArtifact}
             - 現在のスキル: {goal.SkillName ?? "（指定なし。ファイル基本ツールのみ）"}（履歴内の旧いスキルの記述よりこちらを優先してください）
             - 予算ステップ数: {goal.BudgetSteps}
-            - 作業ルート: {_settings.ResolvedWorkRoot}（対象フォルダや成果物はこの配下に置くこと。ファイルツールのパスはこの配下の相対パス）
+            - 作業ルート: {_settings.ResolvedWorkRoot}（入力文書の共有領域。読み取りのみで、相対パスは作業ルート基準。中間ファイルと成果物は専用の作業フォルダへ絶対パスで置く）
             {(toolNotes.Count == 0 ? string.Empty : "- ツールに関する注意:\n" + string.Join("\n", toolNotes.Select(n => $"  - {n}")))}
             作業が終わったら、結果を所定のJSON形式で返してください。
             """, knowledgeSection);
@@ -2112,7 +2183,8 @@ public sealed class MafAgentRunner : IAgentRunner
         // CLI ツールはスキルが宣言したものだけを渡す（検証NGは渡さず注意書きを残す）。
         // ツール呼び出しは StepRecorder でトレースし、実行結果に載せて試行記録へ残す。
         var skill = FindSkill(goal.SkillName);
-        var fileTools = FrameworkWorkspace.CreateScopedFileTools(workRoot, framework);
+        var fileTools = FrameworkWorkspace.CreateScopedFileTools(
+            workRoot, _settings.ResolvedFrameworksRoot, framework);
         var includedCliToolIds = new List<string>();
         var built = ExecuteToolBuilder.Build(
             skill?.Tools ?? Array.Empty<string>(), fileTools, _toolSetup, toolNotes,
@@ -2131,14 +2203,16 @@ public sealed class MafAgentRunner : IAgentRunner
                 ? """
 
                     このセッションでは提供されたツール（ファイル操作／登録済みCLIツール）を使って実際に作業してください。
-                    ツールのパスは作業ルート配下の相対パスで指定します。CLIツールは作業ルートを作業ディレクトリとして
-                    実行されるため、CLIへ渡す相対パスも作業ルート基準で指定してください。抽出結果などの中間成果物は
+                    ファイルツールの相対パスは作業ルート（共有領域、読み取りのみ）基準で、専用の作業フォルダは
+                    絶対パスで指定します。CLIツールは作業ルートを作業ディレクトリとして実行されるため、CLIへ渡す
+                    相対パスも作業ルート基準で指定してください。抽出結果などの中間成果物は専用の作業フォルダへ
                     ファイルに書き出し、文脈には要約と参照だけを残してください。作業が終わったら、最後に結果を所定のJSON形式で返してください。
                     """
                 : """
 
                     このセッションでは提供されたファイル操作ツールを使って実際に作業してください。
-                    ツールのパスは作業ルート配下の相対パスで指定します。成果物はファイルに書き出し、
+                    ファイルツールの相対パスは作業ルート（共有領域、読み取りのみ）基準で、専用の作業フォルダは
+                    絶対パスで指定します。成果物は専用の作業フォルダへファイルに書き出し、
                     文脈には要約と参照だけを残してください。作業が終わったら、最後に結果を所定のJSON形式で返してください。
                     """;
         }
@@ -2846,7 +2920,7 @@ public sealed class MafAgentRunner : IAgentRunner
         完了の判断について: 合否の物差しとしての検証基準はありません。作業が終わったら、
         完了前に自分の作業を目的と狙いに照らして自己確認し、品質の確認と修正も作業の中で
         済ませてください。後段の検証者は方向の逸脱だけを確認し、品質の合否は判定しません。
-        メモの規律について: 中間メモは新規ファイルを量産せず、作業ルートの作業ログ
+        メモの規律について: 中間メモは新規ファイルを量産せず、専用の作業フォルダの作業ログ
         （worklog.md）への追記に寄せてください。証拠は成果物そのもので足りる場合は、
         証拠用のメモを別に作らないでください。棚卸し結果など後続の作業で再利用する
         情報は、作業ログに残してください。あなたの文脈は短期ゴールをまたいで維持される

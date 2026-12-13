@@ -284,18 +284,47 @@ public sealed class FrontDeskService
             .FirstOrDefault(f => f.Reports.Contains(report));
         var origin = framework?.Origin?.Clone() ?? ConversationOrigin.Screen();
         var key = $"report:{framework?.Id ?? "?"}:{report.CycleNumber}:{kind}";
+        if (!TryMarkDelivered(key))
+        {
+            return;
+        }
         var headline = kind == ReportDeliveryKind.Completed
             ? framework?.ScheduleId is not null
                 ? "定時実行の今回分が完了しました。"
                 : "依頼の作業が完了しました。"
             : "確認をお願いしたい事項があります。";
-        var text = framework is not null
+        var fallback = framework is not null
             ? headline + "\n" + FrameworkReportSummary.Build(framework, report)
             : headline + $"\n- サイクル #{report.CycleNumber}『{report.ShortTermGoalTitle}』" +
               $"\n- 完了内容: {report.CompletedSummary}";
+        // 窓口に会話の文脈へ合う報告文を書かせる（Issue #38）。
+        // 材料は申し送り（無ければ作業概要）と成果物の所在・確認理由
+        var material = new List<string> { headline };
+        material.Add(string.IsNullOrWhiteSpace(report.FrontDeskHandover)
+            ? report.CompletedSummary
+            : report.FrontDeskHandover);
+        var evidence = report.VerificationEvidence
+            .Where(e => !string.IsNullOrWhiteSpace(e)).ToList();
+        if (evidence.Count > 0)
+        {
+            material.Add("成果物の所在: " + string.Join("／", evidence));
+        }
+        if (report.NeedsSupervisorAttention
+            && !string.IsNullOrWhiteSpace(report.EscalationReason))
+        {
+            material.Add($"確認をお願いしたい理由: {report.EscalationReason}");
+            if (!string.IsNullOrWhiteSpace(report.LongTermGoalChangeProposal))
+            {
+                material.Add($"長期ゴールの変更提案: {report.LongTermGoalChangeProposal}");
+            }
+        }
+        var text = await ComposeReportTextAsync(
+            kind.Value, origin, framework?.Goal.Title,
+            string.Join("\n", material.Where(m => !string.IsNullOrWhiteSpace(m))),
+            fallback, cancellationToken);
         await DeliverAsync(
             new DeliveredReport(kind.Value, origin, text, framework, report),
-            key, cancellationToken);
+            cancellationToken);
     }
 
     /// <summary>常駐ループのエラー停止を、アクティブ枠組みの出所（無ければ画面）へ配達する。</summary>
@@ -304,16 +333,26 @@ public sealed class FrontDeskService
     {
         var framework = _engine.State.ActiveFramework;
         var origin = framework?.Origin?.Clone() ?? ConversationOrigin.Screen();
-        var text = "エラーで停止しました。\n" +
-                   $"- 理由: {message}\n" +
-                   "- 次にやること: 窓口で再開を指示するとループを再起動します" +
-                   "（一時停止中だった場合は停止したままです）。";
         // 同じエラーの二重配達は防ぐが、再開後の再発は別件として配達する
         var key = $"loop-error:{DateTimeOffset.Now:yyyyMMddHHmmss}:{message}";
+        if (!TryMarkDelivered(key))
+        {
+            return;
+        }
+        var fallback = "エラーで停止しました。\n" +
+                       $"- 理由: {message}\n" +
+                       "- 次にやること: 窓口で再開を指示するとループを再起動します" +
+                       "（一時停止中だった場合は停止したままです）。";
+        var text = await ComposeReportTextAsync(
+            ReportDeliveryKind.LoopError, origin, framework?.Goal.Title,
+            $"エラーで停止しました。理由: {message}。" +
+            "窓口で再開を指示するとループを再起動します" +
+            "（一時停止中だった場合は停止したままです）。",
+            fallback, cancellationToken);
         await DeliverAsync(
             new DeliveredReport(
                 ReportDeliveryKind.LoopError, origin, text, framework, null),
-            key, cancellationToken);
+            cancellationToken);
     }
 
     /// <summary>
@@ -321,17 +360,61 @@ public sealed class FrontDeskService
     /// あればその入口へ投稿する。アダプタ未登録の入口でも履歴には残るため、
     /// 後からその会話を開けば読める。配達失敗で作業層は止めない。
     /// </summary>
-    private async Task DeliverAsync(
-        DeliveredReport delivered, string dedupKey,
-        CancellationToken cancellationToken)
+    /// <summary>配達済みとして記録する。既に配達済みなら false（二重配達と
+    /// 配達文生成の二重実行を防ぐため、生成の前に判定する）。</summary>
+    private bool TryMarkDelivered(string dedupKey)
     {
         lock (_deliveryLock)
         {
-            if (!_deliveredKeys.Add(dedupKey))
-            {
-                return;
-            }
+            return _deliveredKeys.Add(dedupKey);
         }
+    }
+
+    /// <summary>
+    /// 配達文を窓口に書かせる（Issue #38）。材料は申し送り等の報告材料と、
+    /// 出所の会話履歴の直近分（依頼を受けたときの文脈）。生成に失敗したら
+    /// 決定的な組み立て文へフォールバックする。生成のトークンは全体累計へ積む。
+    /// </summary>
+    private async Task<string> ComposeReportTextAsync(
+        ReportDeliveryKind kind, ConversationOrigin origin,
+        string? frameworkTitle, string materialText, string fallbackText,
+        CancellationToken cancellationToken)
+    {
+        var channel = ConversationChannels.Resolve(_engine.State, origin.ChannelId)
+                      ?? ConversationChannels.ScreenConfig();
+        var recentHistory = HistoryFor(origin)
+            .TakeLast(6)
+            .Select(m => $"{(m.Role == ChatRole.Front ? "窓口" : "相手")}: {m.Text}")
+            .ToList();
+        try
+        {
+            var reply = await _runner.ComposeFrontReportAsync(
+                new FrontReportRequest(
+                    kind, new ConversationContext(origin.Clone(), channel),
+                    frameworkTitle, materialText, recentHistory, fallbackText),
+                cancellationToken);
+            if (reply is null || string.IsNullOrWhiteSpace(reply.Text))
+            {
+                return fallbackText;
+            }
+            if (reply.Usage.InputTokens > 0 || reply.Usage.OutputTokens > 0
+                || reply.Usage.TotalTokens > 0)
+            {
+                _engine.State.AddUsage(reply.Usage);
+            }
+            return reply.Text.Trim();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _engine.LogForDiagnostics(
+                $"配達文の生成に失敗したため、決定的な報告文で配達します: {ex.Message}");
+            return fallbackText;
+        }
+    }
+
+    private async Task DeliverAsync(
+        DeliveredReport delivered, CancellationToken cancellationToken)
+    {
         AppendChatMessage(
             _engine.State, ChatRole.Front, delivered.Text, delivered.Origin);
         IConversationAdapter? adapter;

@@ -187,6 +187,21 @@ public sealed record FrontDeskReply(
     string? SupervisorInstruction = null);
 
 /// <summary>
+/// 報告配達文の生成依頼（Issue #38）。達成・確認待ち・エラー停止のタイミングで、
+/// 会話層が窓口へ「会話の続きとして自然な報告文」を書かせるための材料。
+/// MaterialText は申し送り（プランナー報告。無ければ作業概要）などの報告材料、
+/// RecentHistoryLines は出所の会話履歴の直近分（依頼を受けたときの文脈）。
+/// FallbackText は生成に失敗した場合に使う決定的な組み立て文。
+/// </summary>
+public sealed record FrontReportRequest(
+    ReportDeliveryKind Kind,
+    ConversationContext Conversation,
+    string? FrameworkTitle,
+    string MaterialText,
+    IReadOnlyList<string> RecentHistoryLines,
+    string FallbackText);
+
+/// <summary>
 /// ナレッジ整理役の実行結果。Summary は実施内容の要約（統合・失効・分割・矛盾指摘）。
 /// 変更の実体は KnowledgeStore 経由で更新履歴に記録される。
 /// </summary>
@@ -362,6 +377,17 @@ public interface IAgentRunner
         EngineRunState runState, string? loopError,
         ConversationContext conversation,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// 報告配達文を窓口に書かせる（Issue #38）。達成・確認待ち・エラー停止の
+    /// ときだけ呼ばれる。材料（申し送り等）と依頼時の会話文脈から、会話の
+    /// 続きとして自然な報告文を作る。確認待ちでは応答の選択肢も自然に伝える。
+    /// 生成できない実装・失敗した場合は null を返し、呼び出し側が決定的な
+    /// 組み立て文（FallbackText）へフォールバックする。
+    /// </summary>
+    Task<FrontDeskReply?> ComposeFrontReportAsync(
+        FrontReportRequest request, CancellationToken cancellationToken)
+        => Task.FromResult<FrontDeskReply?>(null);
 
     /// <summary>
     /// 上司役の自由文の指示を、その枠組みのプランナーへ投入し、文脈へ蓄積させる

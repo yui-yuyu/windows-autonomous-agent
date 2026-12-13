@@ -3,166 +3,258 @@ using System.Text.RegularExpressions;
 namespace Agent.Core.Tools;
 
 /// <summary>
-/// ファイル基本ツール（ネイティブ実装）。作業ルートフォルダ外へは出ない。
+/// ファイル基本ツール（ネイティブ実装）。
 /// 一覧／読み（行範囲の部分読み込み対応）／書き／正規表現置換を提供する。
 /// 移動・削除は承認必須のため次段階で追加する。
 ///
-/// 枠組み専用フォルダの範囲指定（Issue #35）: writableRelativeDirectory を
-/// 渡すと、書き込みはそのフォルダ配下だけに限る。読み取りは自フォルダ＋
-/// readOnlyRelativeDirectories（派生元フォルダ）＋共有領域（作業ルート直下の
-/// 既存ファイル等。frameworks/ 配下以外）で、他の枠組みのフォルダは遮断する。
-/// 共有領域への書き込み指定は、自フォルダ配下へ振り替える（既存スキルが
-/// ルート直下へ書く前提でも壊れないようにするため。実際の保存先を返す）。
+/// アクセス範囲（Issue #35、置き場所は Issue #39）:
+/// - 作業ルート（入力文書の共有領域）: 相対パスで指定し、読み取りのみ
+/// - 自枠組みの専用フォルダ（frameworksRoot 配下）: 絶対パスで指定し、読み書き可
+/// - 派生元の専用フォルダ: 絶対パスで指定し、読み取りのみ
+/// 他の枠組みのフォルダと範囲外の絶対パスは遮断する。
+/// 旧形式の論理パス frameworks/&lt;名前&gt;/... は、自・派生元分だけ新しい
+/// 置き場所へ読み替える（過去の文脈やスキルが旧表記でも壊れないように）。
+/// 共有領域への書き込み指定は自フォルダ配下へ振り替え、実際の保存先
+/// （絶対パス）を返す。範囲指定なし（専用フォルダ未指定）の場合は従来どおり
+/// 作業ルート配下の読み書きになる。
 /// </summary>
 public sealed class FileTools
 {
     private readonly string _workRoot;
-    private readonly string? _writableRelative;
-    private readonly IReadOnlyList<string> _readOnlyRelatives;
+    private readonly string? _frameworksRoot;
+    private readonly string? _ownFolder;
+    private readonly string? _parentFolder;
 
     public FileTools(
         string workRoot,
-        string? writableRelativeDirectory = null,
-        IReadOnlyList<string>? readOnlyRelativeDirectories = null)
+        string? frameworksRoot = null,
+        string? ownFolderAbsolutePath = null,
+        string? parentFolderAbsolutePath = null)
     {
         _workRoot = Path.GetFullPath(workRoot);
         Directory.CreateDirectory(_workRoot);
-        _writableRelative = NormalizeRelative(writableRelativeDirectory);
-        _readOnlyRelatives = (readOnlyRelativeDirectories ?? Array.Empty<string>())
-            .Select(NormalizeRelative)
-            .Where(r => r is not null)
-            .Select(r => r!)
-            .ToList();
-        if (_writableRelative is not null)
+        _frameworksRoot = string.IsNullOrWhiteSpace(frameworksRoot)
+            ? null
+            : Path.GetFullPath(frameworksRoot);
+        _ownFolder = string.IsNullOrWhiteSpace(ownFolderAbsolutePath)
+            ? null
+            : Path.GetFullPath(ownFolderAbsolutePath);
+        _parentFolder = string.IsNullOrWhiteSpace(parentFolderAbsolutePath)
+            ? null
+            : Path.GetFullPath(parentFolderAbsolutePath);
+        if (_ownFolder is not null)
         {
-            Directory.CreateDirectory(Path.Combine(_workRoot, _writableRelative));
+            Directory.CreateDirectory(_ownFolder);
         }
     }
 
     public string WorkRoot => _workRoot;
 
-    /// <summary>書き込み可能な専用フォルダ（作業ルートからの相対パス。範囲指定なしでは null）。</summary>
-    public string? WritableRelativeDirectory => _writableRelative;
+    /// <summary>書き込み可能な専用フォルダ（絶対パス。範囲指定なしでは null）。</summary>
+    public string? OwnFolder => _ownFolder;
 
-    private static string? NormalizeRelative(string? relative)
+    private static bool IsUnderPath(string fullPath, string directory)
     {
-        if (string.IsNullOrWhiteSpace(relative))
-        {
-            return null;
-        }
-        return relative.Trim().Replace('\\', '/').Trim('/');
+        var dir = Path.GetFullPath(directory).TrimEnd(
+            Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return string.Equals(fullPath, dir, StringComparison.OrdinalIgnoreCase)
+               || fullPath.StartsWith(
+                   dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+               || fullPath.StartsWith(
+                   dir + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>相対パスを作業ルート内に解決する。外へ出る指定は例外。</summary>
+    /// <summary>
+    /// 指定パスを絶対パスへ解決する。絶対パスはそのまま、旧形式の論理パス
+    /// frameworks/&lt;名前&gt;/... は新しい置き場所へ、相対パスは作業ルート基準。
+    /// 範囲の可否は呼び出し側（読み／書き）で検査する。
+    /// </summary>
+    private string ResolvePath(string path)
+    {
+        var trimmed = (path ?? string.Empty).Trim();
+        if (Path.IsPathRooted(trimmed))
+        {
+            return Path.GetFullPath(trimmed);
+        }
+        var normalized = trimmed.Replace('\\', '/');
+        if (_frameworksRoot is not null
+            && normalized.StartsWith(
+                FrameworkWorkspace.LegacyFrameworksDirectoryName + "/",
+                StringComparison.OrdinalIgnoreCase))
+        {
+            var rest = normalized[
+                (FrameworkWorkspace.LegacyFrameworksDirectoryName.Length + 1)..];
+            return Path.GetFullPath(Path.Combine(_frameworksRoot, rest));
+        }
+        return Path.GetFullPath(Path.Combine(_workRoot, trimmed));
+    }
+
+    /// <summary>相対パスを作業ルート内に解決する。外へ出る指定は例外（互換用の口）。</summary>
     public string ResolveInsideRoot(string relativePath)
     {
         var full = Path.GetFullPath(Path.Combine(_workRoot, relativePath));
-        if (!full.StartsWith(_workRoot, StringComparison.OrdinalIgnoreCase))
+        if (!IsUnderPath(full, _workRoot))
         {
             throw new InvalidOperationException($"作業ルート外へのアクセスは禁止されています: {relativePath}");
         }
         return full;
     }
 
-    /// <summary>作業ルートからの相対パス表記（区切りは / に揃える）。</summary>
-    private string ToRelative(string fullPath) =>
-        Path.GetRelativePath(_workRoot, fullPath).Replace('\\', '/');
-
-    private static bool IsUnder(string relative, string directory) =>
-        relative == directory
-        || relative.StartsWith(directory + "/", StringComparison.OrdinalIgnoreCase);
-
     /// <summary>読み取り可否を検査し、解決済みフルパスを返す。範囲外は例外。</summary>
-    private string ResolveReadable(string relativePath)
+    private string ResolveReadable(string path)
     {
-        var full = ResolveInsideRoot(relativePath);
-        if (_writableRelative is null)
+        var full = ResolvePath(path);
+        if (_ownFolder is null)
         {
+            // 範囲指定なし: 作業ルート配下のみ
+            if (IsUnderPath(full, _workRoot))
+            {
+                return full;
+            }
+            throw new InvalidOperationException(
+                $"作業ルート外へのアクセスは禁止されています: {path}");
+        }
+        if (IsUnderPath(full, _ownFolder)
+            || (_parentFolder is not null && IsUnderPath(full, _parentFolder))
+            || IsUnderPath(full, _workRoot))
+        {
+            // 作業ルート配下の旧 frameworks/ 領域は、移行済み実体の読み取りとして
+            // 自・派生元分だけ許す（他枠組みの旧フォルダは遮断）
+            if (IsLegacyFrameworksPath(full) && !IsOwnOrParentLegacyPath(full))
+            {
+                throw Forbidden(path);
+            }
             return full;
         }
-        var relative = ToRelative(full);
-        if (relative == ".")
+        throw Forbidden(path);
+    }
+
+    private InvalidOperationException Forbidden(string path) => new(
+        $"アクセス可能な範囲外です: {path}" +
+        $"（自分のフォルダ: {_ownFolder}" +
+        (_parentFolder is not null ? $"、派生元（読み取りのみ）: {_parentFolder}" : string.Empty) +
+        $"、共有領域（読み取りのみ）: {_workRoot}）");
+
+    /// <summary>作業ルート配下の旧 frameworks/ 領域か。</summary>
+    private bool IsLegacyFrameworksPath(string fullPath) =>
+        IsUnderPath(fullPath, Path.Combine(
+            _workRoot, FrameworkWorkspace.LegacyFrameworksDirectoryName));
+
+    /// <summary>旧 frameworks/ 領域のうち、自・派生元のフォルダ分か。</summary>
+    private bool IsOwnOrParentLegacyPath(string fullPath)
+    {
+        var legacyRoot = Path.Combine(
+            _workRoot, FrameworkWorkspace.LegacyFrameworksDirectoryName);
+        foreach (var folder in new[] { _ownFolder, _parentFolder })
         {
-            return full;
+            if (folder is null)
+            {
+                continue;
+            }
+            var leaf = Path.GetFileName(folder.TrimEnd(
+                Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (IsUnderPath(fullPath, Path.Combine(legacyRoot, leaf)))
+            {
+                return true;
+            }
         }
-        if (IsUnder(relative, _writableRelative)
-            || _readOnlyRelatives.Any(d => IsUnder(relative, d)))
-        {
-            return full;
-        }
-        // 共有領域（frameworks/ 配下以外）は読み取り可。他の枠組みの
-        // フォルダ（frameworks/ 配下で自・派生元以外）は遮断する
-        if (!IsUnder(relative, FrameworkWorkspace.FrameworksDirectoryName))
-        {
-            return full;
-        }
-        throw new InvalidOperationException(
-            $"他の枠組みの作業フォルダへのアクセスは禁止されています: {relativePath}" +
-            $"（自分のフォルダ: {_writableRelative}" +
-            (_readOnlyRelatives.Count > 0
-                ? $"、派生元（読み取りのみ）: {string.Join(", ", _readOnlyRelatives)}"
-                : string.Empty) +
-            "）");
+        return false;
     }
 
     /// <summary>
-    /// 書き込み先を解決する。自フォルダ配下はそのまま、共有領域への指定は
-    /// 自フォルダ配下へ振り替え、派生元・他枠組みフォルダへの書き込みは例外。
-    /// 戻り値は（フルパス, 実際の相対パス）。
+    /// 書き込み先を解決する。自フォルダ配下はそのまま、共有領域（作業ルート）
+    /// への相対指定は自フォルダ配下へ振り替え、派生元・他枠組み・範囲外への
+    /// 書き込みは例外。戻り値は実際に保存する絶対パス。
     /// </summary>
-    private (string Full, string Relative) ResolveWritable(string relativePath)
+    private string ResolveWritable(string path)
     {
-        var full = ResolveInsideRoot(relativePath);
-        var relative = ToRelative(full);
-        if (_writableRelative is null)
+        var full = ResolvePath(path);
+        if (_ownFolder is null)
         {
-            return (full, relative);
+            if (IsUnderPath(full, _workRoot))
+            {
+                return full;
+            }
+            throw new InvalidOperationException(
+                $"作業ルート外へのアクセスは禁止されています: {path}");
         }
-        if (IsUnder(relative, _writableRelative))
+        if (IsUnderPath(full, _ownFolder))
         {
-            return (full, relative);
+            return full;
         }
-        if (IsUnder(relative, FrameworkWorkspace.FrameworksDirectoryName))
+        if (_parentFolder is not null && IsUnderPath(full, _parentFolder))
         {
             throw new InvalidOperationException(
-                $"自分の作業フォルダ以外への書き込みは禁止されています: {relativePath}" +
-                $"（書き込み先は {_writableRelative} 配下にしてください）");
+                $"派生元の作業フォルダは読み取り専用です: {path}" +
+                $"（書き込み先は {_ownFolder} 配下にしてください）");
         }
-        // 共有領域への書き込みは自フォルダ配下へ振り替える
-        var redirected = $"{_writableRelative}/{relative}";
-        return (Path.Combine(_workRoot, redirected), redirected);
+        if (_frameworksRoot is not null && IsUnderPath(full, _frameworksRoot))
+        {
+            throw new InvalidOperationException(
+                $"自分の作業フォルダ以外への書き込みは禁止されています: {path}" +
+                $"（書き込み先は {_ownFolder} 配下にしてください）");
+        }
+        if (IsUnderPath(full, _workRoot))
+        {
+            if (IsLegacyFrameworksPath(full))
+            {
+                throw new InvalidOperationException(
+                    $"自分の作業フォルダ以外への書き込みは禁止されています: {path}" +
+                    $"（書き込み先は {_ownFolder} 配下にしてください）");
+            }
+            // 共有領域への書き込みは自フォルダ配下へ振り替える
+            var relative = Path.GetRelativePath(_workRoot, full);
+            return Path.Combine(_ownFolder, relative);
+        }
+        throw Forbidden(path);
     }
 
-    public IReadOnlyList<string> ListFiles(string relativeDirectory = ".", string searchPattern = "*")
+    /// <summary>
+    /// ファイル一覧を返す。対象は作業ルート（相対パス）か、自・派生元フォルダ
+    /// （絶対パス）。共有領域分は作業ルートからの相対パス、自・派生元分は
+    /// 絶対パスで返す（成果物の所在が実体と一致するように）。
+    /// </summary>
+    public IReadOnlyList<string> ListFiles(string directory = ".", string searchPattern = "*")
     {
-        var dir = ResolveReadable(relativeDirectory);
+        var dir = ResolveReadable(directory);
         if (!Directory.Exists(dir))
         {
             return Array.Empty<string>();
         }
         return Directory.GetFiles(dir, searchPattern, SearchOption.TopDirectoryOnly)
-            .Select(f => Path.GetRelativePath(_workRoot, f))
-            .Where(f => _writableRelative is null || IsReadableRelative(f.Replace('\\', '/')))
+            .Where(f => IsReadableFile(f))
+            .Select(f => IsUnderPath(f, _workRoot) && !IsLegacyFrameworksPath(f)
+                ? Path.GetRelativePath(_workRoot, f)
+                : f)
             .ToList();
     }
 
-    private bool IsReadableRelative(string relative) =>
-        _writableRelative is null
-        || IsUnder(relative, _writableRelative)
-        || _readOnlyRelatives.Any(d => IsUnder(relative, d))
-        || !IsUnder(relative, FrameworkWorkspace.FrameworksDirectoryName);
+    private bool IsReadableFile(string fullPath)
+    {
+        if (_ownFolder is null)
+        {
+            return IsUnderPath(fullPath, _workRoot);
+        }
+        if (IsLegacyFrameworksPath(fullPath))
+        {
+            return IsOwnOrParentLegacyPath(fullPath);
+        }
+        return IsUnderPath(fullPath, _ownFolder)
+               || (_parentFolder is not null && IsUnderPath(fullPath, _parentFolder))
+               || IsUnderPath(fullPath, _workRoot);
+    }
 
     /// <summary>
     /// テキストを読む。startLine（1始まり）を指定すると、その行から lineCount 行だけを返す
     /// 部分読み込みになる（全文読み込みのコストを避けるため、読み込みツールに統合した）。
     /// </summary>
     public async Task<string> ReadTextAsync(
-        string relativePath,
+        string path,
         int? startLine = null,
         int? lineCount = null,
         CancellationToken cancellationToken = default)
     {
-        var full = ResolveReadable(relativePath);
+        var full = ResolveReadable(path);
         if (startLine is null)
         {
             return await File.ReadAllTextAsync(full, cancellationToken);
@@ -183,7 +275,7 @@ public sealed class FileTools
     /// 置換は書き込みのため、自フォルダ配下だけに限る（範囲指定時）。
     /// </summary>
     public async Task<int> ReplaceRegexAsync(
-        string relativePath,
+        string path,
         string pattern,
         string replacement,
         CancellationToken cancellationToken = default)
@@ -192,7 +284,7 @@ public sealed class FileTools
         {
             throw new ArgumentException("正規表現パターンが空です。", nameof(pattern));
         }
-        var (full, _) = ResolveWritable(relativePath);
+        var full = ResolveWritable(path);
         var content = await File.ReadAllTextAsync(full, cancellationToken);
         Regex regex;
         try
@@ -206,23 +298,23 @@ public sealed class FileTools
         var count = regex.Count(content);
         if (count == 0)
         {
-            throw new InvalidOperationException($"正規表現にマッチする箇所がありません: {relativePath}");
+            throw new InvalidOperationException($"正規表現にマッチする箇所がありません: {path}");
         }
         var replaced = regex.Replace(content, replacement);
         await File.WriteAllTextAsync(full, replaced, cancellationToken);
         return count;
     }
 
-    /// <summary>テキストを書き出し、実際に保存した相対パスを返す。</summary>
-    public async Task<string> WriteTextAsync(string relativePath, string content, CancellationToken cancellationToken = default)
+    /// <summary>テキストを書き出し、実際に保存した絶対パスを返す。</summary>
+    public async Task<string> WriteTextAsync(string path, string content, CancellationToken cancellationToken = default)
     {
-        var (full, relative) = ResolveWritable(relativePath);
+        var full = ResolveWritable(path);
         var dir = Path.GetDirectoryName(full);
         if (!string.IsNullOrEmpty(dir))
         {
             Directory.CreateDirectory(dir);
         }
         await File.WriteAllTextAsync(full, content, cancellationToken);
-        return relative;
+        return full;
     }
 }

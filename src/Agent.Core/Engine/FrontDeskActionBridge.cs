@@ -1,4 +1,5 @@
 using Agent.Core.Models;
+using Agent.Core.Tools;
 
 namespace Agent.Core.Engine;
 
@@ -33,12 +34,14 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
     public Task<string> GetStatusAsync(CancellationToken cancellationToken)
     {
         return Task.FromResult(FrontStatusSnapshot.Build(
-            State, _engine.Phase, _engine.RunState, _engine.LoopError, _engine.Now));
+            State, _engine.Phase, _engine.RunState, _engine.LoopError, _engine.Now,
+            _engine.FrameworksRoot));
     }
 
     public Task<string> ListGoalsAsync(CancellationToken cancellationToken)
     {
-        return Task.FromResult(FrontStatusSnapshot.BuildFrameworkList(State));
+        return Task.FromResult(FrontStatusSnapshot.BuildFrameworkList(
+            State, _engine.FrameworksRoot));
     }
 
     public Task<string> GetFrameworkReportAsync(
@@ -93,7 +96,7 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
                 : "ループは常駐しているため、自動で作業が始まります。";
             return $"枠組み『{framework.Goal.Title}』を再開し、長期ゴールを " +
                    $"v{framework.Goal.Version} にしました。目的・これまでの文脈・成果物・" +
-                   $"作業フォルダ（{framework.WorkFolderName}）を引き継ぎ、" +
+                   $"作業フォルダ（{FrameworkWorkspace.FolderPath(_engine.FrameworksRoot, framework)}）を引き継ぎ、" +
                    $"ロードマップは作り直します。{startNote}";
         }
         catch (InvalidOperationException ex)
@@ -121,11 +124,11 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
             return Task.FromResult(isActive
                 ? $"派生元の報告要約と作業フォルダ（読み取り専用）を引き継いで、" +
                   $"新しい長期ゴール『{framework.Goal.Title}』を登録し、アクティブにしました。" +
-                  $"専用の作業フォルダは {framework.WorkFolderName} です。{startNote}"
+                  $"専用の作業フォルダは {FrameworkWorkspace.FolderPath(_engine.FrameworksRoot, framework)} です。{startNote}"
                 : $"派生元の報告要約と作業フォルダ（読み取り専用）を引き継いで、" +
                   $"新しい長期ゴール『{framework.Goal.Title}』を下書きとして登録しました。" +
                   $"作業を始めるには switch_goal で切り替えてください。" +
-                  $"専用の作業フォルダは {framework.WorkFolderName} です。");
+                  $"専用の作業フォルダは {FrameworkWorkspace.FolderPath(_engine.FrameworksRoot, framework)} です。");
         }
         catch (InvalidOperationException ex)
         {

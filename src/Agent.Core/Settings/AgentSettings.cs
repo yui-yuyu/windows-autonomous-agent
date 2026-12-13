@@ -131,7 +131,8 @@ public sealed class AgentSettings
     /// <summary>
     /// 実際に使う作業ルート。優先順位は 環境変数／.env の AGENT_WORK_ROOT ＞
     /// プロパティ WorkRoot ＞ 既定の %AppData%\WindowsAutonomousAgent\work。
-    /// ファイルツールはこのフォルダ配下しか触れない。
+    /// 入力文書の共有領域として読み取りで使う（枠組み専用フォルダは
+    /// ResolvedFrameworksRoot 配下。Issue #39）。
     /// </summary>
     public string ResolvedWorkRoot
     {
@@ -149,6 +150,36 @@ public sealed class AgentSettings
             return Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "WindowsAutonomousAgent", "work");
+        }
+    }
+
+    /// <summary>枠組み専用フォルダの親フォルダ（直接指定する場合のみ）。</summary>
+    public string FrameworksRoot { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 実際に使う枠組み専用フォルダの親フォルダ。優先順位は環境変数／.env の
+    /// AGENT_FRAMEWORKS_ROOT ＞ プロパティ FrameworksRoot ＞ 既定の
+    /// %AppData%\WindowsAutonomousAgent\frameworks（sessions／logs／knowledge と
+    /// 同じ保存領域。Issue #39）。枠組みごとの中間ファイルと成果物はこの配下の
+    /// 枠組み別フォルダへ置く。作業ルート（AGENT_WORK_ROOT）は入力文書の
+    /// 共有領域として読み取りのまま維持する。
+    /// </summary>
+    public string ResolvedFrameworksRoot
+    {
+        get
+        {
+            var configured = GetConfiguredValue("AGENT_FRAMEWORKS_ROOT");
+            if (!string.IsNullOrWhiteSpace(configured))
+            {
+                return Path.GetFullPath(configured);
+            }
+            if (!string.IsNullOrWhiteSpace(FrameworksRoot))
+            {
+                return Path.GetFullPath(FrameworksRoot);
+            }
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "WindowsAutonomousAgent", "frameworks");
         }
     }
 

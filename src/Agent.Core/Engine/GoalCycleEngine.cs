@@ -66,6 +66,7 @@ public sealed class GoalCycleEngine
     private readonly AgentState _state;
     private readonly int _maxFeasibilityRounds;
     private readonly int _stagnationCycleLimit;
+    private readonly string _frameworksRoot;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _instructionLock = new();
 
@@ -108,12 +109,20 @@ public sealed class GoalCycleEngine
 
     public GoalCycleEngine(
         IAgentRunner runner, AgentState state, int maxFeasibilityRounds = 2,
-        Func<DateTimeOffset>? clock = null, int stagnationCycleLimit = 5)
+        Func<DateTimeOffset>? clock = null, int stagnationCycleLimit = 5,
+        string? frameworksRoot = null)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _state = state ?? throw new ArgumentNullException(nameof(state));
         _maxFeasibilityRounds = Math.Max(0, maxFeasibilityRounds);
         _stagnationCycleLimit = Math.Max(0, stagnationCycleLimit);
+        // 枠組み専用フォルダの親（Issue #39）。未指定なら sessions／logs と
+        // 同じ保存領域の既定を使う（アプリ側は設定の解決値を渡す）
+        _frameworksRoot = string.IsNullOrWhiteSpace(frameworksRoot)
+            ? Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "WindowsAutonomousAgent", "frameworks")
+            : Path.GetFullPath(frameworksRoot);
         // 時刻判定は差し替え可能にする（定時実行の発火判定をテストで再現するため）
         _clock = clock ?? (() => DateTimeOffset.Now);
 
@@ -263,6 +272,9 @@ public sealed class GoalCycleEngine
     }
 
     public AgentState State => _state;
+
+    /// <summary>枠組み専用フォルダの親フォルダ（絶対パス。Issue #39）。</summary>
+    public string FrameworksRoot => _frameworksRoot;
     public CyclePhase Phase { get; private set; } = CyclePhase.Assessing;
 
     /// <summary>
@@ -2257,12 +2269,12 @@ public sealed class GoalCycleEngine
     };
 
     /// <summary>派生時点の親の要約（直近報告・成果物の所在・作業フォルダ）。</summary>
-    private static string BuildParentContextSummary(GoalFramework parent)
+    private string BuildParentContextSummary(GoalFramework parent)
     {
         var lines = new List<string>
         {
             $"派生元: 『{parent.Goal.Title}』（v{parent.Goal.Version}／" +
-            $"作業フォルダ: {parent.WorkFolderName}／読み取り専用で参照可）",
+            $"作業フォルダ: {FrameworkWorkspace.FolderPath(_frameworksRoot, parent)}／読み取り専用で参照可）",
         };
         var lastReport = parent.Reports.OrderBy(r => r.CycleNumber).LastOrDefault();
         if (lastReport is not null)

@@ -1,4 +1,5 @@
 using Agent.Core.Models;
+using Agent.Core.Tools;
 
 namespace Agent.Core.Engine;
 
@@ -14,7 +15,7 @@ public static class FrontStatusSnapshot
     public static string Build(
         AgentState state, CyclePhase phase,
         EngineRunState? runState = null, string? loopError = null,
-        DateTimeOffset? now = null)
+        DateTimeOffset? now = null, string? frameworksRoot = null)
     {
         var effectiveNow = now ?? DateTimeOffset.Now;
         // 稼働状態（Issue #31）: ループは常駐しているため、「動いていない理由」は
@@ -35,7 +36,7 @@ public static class FrontStatusSnapshot
             runStateLine,
             $"- 現在のフェーズ: {PhaseDisplayName(phase)}",
         };
-        lines.AddRange(BuildFrameworkListLines(state));
+        lines.AddRange(BuildFrameworkListLines(state, frameworksRoot));
         lines.AddRange(BuildScheduleLines(state, effectiveNow));
 
         var framework = state.ActiveFramework;
@@ -50,10 +51,10 @@ public static class FrontStatusSnapshot
             lines.Add($"- アクティブな枠組み: 『{goal.Title}』（v{goal.Version}／状態: {FrameworkStatusLabel(framework.Status)}）");
             if (!string.IsNullOrWhiteSpace(framework.WorkFolderName))
             {
-                lines.Add($"  - 専用の作業フォルダ: {framework.WorkFolderName}" +
+                lines.Add($"  - 専用の作業フォルダ: {FolderDisplay(frameworksRoot, framework.WorkFolderName)}" +
                           (string.IsNullOrWhiteSpace(framework.ParentWorkFolderName)
                               ? string.Empty
-                              : $"（派生元フォルダ {framework.ParentWorkFolderName} は読み取り専用で参照可）"));
+                              : $"（派生元フォルダ {FolderDisplay(frameworksRoot, framework.ParentWorkFolderName)} は読み取り専用で参照可）"));
             }
             if (framework.ParentFrameworkId is { } parentFrameworkId)
             {
@@ -209,8 +210,9 @@ public static class FrontStatusSnapshot
     }
 
     /// <summary>登録簿の枠組み一覧（list_goals ツール用）。</summary>
-    public static string BuildFrameworkList(AgentState state) =>
-        string.Join("\n", BuildFrameworkListLines(state));
+    public static string BuildFrameworkList(
+        AgentState state, string? frameworksRoot = null) =>
+        string.Join("\n", BuildFrameworkListLines(state, frameworksRoot));
 
     /// <summary>定時実行スケジュール一覧と実行キュー（list_schedules ツール用）。</summary>
     public static string BuildScheduleList(AgentState state, DateTimeOffset? now = null) =>
@@ -268,7 +270,8 @@ public static class FrontStatusSnapshot
         return lines;
     }
 
-    private static List<string> BuildFrameworkListLines(AgentState state)
+    private static List<string> BuildFrameworkListLines(
+        AgentState state, string? frameworksRoot = null)
     {
         var lines = new List<string>();
         if (state.Frameworks.Count == 0)
@@ -298,13 +301,23 @@ public static class FrontStatusSnapshot
                 : string.Empty;
             var folderNote = string.IsNullOrWhiteSpace(framework.WorkFolderName)
                 ? string.Empty
-                : $"／作業フォルダ: {framework.WorkFolderName}";
+                : $"／作業フォルダ: {FolderDisplay(frameworksRoot, framework.WorkFolderName)}";
             lines.Add($"  - {activeMark}『{framework.Goal.Title}』（v{framework.Goal.Version}／" +
                       $"{FrameworkStatusLabel(framework.Status)}／完了サイクル {framework.CycleCount}／" +
                       $"{roadmapNote}{pendingNote}{scheduleNote}{parentNote}{folderNote}／id: {framework.Id}）");
         }
         return lines;
     }
+
+    /// <summary>
+    /// 作業フォルダの表示パス。親フォルダが分かれば実体の絶対パス、
+    /// 分からなければ保存された名前をそのまま出す（Issue #39）。
+    /// </summary>
+    private static string FolderDisplay(string? frameworksRoot, string? folderName) =>
+        frameworksRoot is null
+            ? folderName ?? string.Empty
+            : FrameworkWorkspace.FolderPathForName(frameworksRoot, folderName)
+              ?? folderName ?? string.Empty;
 
     /// <summary>枠組みの状態の日本語表示。</summary>
     public static string FrameworkStatusLabel(GoalFrameworkStatus status) => status switch

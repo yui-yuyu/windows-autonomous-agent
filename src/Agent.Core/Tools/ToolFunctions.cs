@@ -6,7 +6,8 @@ namespace Agent.Core.Tools;
 
 /// <summary>
 /// FileTools を MAF のツール関数として公開するホスト。
-/// パスはすべて作業ルート配下の相対パスで受け、ルート外へは FileTools 側で遮断される。
+/// 相対パスは作業ルート（共有領域、読み取りのみ）基準、枠組み専用フォルダは
+/// 絶対パスで受ける。範囲外へは FileTools 側で遮断される（Issue #39）。
 /// 大きな読み込み結果は文脈を圧迫しないよう上限で切る。
 /// </summary>
 public sealed class FileToolFunctions
@@ -23,9 +24,9 @@ public sealed class FileToolFunctions
         _recorder = recorder;
     }
 
-    [Description("作業ルート内のファイル一覧（相対パス）を返す。")]
+    [Description("ファイル一覧を返す。共有領域分は相対パス、専用フォルダ分は絶対パス。")]
     public string ListFiles(
-        [Description("対象ディレクトリ（作業ルートからの相対パス。既定はルート直下）")] string relativeDirectory = ".",
+        [Description("対象ディレクトリ（作業ルートからの相対パス、または専用フォルダの絶対パス。既定はルート直下）")] string relativeDirectory = ".",
         [Description("検索パターン（例: *.pdf、*.xlsx）")] string searchPattern = "*")
     {
         string Core()
@@ -42,9 +43,9 @@ public sealed class FileToolFunctions
                 Core, result => result);
     }
 
-    [Description("作業ルート内のテキストファイルを読む。行範囲を指定すると部分読み込みになる。")]
+    [Description("テキストファイルを読む。行範囲を指定すると部分読み込みになる。")]
     public async Task<string> ReadTextAsync(
-        [Description("ファイルの相対パス")] string relativePath,
+        [Description("ファイルのパス（共有領域は相対パス、専用フォルダは絶対パス）")] string relativePath,
         [Description("読み始めの行番号（1始まり。任意）")] int? startLine = null,
         [Description("読む行数（任意）")] int? lineCount = null)
     {
@@ -65,9 +66,9 @@ public sealed class FileToolFunctions
                 Core, result => result);
     }
 
-    [Description("作業ルート内にテキストファイルを書き出す（フォルダは自動作成、上書き可）。")]
+    [Description("専用の作業フォルダへテキストファイルを書き出す（フォルダは自動作成、上書き可。共有領域への相対指定は専用フォルダへ振り替えられ、実際の保存先が返る）。")]
     public async Task<string> WriteTextAsync(
-        [Description("ファイルの相対パス")] string relativePath,
+        [Description("ファイルのパス（専用フォルダ配下の絶対パス、または相対パス）")] string relativePath,
         [Description("書き込む内容")] string content)
     {
         async Task<string> Core()
@@ -191,11 +192,11 @@ public static class ExecuteToolBuilder
         // ファイル基本ツールは常備装備: 常に渡す
         var fileHost = new FileToolFunctions(fileTools, stepRecorder);
         tools.Add(Create(fileHost, nameof(FileToolFunctions.ListFiles), "file_list",
-            "作業ルート内のファイル一覧を返す。棚卸しに使う。"));
+            "ファイル一覧を返す。棚卸しに使う。"));
         tools.Add(Create(fileHost, nameof(FileToolFunctions.ReadTextAsync), "file_read",
-            "作業ルート内のテキストファイルを読む（行範囲の部分読み込み可）。"));
+            "テキストファイルを読む（行範囲の部分読み込み可）。"));
         tools.Add(Create(fileHost, nameof(FileToolFunctions.WriteTextAsync), "file_write",
-            "作業ルート内にテキストファイルを書き出す。抽出結果やレポートの保存に使う。"));
+            "専用の作業フォルダへテキストファイルを書き出す。抽出結果やレポートの保存に使う。"));
         tools.Add(Create(fileHost, nameof(FileToolFunctions.ReplaceRegexAsync), "file_replace_regex",
             "ファイル内を正規表現で置換する。"));
 
@@ -260,9 +261,9 @@ public static class PlannerToolBuilder
         return new List<AITool>
         {
             Create(host, nameof(FileToolFunctions.ListFiles), "file_list",
-                "作業ルート内のファイル一覧を返す。成果物の棚卸しに使う。"),
+                "ファイル一覧を返す。成果物の棚卸しに使う。"),
             Create(host, nameof(FileToolFunctions.ReadTextAsync), "file_read",
-                "作業ルート内のテキストファイルを読む（行範囲の部分読み込み可）。過去の成果物の実物確認に使う。"),
+                "テキストファイルを読む（行範囲の部分読み込み可）。過去の成果物の実物確認に使う。"),
         };
     }
 

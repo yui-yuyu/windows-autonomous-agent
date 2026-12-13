@@ -74,7 +74,8 @@ public partial class MainWindow : System.Windows.Window
         _runnerName = runner is MafAgentRunner ? "MAF（Azure OpenAI）" : "ダミー";
         _engine = new GoalCycleEngine(
             runner, _state, _settings.ResolvedMaxFeasibilityRounds,
-            stagnationCycleLimit: _settings.ResolvedStagnationCycleLimit);
+            stagnationCycleLimit: _settings.ResolvedStagnationCycleLimit,
+            frameworksRoot: _settings.ResolvedFrameworksRoot);
         // 窓口の枠組みツール（Phase C）: 状態への作用はブリッジ経由でエンジン／
         // 状態ストアを通す。ランナーへ作用先として設定し、窓口セッションの
         // 関数ツール（MAF）／ダミーのツール相当経路から使えるようにする
@@ -912,14 +913,14 @@ public partial class MainWindow : System.Windows.Window
         };
         if (!string.IsNullOrWhiteSpace(framework.WorkFolderName))
         {
-            tagLines.Add($"専用の作業フォルダ: {framework.WorkFolderName}");
+            tagLines.Add($"専用の作業フォルダ: {FrameworkWorkspace.FolderPath(_settings.ResolvedFrameworksRoot, framework)}");
         }
         if (framework.ParentFrameworkId is { } parentId)
         {
             tagLines.Add($"派生元: 『{_state.FindFramework(parentId)?.Goal.Title ?? parentId}』" +
                          (string.IsNullOrWhiteSpace(framework.ParentWorkFolderName)
                              ? string.Empty
-                             : $"（フォルダ {framework.ParentWorkFolderName} は読み取り専用）"));
+                             : $"（フォルダ {FrameworkWorkspace.FolderPathForName(_settings.ResolvedFrameworksRoot, framework.ParentWorkFolderName)} は読み取り専用）"));
         }
         var purposeLines = framework.Purpose.ToPromptLines();
         if (purposeLines.Count == 0)

@@ -93,6 +93,11 @@ public sealed class GoalCycleEngine
     // 窓口・整理役への配布はフェーズに属さないため、ここには積まず画面へだけ流す。
     private readonly List<string> _phaseKnowledgeCategories = new();
 
+    // 実行中フェーズの API 呼び出し計測（Issue #42）。ランナーの計測イベントで
+    // 積み、フェーズ記録へ添付して消費する。窓口・整理役の呼び出しはフェーズに
+    // 属さないため積まない（計測ログには残る）。
+    private readonly List<ApiCallTiming> _phaseApiCalls = new();
+
     // 常駐ループ（Issue #31）: 所有は画面ではなくエンジン。アプリ起動時に
     // StartLoop で開始し、完全終了時に StopLoopAsync で協調的に止める。
     // トレイ格納中も生き続ける。例外で落ちたらエラー停止として記録し、
@@ -139,6 +144,17 @@ public sealed class GoalCycleEngine
             }
             _liveUsage = _liveUsage.Add(usage).Normalized();
             EmitTokenProgress();
+        };
+        _runner.ApiCallMeasured += timing =>
+        {
+            if (_activeCycleNumber > 0
+                && timing.Role is "プランナー" or "ワーカー" or "検証者")
+            {
+                lock (_phaseApiCalls)
+                {
+                    _phaseApiCalls.Add(timing);
+                }
+            }
         };
         _runner.CompactionDetected += OnRunnerCompactionDetected;
         _runner.KnowledgeDistributed += OnRunnerKnowledgeDistributed;
@@ -568,7 +584,8 @@ public sealed class GoalCycleEngine
         int? attemptNumber,
         (DateTimeOffset StartedAt, Stopwatch Watch) timing,
         TokenUsage usage,
-        string summary)
+        string summary,
+        double toolMilliseconds = 0)
     {
         timing.Watch.Stop();
         var normalized = usage.Normalized();
@@ -583,15 +600,30 @@ public sealed class GoalCycleEngine
             Summary = summary,
             // このフェーズの役割へ渡した共有ナレッジ分類を添付して消費する
             KnowledgeCategories = new List<string>(_phaseKnowledgeCategories),
+            // このフェーズ中の API 呼び出し計測を添付して消費する（Issue #42）
+            ApiCalls = ConsumePhaseApiCalls(),
+            ToolMilliseconds = toolMilliseconds,
             InputTokens = normalized.InputTokens,
             OutputTokens = normalized.OutputTokens,
             TotalTokens = normalized.TotalTokens,
             CachedReadTokens = normalized.CachedReadTokens,
             CacheWriteTokens = normalized.CacheWriteTokens,
         };
+        record.LlmWaitMilliseconds = record.ApiCalls.Sum(c => c.DurationMilliseconds);
         phases.Add(record);
         _phaseKnowledgeCategories.Clear();
         SafeInvoke(() => PhaseRecorded?.Invoke(new PhaseRecordedInfo(_activeCycleNumber, record)));
+    }
+
+    /// <summary>積み上がった API 呼び出し計測を取り出して空にする（フェーズ記録への添付用）。</summary>
+    private List<ApiCallTiming> ConsumePhaseApiCalls()
+    {
+        lock (_phaseApiCalls)
+        {
+            var calls = new List<ApiCallTiming>(_phaseApiCalls);
+            _phaseApiCalls.Clear();
+            return calls;
+        }
     }
 
     /// <summary>方向確認フェーズの要約（軌道上／逸脱の重大度と理由）。</summary>
@@ -686,6 +718,7 @@ public sealed class GoalCycleEngine
         _activeAttemptsUsage = TokenUsage.Zero;
         var phases = new List<PhaseRecord>();
         _activePhases = phases;
+        ConsumePhaseApiCalls();
 
         // 1. 現状把握
         var assessingTiming = BeginPhaseTiming();
@@ -841,7 +874,8 @@ public sealed class GoalCycleEngine
             {
                 RecordPhase(phases, CyclePhaseKind.Executing, "実行", "ワーカー", 1,
                     executingTiming, execution.Usage,
-                    $"ステップ {execution.Steps?.Count ?? 0} 件／{TruncateText(execution.Summary, 140)}");
+                    $"ステップ {execution.Steps?.Count ?? 0} 件／{TruncateText(execution.Summary, 140)}",
+                    execution.Steps?.Sum(step => step.DurationMilliseconds) ?? 0);
                 break;
             }
 
@@ -854,7 +888,8 @@ public sealed class GoalCycleEngine
             RecordPhase(phases, CyclePhaseKind.FeasibilityCheck, "ゴールの実現可能性確認", "ワーカー",
                 1, executingTiming, execution.Usage,
                 $"実現可能性の申告 {declarations.Count} 件: " +
-                string.Join(" / ", declarations.Select(d => $"「{TruncateText(d.Criterion, 60)}」")));
+                string.Join(" / ", declarations.Select(d => $"「{TruncateText(d.Criterion, 60)}」")),
+                execution.Steps?.Sum(step => step.DurationMilliseconds) ?? 0);
 
             var artifactBefore = goal.ExpectedArtifact;
             var skillBefore = goal.SkillName;

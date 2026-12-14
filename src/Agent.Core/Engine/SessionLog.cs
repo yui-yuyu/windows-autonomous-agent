@@ -7,6 +7,14 @@ namespace Agent.Core.Engine;
 /// <summary>セッションログの1レコード（HTTP 呼び出し単位）。ボディは JSON なら構造のまま埋め込む。</summary>
 internal sealed record SessionLogEntry(
     DateTimeOffset Timestamp,
+    // 計測（Issue #42）: 呼び出し開始時刻・LLM待ち時間・リクエスト本文の大きさと、
+    // 本文中の指示文／ツール定義／入力の文字数（文脈内訳の材料）
+    DateTimeOffset StartedAt,
+    double DurationMilliseconds,
+    long RequestChars,
+    long InstructionsChars,
+    long ToolsChars,
+    long InputChars,
     string Session,
     string Method,
     string Url,
@@ -101,6 +109,17 @@ internal sealed class SessionLog : IDisposable
     /// </summary>
     public int UsageResponseCount { get; private set; }
 
+    private readonly List<ApiCallTiming> _timings = new();
+
+    /// <summary>
+    /// このスコープ内で観測した API 呼び出しごとの計測記録（Issue #42）。
+    /// ランナーが実行後に取り出してイベント通知と計測ログ追記に使う。
+    /// </summary>
+    public IReadOnlyList<ApiCallTiming> Timings
+    {
+        get { lock (_gate) { return _timings.ToList(); } }
+    }
+
     /// <summary>現在実行中のセッション。無ければ null（ダミーランナー時など）。</summary>
     internal static SessionLog? Current => CurrentScope.Value;
 
@@ -123,11 +142,15 @@ internal sealed class SessionLog : IDisposable
             TotalUsage = TotalUsage.Add(entry.Usage.Normalized());
             UsageResponseCount++;
         }
-        ObserveCompaction(entry, rawRequestBody);
+        var isCompactionSummary = ObserveCompaction(entry, rawRequestBody);
+        RecordTiming(entry, isCompactionSummary);
         WriteLine(new
         {
             type = "http",
             timestamp = entry.Timestamp,
+            startedAt = entry.StartedAt,
+            durationMs = Math.Round(entry.DurationMilliseconds, 1),
+            requestChars = entry.RequestChars,
             session = entry.Session,
             role = _role,
             request = new
@@ -167,11 +190,12 @@ internal sealed class SessionLog : IDisposable
     /// ようにする）、取れない場合は記録用ボディを読みやすい形へ再シリアライズ
     /// して照合する。
     /// </summary>
-    private void ObserveCompaction(SessionLogEntry entry, string? rawRequestBody)
+    /// <summary>要約リクエストだった場合は true を返す（計測記録の分類に使う）。</summary>
+    private bool ObserveCompaction(SessionLogEntry entry, string? rawRequestBody)
     {
         if (CompactionMarker is not { Length: > 0 } marker)
         {
-            return;
+            return false;
         }
         var isSummaryRequest = rawRequestBody is not null
             ? rawRequestBody.Contains(marker, StringComparison.Ordinal)
@@ -186,11 +210,91 @@ internal sealed class SessionLog : IDisposable
                 CompactionDetected = true;
                 CompactionSummaryUsage = entry.Usage;
             }
-            return;
+            return true;
         }
         if (_compactionSummarySeen && PostCompactionInputTokens is null && entry.Usage is not null)
         {
             PostCompactionInputTokens = entry.Usage.InputTokens;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// API 呼び出し1回分の計測記録を作る（Issue #42）。文脈内訳は、リクエスト
+    /// 本文から測った指示文／ツール定義／入力の文字数と、計測スコープへ申告
+    /// された差し込み部品（状態スナップショット／目的／共有ナレッジ／
+    /// スキル本文）を組み合わせる。セッション履歴は「入力全体 − 今回の
+    /// プロンプト」で推定し、残差は「その他」として明示するため、内訳の
+    /// 合計はリクエスト本文の文字数と一致する（部品の文字数自体は概算）。
+    /// </summary>
+    private void RecordTiming(SessionLogEntry entry, bool isCompactionSummary)
+    {
+        try
+        {
+            var scope = TimingScope.Current;
+            var breakdown = new List<ContextPartSize>();
+            void Add(string label, long chars)
+            {
+                if (chars > 0)
+                {
+                    breakdown.Add(new ContextPartSize { Label = label, Chars = chars });
+                }
+            }
+            if (isCompactionSummary)
+            {
+                Add("文脈圧縮の要約依頼", entry.RequestChars);
+            }
+            else
+            {
+                var parts = scope?.PartsSnapshot()
+                            ?? (IReadOnlyDictionary<string, long>)new Dictionary<string, long>();
+                var promptChars = scope?.PromptChars ?? 0;
+                var instructionParts = scope?.InstructionPartsSnapshot()
+                    ?? (IReadOnlyDictionary<string, long>)new Dictionary<string, long>();
+                var instructionPartsTotal = instructionParts.Values.Sum();
+                Add(instructionParts.Count == 0 ? "指示文" : "指示文（スキル等を除く）",
+                    Math.Max(0, entry.InstructionsChars - instructionPartsTotal));
+                foreach (var (label, chars) in instructionParts.OrderByDescending(p => p.Value))
+                {
+                    Add(label, chars);
+                }
+                Add("ツール定義", entry.ToolsChars);
+                // セッション履歴 = 入力全体から今回のプロンプト分を引いた残り（推定）
+                Add("セッション履歴", Math.Max(0, entry.InputChars - promptChars));
+                long partsTotal = 0;
+                foreach (var (label, chars) in parts.OrderByDescending(p => p.Value))
+                {
+                    Add(label, chars);
+                    partsTotal += chars;
+                }
+                Add("今回のプロンプト（その他）", Math.Max(0, promptChars - partsTotal));
+                var accounted = breakdown.Sum(p => p.Chars);
+                Add("その他（JSON構造等）", Math.Max(0, entry.RequestChars - accounted));
+            }
+            var usage = entry.Usage?.Normalized();
+            var timing = new ApiCallTiming
+            {
+                Role = scope?.Role ?? _role,
+                Operation = scope?.Operation ?? SessionName,
+                StartedAt = entry.StartedAt,
+                DurationMilliseconds = entry.DurationMilliseconds,
+                InputTokens = usage?.InputTokens ?? 0,
+                OutputTokens = usage?.OutputTokens ?? 0,
+                CachedReadTokens = usage?.CachedReadTokens ?? 0,
+                CacheWriteTokens = usage?.CacheWriteTokens ?? 0,
+                RequestChars = entry.RequestChars,
+                ContextBreakdown = breakdown,
+                IsCompactionSummary = isCompactionSummary,
+                Error = entry.Error,
+            };
+            lock (_gate)
+            {
+                _timings.Add(timing);
+            }
+        }
+        catch
+        {
+            // 計測の失敗で呼び出し側を失敗させない
         }
     }
 

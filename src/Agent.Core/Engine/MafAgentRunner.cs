@@ -190,6 +190,9 @@ public sealed class MafAgentRunner : IAgentRunner
     /// <summary>API 呼び出しが1回終わるたびに、その呼び出しの使用量で発火する（ライブ更新用）。</summary>
     public event Action<TokenUsage>? ApiCallCompleted;
 
+    /// <summary>API 呼び出し1回分の計測が確定するたびに発火する（Issue #42）。</summary>
+    public event Action<ApiCallTiming>? ApiCallMeasured;
+
     /// <summary>継続セッションの呼び出し中に文脈圧縮が発動したときに発火する（圧縮の可視化用）。</summary>
     public event Action<CompactionDetectedInfo>? CompactionDetected;
 
@@ -254,6 +257,47 @@ public sealed class MafAgentRunner : IAgentRunner
         }
     }
 
+    /// <summary>
+    /// セッションログに溜まった計測記録を、イベント通知と計測ログ
+    /// （logs/timing-*.jsonl）へ流す（Issue #42）。失敗しても本体は止めない。
+    /// </summary>
+    private void EmitTimings(SessionLog log)
+    {
+        try
+        {
+            var timings = log.Timings;
+            if (timings.Count == 0)
+            {
+                return;
+            }
+            TimingLog.AppendAll(_settings.LogDirectory, timings);
+            foreach (var timing in timings)
+            {
+                try
+                {
+                    ApiCallMeasured?.Invoke(timing);
+                }
+                catch
+                {
+                    // 通知の失敗で実行を止めない
+                }
+            }
+        }
+        catch
+        {
+            // 計測の失敗で実行を止めない
+        }
+    }
+
+    /// <summary>今回ターンのプロンプト文字数を計測スコープへ申告する。</summary>
+    private static void DeclarePromptChars(string prompt)
+    {
+        if (TimingScope.Current is { } scope)
+        {
+            scope.PromptChars = prompt.Length;
+        }
+    }
+
     /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
     private void RaiseKnowledgeDistributed(KnowledgeDistributionInfo info)
     {
@@ -304,13 +348,16 @@ public sealed class MafAgentRunner : IAgentRunner
             role, distribution.CategoryTitles, unchanged, DateTimeOffset.Now));
         if (!unchanged)
         {
+            TimingScope.AddPart("共有ナレッジ", distribution.Section.Length);
             return distribution.Section;
         }
         var titles = distribution.CategoryTitles.Count == 0
             ? "（本文のある分類なし）"
             : string.Join("、", distribution.CategoryTitles);
-        return $"【共有ナレッジ】前回配布から変更なし（分類: {titles}）。" +
-               "文脈内の前回配布分を参照してください。";
+        var unchangedNote = $"【共有ナレッジ】前回配布から変更なし（分類: {titles}）。" +
+                            "文脈内の前回配布分を参照してください。";
+        TimingScope.AddPart("共有ナレッジ", unchangedNote.Length);
+        return unchangedNote;
     }
 
     /// <summary>プランナーの継続セッションに対応する配布キー（枠組み＋ゴールの版）。</summary>
@@ -478,7 +525,16 @@ public sealed class MafAgentRunner : IAgentRunner
         using var log = SessionLog.Begin(
             _settings.LogDirectory, sessionKind, name, _settings.ResolvedAzureDeploymentName);
         var session = await agent.CreateSessionAsync(cancellationToken);
-        var response = await agent.RunAsync(prompt, session, cancellationToken: cancellationToken);
+        DeclarePromptChars(prompt);
+        AgentResponse response;
+        try
+        {
+            response = await agent.RunAsync(prompt, session, cancellationToken: cancellationToken);
+        }
+        finally
+        {
+            EmitTimings(log);
+        }
         var usage = ResolveUsage(response.Usage, log);
         RaiseApiCallCompleted(usage);
         return (response.Text, usage);
@@ -715,8 +771,17 @@ public sealed class MafAgentRunner : IAgentRunner
                 _settings.LogDirectory, $"planner-{operationKind}", "Planner",
                 _settings.ResolvedAzureDeploymentName);
             log.CompactionMarker = PlannerCompactionMarker;
-            var response = await _plannerAgent!.RunAsync(
-                prompt, session, cancellationToken: cancellationToken);
+            DeclarePromptChars(prompt);
+            AgentResponse response;
+            try
+            {
+                response = await _plannerAgent!.RunAsync(
+                    prompt, session, cancellationToken: cancellationToken);
+            }
+            finally
+            {
+                EmitTimings(log);
+            }
             // 圧縮の要約呼び出しも含めたスコープ合計で確定する
             var usage = ResolveUsage(response.Usage, log, includeScopeTotal: true);
             RaiseApiCallCompleted(usage);
@@ -907,8 +972,17 @@ public sealed class MafAgentRunner : IAgentRunner
                 _settings.LogDirectory, logKind, "FrontDesk",
                 _settings.ResolvedAzureDeploymentName);
             log.CompactionMarker = FrontCompactionMarker;
-            var response = await agent.RunAsync(
-                prompt, session, cancellationToken: cancellationToken);
+            DeclarePromptChars(prompt);
+            AgentResponse response;
+            try
+            {
+                response = await agent.RunAsync(
+                    prompt, session, cancellationToken: cancellationToken);
+            }
+            finally
+            {
+                EmitTimings(log);
+            }
             // 圧縮の要約呼び出しも含めたスコープ合計で確定する
             var usage = ResolveUsage(response.Usage, log, includeScopeTotal: true);
             RaiseApiCallCompleted(usage);
@@ -938,18 +1012,24 @@ public sealed class MafAgentRunner : IAgentRunner
         ConversationContext conversation,
         CancellationToken cancellationToken)
     {
+        using var timingScope = TimingScope.Begin("窓口", "窓口チャット");
         // 窓口は指示役兼任のため、目次＋窓口向け分類の本文を配る
         // （継続セッションでは変更が無ければ短い注記になる）
-        string BuildPrompt(string knowledgeSection) => $"""
+        string BuildPrompt(string knowledgeSection)
+        {
+            var snapshot = FrontStatusSnapshot.Build(state, currentPhase, runState, loopError,
+                frameworksRoot: _settings.ResolvedFrameworksRoot);
+            TimingScope.AddPart("状態スナップショット", snapshot.Length);
+            return $"""
             【現在の状態】
-            {FrontStatusSnapshot.Build(state, currentPhase, runState, loopError,
-                frameworksRoot: _settings.ResolvedFrameworksRoot)}
+            {snapshot}
 
             {knowledgeSection}
 
             【上司役の発話】
             {userMessage}
             """;
+        }
         var prompt = BuildPrompt(KnowledgeSectionFor(
             KnowledgeRole.Front, $"front:{conversation.ConversationKey}",
             includeIndex: true));
@@ -982,6 +1062,7 @@ public sealed class MafAgentRunner : IAgentRunner
     public async Task<FrontDeskReply?> ComposeFrontReportAsync(
         FrontReportRequest request, CancellationToken cancellationToken)
     {
+        using var timingScope = TimingScope.Begin("窓口", "報告配達文生成");
         var kindNote = request.Kind switch
         {
             ReportDeliveryKind.Completed =>
@@ -1181,12 +1262,14 @@ public sealed class MafAgentRunner : IAgentRunner
                            .Split('\n').Select(l => $"  {l}"));
         }
         purpose += "\n" + FrameworkWorkspace.PromptLines(_settings.ResolvedFrameworksRoot, framework);
+        TimingScope.AddPart("目的", purpose.Length);
         return purpose;
     }
 
     public async Task<RoadmapCreationResult> CreateRoadmapAsync(
         GoalFramework framework, CancellationToken cancellationToken)
     {
+        using var timingScope = TimingScope.Begin("プランナー", "ロードマップ生成");
         var goal = framework.Goal;
         var body = $"""
             次の長期ゴールを、達成までのロードマップに分解してください。
@@ -1262,6 +1345,7 @@ public sealed class MafAgentRunner : IAgentRunner
     public async Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
         GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
     {
+        using var timingScope = TimingScope.Begin("プランナー", "ロードマップ評価");
         var roadmap = framework.Roadmap
             ?? throw new InvalidOperationException("ロードマップが無いため評価できません。");
         var goal = framework.Goal;
@@ -1335,6 +1419,7 @@ public sealed class MafAgentRunner : IAgentRunner
     public async Task<ProposalsResult> ProposeShortTermGoalsAsync(
         GoalFramework framework, CancellationToken cancellationToken)
     {
+        using var timingScope = TimingScope.Begin("プランナー", "提案");
         var backlog = framework.Backlog
             .Where(i => i.Status == BacklogItemStatus.Pending)
             .OrderBy(i => i.Priority)
@@ -1480,6 +1565,7 @@ public sealed class MafAgentRunner : IAgentRunner
     public async Task<TokenUsage> ReportCycleResultAsync(
         GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
     {
+        using var timingScope = TimingScope.Begin("プランナー", "結果報告");
         // サイクル結果をプランナーへ「報告」として投入し、文脈に蓄積させる。
         // 次の提案・評価はこの報告と、必要に応じて file_read で確認した成果物を踏まえて行われる。
         // 投入に失敗してもサイクルは止めない（状態プロンプト側で事実は次回も渡る）。
@@ -1517,6 +1603,7 @@ public sealed class MafAgentRunner : IAgentRunner
     public async Task<TokenUsage> ReportSupervisorInstructionAsync(
         GoalFramework framework, SupervisorInstruction instruction, CancellationToken cancellationToken)
     {
+        using var timingScope = TimingScope.Begin("プランナー", "上司指示の投入");
         // 上司役の指示をプランナーへ投入し、以後の提案・評価の文脈に蓄積させる
         // （サイクル結果報告と同じ流儀）。指示の正本は状態ストア側にあり、
         // 投入に失敗してもサイクルやチャットは止めない。
@@ -1555,6 +1642,7 @@ public sealed class MafAgentRunner : IAgentRunner
         GoalFramework framework, ShortTermGoal goal, string? feasibilityDirective,
         CancellationToken cancellationToken)
     {
+        using var timingScope = TimingScope.Begin("ワーカー", "実行");
         await _workerLock.WaitAsync(cancellationToken);
         try
         {
@@ -1622,6 +1710,7 @@ public sealed class MafAgentRunner : IAgentRunner
             _ => BuildWorkerNextGoalPrompt(
                 framework, goal, _workerToolNotes, knowledgeSection, feasibilityDirective),
         };
+        DeclarePromptChars(prompt);
         AgentResponse response;
         try
         {
@@ -1634,6 +1723,10 @@ public sealed class MafAgentRunner : IAgentRunner
             // 破棄して、次回は最後に保存できた状態から復元し直す（ファイルは残す）
             InvalidateWorkerSession();
             throw;
+        }
+        finally
+        {
+            EmitTimings(log);
         }
         // 圧縮の要約呼び出しも含めたスコープ合計で確定する
         var usage = ResolveUsage(response.Usage, log, includeScopeTotal: true);
@@ -2221,6 +2314,7 @@ public sealed class MafAgentRunner : IAgentRunner
         if (skill is not null)
         {
             var body = await SkillLoader.LoadBodyOnlyAsync(skill, cancellationToken);
+            TimingScope.AddInstructionPart("スキル本文", body.Length);
             instructions += $"""
 
                 ## 適用スキル: {skill.Name}
@@ -2241,6 +2335,7 @@ public sealed class MafAgentRunner : IAgentRunner
                 _settings.ResolvedSkillsRoot, toolId, cancellationToken);
             if (toolSkillBody is not null)
             {
+                TimingScope.AddInstructionPart("ツールスキル本文", toolSkillBody.Length);
                 instructions += $"""
 
                     ## ツールスキル: {toolId}
@@ -2264,6 +2359,7 @@ public sealed class MafAgentRunner : IAgentRunner
         IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken)
     {
+        using var timingScope = TimingScope.Begin("プランナー", "実現可能性判断");
         var skills = SkillLoader.Scan(_settings.ResolvedSkillsRoot);
         var body = $"""
             短期ゴールの実行冒頭に、実行担当から「与えられたツールではゴール自体を
@@ -2360,6 +2456,7 @@ public sealed class MafAgentRunner : IAgentRunner
         GoalFramework framework, ShortTermGoal goal, ExecutionResult result,
         CancellationToken cancellationToken)
     {
+        using var timingScope = TimingScope.Begin("検証者", "方向確認");
         var step = goal.RoadmapStepId is not null
             ? framework.Roadmap?.Steps.FirstOrDefault(st => st.Id == goal.RoadmapStepId)
             : null;
@@ -2440,6 +2537,7 @@ public sealed class MafAgentRunner : IAgentRunner
     public async Task<KnowledgeCurationResult> CurateKnowledgeAsync(
         CancellationToken cancellationToken)
     {
+        using var timingScope = TimingScope.Begin("整理役", "ナレッジ整理");
         var categories = _knowledge.ListCategories();
         var sections = new List<string>();
         foreach (var category in categories)

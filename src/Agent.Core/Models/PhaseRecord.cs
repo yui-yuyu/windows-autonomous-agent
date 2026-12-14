@@ -70,6 +70,23 @@ public sealed class PhaseRecord
     /// <summary>入力のうちキャッシュへ書かれたトークン。</summary>
     public long CacheWriteTokens { get; set; }
 
+    /// <summary>
+    /// このフェーズ中の API 呼び出しごとの計測（Issue #42）。LLM待ち時間・
+    /// トークン・リクエスト本文の大きさと文脈内訳を持つ。計測導入前に
+    /// 保存された旧 state.json の報告では空になる。
+    /// </summary>
+    public List<ApiCallTiming> ApiCalls { get; set; } = new();
+
+    /// <summary>このフェーズの LLM待ち時間の合計（ミリ秒。ApiCalls の所要時間の合計）。</summary>
+    public double LlmWaitMilliseconds { get; set; }
+
+    /// <summary>
+    /// このフェーズのツール実行時間の合計（ミリ秒）。ワーカーの実行フェーズでは
+    /// ステップトレース（AttemptStep）の所要時間の合計。それ以外のフェーズでは
+    /// ツール時間を個別に測っていないため 0 で、残りは「その他」として扱う。
+    /// </summary>
+    public double ToolMilliseconds { get; set; }
+
     /// <summary>トークン使用量を TokenUsage として取り出す（合算チェック用）。</summary>
     public TokenUsage Usage => new(
         InputTokens, OutputTokens, TotalTokens, CachedReadTokens, CacheWriteTokens);

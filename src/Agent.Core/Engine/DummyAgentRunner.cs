@@ -36,15 +36,71 @@ namespace Agent.Core.Engine;
 public sealed class DummyAgentRunner : IAgentRunner
 {
     private readonly KnowledgeStore? _knowledge;
+    private readonly string? _timingLogDirectory;
     private readonly Dictionary<KnowledgeRole, string> _knowledgeHashes = new();
     // ワーカー文脈の継続状態（Issue #29 の配線確認用）
     private string? _workerContextFrameworkId;
     private int _workerContextGoalVersion;
     private string? _workerContextGoalId;
 
-    public DummyAgentRunner(KnowledgeStore? knowledgeStore = null)
+    public DummyAgentRunner(
+        KnowledgeStore? knowledgeStore = null, string? timingLogDirectory = null)
     {
         _knowledge = knowledgeStore;
+        _timingLogDirectory = timingLogDirectory;
+    }
+
+    /// <summary>API 呼び出し計測の通知（Issue #42。ダミーは決定的な合成記録を出す）。</summary>
+    public event Action<ApiCallTiming>? ApiCallMeasured;
+
+    /// <summary>
+    /// 計測経路の配線確認用に、API 呼び出し1回分の合成計測記録を出す
+    /// （Issue #42）。ダミーはプロンプトを持たないため、文脈内訳は目的と
+    /// 共有ナレッジの文字数から組み立て、リクエスト本文の大きさは内訳の
+    /// 合計に一致させる。計測ログの追記も本物と同じ経路を通る。
+    /// </summary>
+    private void Measure(
+        string role, string operation, GoalFramework? framework = null,
+        long knowledgeChars = 0, long otherChars = 0)
+    {
+        try
+        {
+            var breakdown = new List<ContextPartSize>();
+            void Add(string label, long chars)
+            {
+                if (chars > 0)
+                {
+                    breakdown.Add(new ContextPartSize { Label = label, Chars = chars });
+                }
+            }
+            if (framework is not null)
+            {
+                Add("目的", string.Join("\n", framework.Purpose.ToPromptLines()).Length);
+                Add("今回のプロンプト（その他）",
+                    framework.Goal.Title.Length + framework.Goal.Description.Length);
+            }
+            Add("共有ナレッジ", knowledgeChars);
+            Add("今回のプロンプト（その他）", otherChars);
+            if (breakdown.Count == 0)
+            {
+                Add("今回のプロンプト（その他）", 1);
+            }
+            var timing = new ApiCallTiming
+            {
+                Role = role,
+                Operation = operation,
+                StartedAt = DateTimeOffset.Now,
+                DurationMilliseconds = 0,
+                RequestChars = breakdown.Sum(p => p.Chars),
+                ContextBreakdown = breakdown,
+            };
+            TimingLog.AppendAll(_timingLogDirectory, new[] { timing });
+            ApiCallMeasured?.Invoke(timing);
+        }
+        catch
+        {
+            // 計測の失敗で実行を止めない
+        }
     }
 
     /// <summary>役割へ共有ナレッジが配布されたときに発火する（可視化用）。</summary>
@@ -56,28 +112,30 @@ public sealed class DummyAgentRunner : IAgentRunner
     /// （ダミーはプロンプトを持たないため、配線と可視化の再現が目的）。
     /// 前回と同じ内容なら Unchanged として通知する。
     /// </summary>
-    private void DistributeKnowledge(KnowledgeRole role, bool includeIndex = false)
+    private long DistributeKnowledge(KnowledgeRole role, bool includeIndex = false)
     {
         if (_knowledge is null)
         {
-            return;
+            return 0;
         }
         try
         {
             var distribution = _knowledge.BuildDistribution(role, includeIndex);
             if (distribution.CategoryTitles.Count == 0 && !includeIndex)
             {
-                return;
+                return 0;
             }
             var unchanged = _knowledgeHashes.TryGetValue(role, out var previous)
                             && previous == distribution.ContentHash;
             _knowledgeHashes[role] = distribution.ContentHash;
             KnowledgeDistributed?.Invoke(new KnowledgeDistributionInfo(
                 role, distribution.CategoryTitles, unchanged, DateTimeOffset.Now));
+            return distribution.Section.Length;
         }
         catch
         {
             // 通知・読み込みの失敗で実行を止めない
+            return 0;
         }
     }
 
@@ -88,6 +146,7 @@ public sealed class DummyAgentRunner : IAgentRunner
     /// </summary>
     public Task<KnowledgeCurationResult> CurateKnowledgeAsync(CancellationToken cancellationToken)
     {
+        Measure("整理役", "ナレッジ整理");
         if (_knowledge is null)
         {
             return Task.FromResult(new KnowledgeCurationResult(
@@ -177,7 +236,8 @@ public sealed class DummyAgentRunner : IAgentRunner
     public Task<RoadmapCreationResult> CreateRoadmapAsync(
         GoalFramework framework, CancellationToken cancellationToken)
     {
-        DistributeKnowledge(KnowledgeRole.Planner);
+        Measure("プランナー", "ロードマップ生成", framework,
+            DistributeKnowledge(KnowledgeRole.Planner));
         var goal = framework.Goal;
         var roadmap = new Roadmap
         {
@@ -229,7 +289,8 @@ public sealed class DummyAgentRunner : IAgentRunner
     public Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
         GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
     {
-        DistributeKnowledge(KnowledgeRole.Planner);
+        Measure("プランナー", "ロードマップ評価", framework,
+            DistributeKnowledge(KnowledgeRole.Planner));
         var roadmap = framework.Roadmap;
         if (roadmap is null)
         {
@@ -292,7 +353,8 @@ public sealed class DummyAgentRunner : IAgentRunner
     public Task<ProposalsResult> ProposeShortTermGoalsAsync(
         GoalFramework framework, CancellationToken cancellationToken)
     {
-        DistributeKnowledge(KnowledgeRole.Planner);
+        Measure("プランナー", "提案", framework,
+            DistributeKnowledge(KnowledgeRole.Planner));
         var goalTitle = framework.Goal.Title;
         // ロードマップがある場合は、候補をステップへ位置順に紐づける
         // （エンジン側で完了済みステップへのリンクは現在のステップへ倒される）。
@@ -337,6 +399,7 @@ public sealed class DummyAgentRunner : IAgentRunner
     public Task<TokenUsage> ReportCycleResultAsync(
         GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
     {
+        Measure("プランナー", "結果報告", framework);
         // ダミーは継続文脈を持たないため、報告の投入は行わない（決定的な再現を保つ）
         return Task.FromResult(TokenUsage.Zero);
     }
@@ -387,7 +450,9 @@ public sealed class DummyAgentRunner : IAgentRunner
         GoalFramework framework, ShortTermGoal goal, string? feasibilityDirective,
         CancellationToken cancellationToken)
     {
-        DistributeKnowledge(KnowledgeRole.Worker);
+        Measure("ワーカー", "実行", framework,
+            DistributeKnowledge(KnowledgeRole.Worker),
+            goal.Title.Length + goal.ExpectedArtifact.Length);
         var contextLabel = TrackWorkerContext(framework, goal);
         // ゴールの実現可能性の申告の決定的再現（Issue #27、#30 で再定義）:
         // 実行冒頭に、タイトル／期待成果物へマーカー付きのゴールがあれば作業を
@@ -470,7 +535,8 @@ public sealed class DummyAgentRunner : IAgentRunner
         IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken)
     {
-        DistributeKnowledge(KnowledgeRole.Planner);
+        Measure("プランナー", "実現可能性判断", framework,
+            DistributeKnowledge(KnowledgeRole.Planner));
         var markerText = goal.Title + "／" + goal.ExpectedArtifact;
         if (markerText.Contains("（申告を退ける）")
             && !markerText.Contains("（ツールで実現不可能）")
@@ -502,7 +568,9 @@ public sealed class DummyAgentRunner : IAgentRunner
         CancellationToken cancellationToken)
     {
         // 検証者へ渡るのは環境系のみ（タグで絞られる）
-        DistributeKnowledge(KnowledgeRole.Verifier);
+        Measure("検証者", "方向確認", framework,
+            DistributeKnowledge(KnowledgeRole.Verifier),
+            result.Summary.Length);
         var markerText = goal.Title + "／" + goal.ExpectedArtifact;
         if (markerText.Contains("（重大な逸脱）"))
         {
@@ -545,6 +613,7 @@ public sealed class DummyAgentRunner : IAgentRunner
     public Task<FrontDeskReply?> ComposeFrontReportAsync(
         FrontReportRequest request, CancellationToken cancellationToken)
     {
+        Measure("窓口", "報告配達文生成", otherChars: request.MaterialText.Length);
         var opening = request.Kind switch
         {
             ReportDeliveryKind.Completed => "依頼の作業が終わりました。",
@@ -594,7 +663,9 @@ public sealed class DummyAgentRunner : IAgentRunner
         bool Allowed(string toolName) => conversation.Channel.IsToolAllowed(toolName);
         var text = userMessage.Trim();
         // 窓口は指示役兼任のため目次も配る
-        DistributeKnowledge(KnowledgeRole.Front, includeIndex: true);
+        Measure("窓口", "窓口チャット", state.ActiveFramework,
+            DistributeKnowledge(KnowledgeRole.Front, includeIndex: true),
+            userMessage.Length);
         var pending = state.ActiveFramework?.PendingAttentionReport;
 
         SupervisorResponseKind? action = null;
@@ -832,6 +903,8 @@ public sealed class DummyAgentRunner : IAgentRunner
     public Task<TokenUsage> ReportSupervisorInstructionAsync(
         GoalFramework framework, SupervisorInstruction instruction, CancellationToken cancellationToken)
     {
+        Measure("プランナー", "上司指示の投入", framework,
+            otherChars: instruction.Text.Length);
         // ダミーは継続文脈を持たないため、プランナーへの投入は行わない（状態には記録済み）
         return Task.FromResult(TokenUsage.Zero);
     }

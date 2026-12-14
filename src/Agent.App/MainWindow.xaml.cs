@@ -64,7 +64,7 @@ public partial class MainWindow : System.Windows.Window
         // Azure 設定が揃っていれば MAF 実装、無ければダミーにフォールバックする
         IAgentRunner runner = _settings.HasAzureConfiguration
             ? new MafAgentRunner(_settings, toolSetup: _toolSetup, knowledgeStore: _knowledge)
-            : new DummyAgentRunner(_knowledge);
+            : new DummyAgentRunner(_knowledge, _settings.LogDirectory);
         if (runner is MafAgentRunner mafRunner)
         {
             // プランナーの継続セッションの診断（復元失敗・単発フォールバック等）を画面にも出す
@@ -648,6 +648,35 @@ public partial class MainWindow : System.Windows.Window
                 {
                     lines.Add($"  渡したナレッジ: {string.Join("、", phase.KnowledgeCategories)}");
                 }
+                lines.AddRange(FormatPhaseTimingLines(phase, "  "));
+            }
+            // 計測サマリー（Issue #42）: このサイクルの時間の使い道と、
+            // 直近サイクル分の役割別平均・最大（LLM待ち）
+            var cycleCalls = report.Phases.SelectMany(p => p.ApiCalls).ToList();
+            if (cycleCalls.Count > 0)
+            {
+                lines.Add("");
+                lines.Add("■ 計測サマリー（時間の内訳）");
+                var llmWait = report.Phases.Sum(p => p.LlmWaitMilliseconds);
+                var toolTime = report.Phases.Sum(p => p.ToolMilliseconds);
+                var phaseTotal = report.Phases.Sum(p => p.DurationMilliseconds);
+                var other = Math.Max(0, phaseTotal - llmWait - toolTime);
+                lines.Add($"このサイクル: API呼び出し {cycleCalls.Count} 回／" +
+                          $"LLM待ち {FormatPhaseDuration(llmWait)}／" +
+                          $"ツール実行 {FormatPhaseDuration(toolTime)}／" +
+                          $"その他 {FormatPhaseDuration(other)}");
+                var recentCalls = (ActiveFw?.Reports ?? new List<CycleReport>())
+                    .OrderByDescending(r => r.CycleNumber).Take(10)
+                    .SelectMany(r => r.Phases).SelectMany(p => p.ApiCalls).ToList();
+                foreach (var summary in TimingSummary.AggregateByRole(recentCalls))
+                {
+                    lines.Add($"- {summary.Role}: 直近{Math.Min(10, ActiveFw?.Reports.Count ?? 0)}サイクルで " +
+                              $"{summary.CallCount} 回／LLM待ち 平均 {FormatPhaseDuration(summary.AverageDurationMilliseconds)}" +
+                              $"・最大 {FormatPhaseDuration(summary.MaxDurationMilliseconds)}／" +
+                              $"入力 平均 {summary.AverageInputTokens:N0} トークン／" +
+                              $"リクエスト 平均 {summary.AverageRequestChars:N0} 文字");
+                }
+                lines.Add("詳細な計測ログ: logs フォルダの timing-*.jsonl（1行1呼び出し）");
             }
         }
         if (report.SupervisorResponses.Count > 0)
@@ -1279,6 +1308,33 @@ public partial class MainWindow : System.Windows.Window
     }
 
     /// <summary>
+    /// フェーズの計測表示（Issue #42）: API呼び出し回数、LLM待ち／ツール実行／
+    /// その他の時間内訳と、最大リクエストの文脈内訳（何が入力を膨らませているか）。
+    /// 計測記録が無いフェーズ（旧 state.json 等）では空を返す。
+    /// </summary>
+    private static IEnumerable<string> FormatPhaseTimingLines(PhaseRecord phase, string indent)
+    {
+        if (phase.ApiCalls.Count == 0)
+        {
+            yield break;
+        }
+        var other = Math.Max(0,
+            phase.DurationMilliseconds - phase.LlmWaitMilliseconds - phase.ToolMilliseconds);
+        yield return $"{indent}計測: API呼び出し {phase.ApiCalls.Count} 回／" +
+                     $"LLM待ち {FormatPhaseDuration(phase.LlmWaitMilliseconds)}／" +
+                     $"ツール実行 {FormatPhaseDuration(phase.ToolMilliseconds)}／" +
+                     $"その他 {FormatPhaseDuration(other)}";
+        var largest = phase.ApiCalls.OrderByDescending(c => c.RequestChars).First();
+        if (largest.ContextBreakdown.Count > 0)
+        {
+            var parts = string.Join("、", largest.ContextBreakdown
+                .OrderByDescending(p => p.Chars)
+                .Select(p => $"{p.Label} {p.Chars:N0}字"));
+            yield return $"{indent}文脈内訳（最大リクエスト {largest.RequestChars:N0}字）: {parts}";
+        }
+    }
+
+    /// <summary>
     /// フェーズノード。見出しに所要時間とトークン（入力／出力）を含め、
     /// 詳細（Tag）に役割・開始時刻・キャッシュ内訳・要約を出す。
     /// </summary>
@@ -1303,6 +1359,7 @@ public partial class MainWindow : System.Windows.Window
         {
             lines.Add($"渡したナレッジ: {string.Join("、", phase.KnowledgeCategories)}");
         }
+        lines.AddRange(FormatPhaseTimingLines(phase, string.Empty));
         return new System.Windows.Controls.TreeViewItem
         {
             Header = $"フェーズ: {phase.Name}（{phase.Role}／{FormatPhaseDuration(phase.DurationMilliseconds)}" +

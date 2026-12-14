@@ -230,6 +230,18 @@ public interface IAgentRunner
     event Action<TokenUsage>? ApiCallCompleted;
 
     /// <summary>
+    /// API 呼び出し1回分の計測が確定するたびに発火する（実行時間の計測用。
+    /// Issue #42）。役割・フェーズ、LLM待ち時間、トークン、リクエスト本文の
+    /// 大きさと文脈内訳を持つ。エンジンがフェーズ記録へ添付する。
+    /// 計測を持たない実装では発火しなくてよい。
+    /// </summary>
+    event Action<ApiCallTiming>? ApiCallMeasured
+    {
+        add { }
+        remove { }
+    }
+
+    /// <summary>
     /// 継続セッションの呼び出し中に文脈圧縮（要約圧縮）が発動したときに発火する
     /// （圧縮の可視化用）。検出の仕組みを持たない実装では発火しなくてよい。
     /// </summary>

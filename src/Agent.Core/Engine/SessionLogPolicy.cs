@@ -1,4 +1,5 @@
 using System.ClientModel.Primitives;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Agent.Core.Models;
@@ -40,6 +41,8 @@ internal sealed class SessionLogPolicy : PipelinePolicy
         }
 
         var requestBody = ReadRequestBody(message);
+        var startedAt = DateTimeOffset.Now;
+        var stopwatch = Stopwatch.StartNew();
         Exception? error = null;
         try
         {
@@ -53,7 +56,8 @@ internal sealed class SessionLogPolicy : PipelinePolicy
         }
         finally
         {
-            TryAppend(session, message, requestBody, error);
+            stopwatch.Stop();
+            TryAppend(session, message, requestBody, error, startedAt, stopwatch.Elapsed);
         }
     }
 
@@ -68,6 +72,8 @@ internal sealed class SessionLogPolicy : PipelinePolicy
         }
 
         var requestBody = await ReadRequestBodyAsync(message).ConfigureAwait(false);
+        var startedAt = DateTimeOffset.Now;
+        var stopwatch = Stopwatch.StartNew();
         Exception? error = null;
         try
         {
@@ -85,12 +91,14 @@ internal sealed class SessionLogPolicy : PipelinePolicy
         }
         finally
         {
-            TryAppend(session, message, requestBody, error);
+            stopwatch.Stop();
+            TryAppend(session, message, requestBody, error, startedAt, stopwatch.Elapsed);
         }
     }
 
     private static void TryAppend(
-        SessionLog session, PipelineMessage message, string? requestBody, Exception? error)
+        SessionLog session, PipelineMessage message, string? requestBody, Exception? error,
+        DateTimeOffset startedAt, TimeSpan duration)
     {
         try
         {
@@ -99,9 +107,16 @@ internal sealed class SessionLogPolicy : PipelinePolicy
                 ? response.Content.ToString()
                 : null;
 
+            var (instructionsChars, toolsChars, inputChars) = MeasureRequestParts(requestBody);
             // 圧縮検出用に、切り詰め前の生リクエストボディも併せて渡す
             session.Append(new SessionLogEntry(
                 Timestamp: DateTimeOffset.Now,
+                StartedAt: startedAt,
+                DurationMilliseconds: duration.TotalMilliseconds,
+                RequestChars: requestBody?.Length ?? 0,
+                InstructionsChars: instructionsChars,
+                ToolsChars: toolsChars,
+                InputChars: inputChars,
                 Session: session.SessionName,
                 Method: message.Request.Method,
                 Url: message.Request.Uri?.ToString() ?? string.Empty,
@@ -193,6 +208,39 @@ internal sealed class SessionLogPolicy : PipelinePolicy
     }
 
     private static string Truncate(string text) => text[..MaxBodyChars] + "…(truncated)";
+
+    /// <summary>
+    /// リクエスト本文（Responses API 形式）から、指示文（instructions）／
+    /// ツール定義（tools）／入力（input）の文字数を測る（Issue #42 の文脈内訳）。
+    /// 本文全体を再シリアライズせず、該当プロパティの生 JSON の長さだけを見るため
+    /// 軽い。解釈できない本文では全て 0 を返す（計測はベストエフォート）。
+    /// </summary>
+    private static (long Instructions, long Tools, long Input) MeasureRequestParts(
+        string? requestBody)
+    {
+        if (string.IsNullOrEmpty(requestBody) || requestBody.Length > MaxParseChars)
+        {
+            return (0, 0, 0);
+        }
+        try
+        {
+            using var document = JsonDocument.Parse(requestBody);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return (0, 0, 0);
+            }
+            long LengthOf(string name) =>
+                root.TryGetProperty(name, out var value)
+                    ? value.GetRawText().Length
+                    : 0;
+            return (LengthOf("instructions"), LengthOf("tools"), LengthOf("input"));
+        }
+        catch (JsonException)
+        {
+            return (0, 0, 0);
+        }
+    }
 
     /// <summary>レスポンスボディの usage（Responses API 形式）を取り出す。無ければ null。</summary>
     private static TokenUsage? ExtractUsage(string? responseBody)

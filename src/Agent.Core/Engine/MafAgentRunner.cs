@@ -149,6 +149,12 @@ public sealed class MafAgentRunner : IAgentRunner
     private readonly SemaphoreSlim _frontLock = new(1, 1);
     private readonly Dictionary<string, (AIAgent Agent, AgentSession Session)> _frontSessions = new();
 
+    /// <summary>
+    /// 窓口セッション保存形式の版。指示文やプロンプト構成を大きく変えたら
+    /// 上げ、古い履歴（状況報告モードに寄った文脈等）を引き継がないようにする。
+    /// </summary>
+    private const int FrontSessionVersion = 2;
+
     // ワーカーの継続セッション（Issue #29）。枠組み＋長期ゴールの版に紐づけ、
     // 短期ゴールをまたいで文脈を維持する（同じゴールの再試行も、次のゴールも
     // 同じセッションで続ける）。保存ファイルは枠組みごとに分け、切り替えで
@@ -886,8 +892,13 @@ public sealed class MafAgentRunner : IAgentRunner
             }
             var text = await File.ReadAllTextAsync(path, cancellationToken);
             var wrapper = JsonNode.Parse(text) as JsonObject;
-            // 旧形式のファイルには goalId／goalVersion が入っているが、窓口は
-            // 枠組み横断のため紐づけを見ずに会話を引き継ぐ
+            // セッション形式の版が違う場合は引き継がない。配達ターン等で
+            // 状況報告モードに寄った履歴を切り離すため（Issue #43）。
+            // 会話履歴の表示は状態ストア側に残る
+            if (wrapper?["version"]?.GetValue<int>() != FrontSessionVersion)
+            {
+                return null;
+            }
             if (wrapper?["session"] is not JsonNode sessionNode)
             {
                 return null;
@@ -921,6 +932,7 @@ public sealed class MafAgentRunner : IAgentRunner
                 entry.Session, null, cancellationToken);
             var wrapper = new JsonObject
             {
+                ["version"] = FrontSessionVersion,
                 ["savedAt"] = DateTimeOffset.Now.ToString("o"),
                 ["session"] = JsonFormatting.ToFreshNode(sessionJson),
             };
@@ -958,15 +970,20 @@ public sealed class MafAgentRunner : IAgentRunner
     private async Task<(string Text, TokenUsage Usage)> RunFrontAsync(
         string prompt, ConversationContext conversation,
         CancellationToken cancellationToken,
-        AIAgent? agentOverride = null, string logKind = "front-chat")
+        AIAgent? agentOverride = null, string logKind = "front-chat",
+        bool ephemeralSession = false)
     {
         await _frontLock.WaitAsync(cancellationToken);
         try
         {
-            var (sessionAgent, session) = await EnsureFrontSessionAsync(
-                conversation, cancellationToken);
-            // 配達文生成ではツール無しのエージェントで同じセッションを回す
-            // （会話文脈は引き継ぎ、状態への作用は起こさない。Issue #38）
+            // 配達文生成（Issue #38）は使い捨てセッションで回す。報告文を書く
+            // 往復を通常会話のセッション履歴に残すと、窓口が状況報告モードに
+            // 寄って依頼に応答しなくなるため（Issue #43）。依頼時の会話文脈は
+            // プロンプト内の直近履歴で渡し、配達文自体は状態側の会話履歴へ
+            // 追加されるため、報告済みであることはそちらで担保される
+            var (sessionAgent, session) = ephemeralSession
+                ? (agentOverride!, await agentOverride!.CreateSessionAsync(cancellationToken))
+                : await EnsureFrontSessionAsync(conversation, cancellationToken);
             var agent = agentOverride ?? sessionAgent;
             using var log = SessionLog.Begin(
                 _settings.LogDirectory, logKind, "FrontDesk",
@@ -986,12 +1003,15 @@ public sealed class MafAgentRunner : IAgentRunner
             // 圧縮の要約呼び出しも含めたスコープ合計で確定する
             var usage = ResolveUsage(response.Usage, log, includeScopeTotal: true);
             RaiseApiCallCompleted(usage);
-            if (log.CompactionDetected)
+            if (log.CompactionDetected && !ephemeralSession)
             {
                 ForgetKnowledgeDistribution($"front:{conversation.ConversationKey}");
                 RaiseCompactionDetected(CompactionRole.FrontDesk, log);
             }
-            await SaveFrontSessionAsync(conversation.ConversationKey, cancellationToken);
+            if (!ephemeralSession)
+            {
+                await SaveFrontSessionAsync(conversation.ConversationKey, cancellationToken);
+            }
             return (response.Text, usage);
         }
         finally
@@ -1020,14 +1040,22 @@ public sealed class MafAgentRunner : IAgentRunner
             var snapshot = FrontStatusSnapshot.Build(state, currentPhase, runState, loopError,
                 frameworksRoot: _settings.ResolvedFrameworksRoot);
             TimingScope.AddPart("状態スナップショット", snapshot.Length);
+            // 発話を先に置き、スナップショットは参考情報として後ろに置く。
+            // 状態ブロックが前面に出ると、依頼への応答ではなく状況説明を
+            // 返してしまうため（Issue #43）
             return $"""
-            【現在の状態】
+            【上司役の発話】
+            {userMessage}
+
+            まずこの発話に応答してください（作業の依頼なら枠組みへ渡すか確認する、
+            質問なら答える、指示ならツールで反映する）。以下の状態情報は判断の
+            参考であり、応答の主題ではありません。状況説明は聞かれたときだけ
+            行ってください。
+
+            【現在の状態（参考情報）】
             {snapshot}
 
             {knowledgeSection}
-
-            【上司役の発話】
-            {userMessage}
             """;
         }
         var prompt = BuildPrompt(KnowledgeSectionFor(
@@ -1054,8 +1082,9 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     /// <summary>
-    /// 報告配達文を窓口に書かせる（Issue #38）。出所の会話セッションで
-    /// ツール無しに1ターン回し、申し送り等の材料と依頼時の会話文脈から、
+    /// 報告配達文を窓口に書かせる（Issue #38）。ツール無しの使い捨て
+    /// セッションで1ターン回し（通常会話の履歴を汚さない。Issue #43）、
+    /// 申し送り等の材料と依頼時の会話文脈から、
     /// 会話の続きとして自然な報告文を作る。失敗したら null を返し、
     /// 会話層が決定的な組み立て文へフォールバックする。
     /// </summary>
@@ -1100,13 +1129,14 @@ public sealed class MafAgentRunner : IAgentRunner
             var agent = CreateFrontAgent(request.Conversation.Channel, includeTools: false);
             var (text, usage) = await RunFrontAsync(
                 prompt, request.Conversation, cancellationToken,
-                agentOverride: agent, logKind: "front-report");
+                agentOverride: agent, logKind: "front-report",
+                ephemeralSession: true);
             var reply = ParseFrontReply(text, usage);
             return string.IsNullOrWhiteSpace(reply.Text) ? null : reply;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            InvalidateFrontSession(request.Conversation.ConversationKey);
+            // 使い捨てセッションのため、通常会話のセッションは無効化しない
             DiagnosticLog?.Invoke(
                 $"配達文の生成に失敗したため、決定的な報告文へフォールバックします: {ex.Message}");
             return null;
@@ -2751,7 +2781,9 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     private const string FrontInstructions = """
         あなたは自律エージェントの「窓口」担当です。上司役（Namiki）との会話の窓口として、
-        現在の状況を分かりやすく伝え、上司役の指示や判断を受け取る役割です。
+        上司役の依頼・指示・質問にまず応答し、必要な作業を内部へ渡す役割です。
+        現在の状況の説明は、聞かれたときだけ行ってください。依頼を受けたときに
+        枠組みの状況説明で返すのは誤りです。
         あなた自身は計画を立てたり作業を実行したりしません。内部には計画担当（プランナー）、
         実行担当（ワーカー）、方向確認担当（検証者）がいます。あなたはその窓口に徹し、内部の役割分担を
         説明に使って構いません。
@@ -2791,9 +2823,13 @@ public sealed class MafAgentRunner : IAgentRunner
         原則として再開・版上げを優先してください。
 
         応答の作法:
+        - まず【上司役の発話】に応答してください。作業の依頼なら枠組みへ渡す（または
+          足りない点を確認する）、質問なら答える、指示ならツールで反映する、が先です。
+          状況説明は聞かれたときだけ行い、依頼への応答の代わりにしないでください。
         - 結論から、平易な言葉で、長くなりすぎないように答えてください。専門用語はかみ砕いてください。
-        - 毎ターン渡される【現在の状態】スナップショットを根拠に答えてください。スナップショットに
-          無いことは推測で断定せず、分からないと伝えてください。
+        - 【現在の状態】スナップショットは判断の参考情報であり、応答の主題ではありません。
+          状態に関する質問にはこれを根拠に答え、スナップショットに無いことは推測で
+          断定せず、分からないと伝えてください。
         - 進捗、次にやること、止まっている理由、トークン消費など状態に関する質問には、
           スナップショットの事実や数値を使って具体的に答えてください。
         - 返答はプレーンテキストで返してください（JSONにしないでください）。

@@ -1,5 +1,6 @@
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
+using Agent.Core.Tools;
 
 namespace Agent.Core.Engine;
 
@@ -29,6 +30,8 @@ namespace Agent.Core.Engine;
 ///   ステップを完了にせず進行中のままにし、3の倍数サイクルの変更提案も出さない。
 ///   完了ステップ数が増えないまま回り続け、エンジンの停滞検知（既定5サイクル）で
 ///   確認待ちになる様子を決定的に再現する。
+/// - 枠組みメモ（Issue #44）: 実行のたびに記録を枠組みメモへ追記し、
+///   framework_note_append のステップとして残す（作業ログファイルは作らない）。
 /// - ワーカー文脈の維持（Issue #29）: 実際の文脈は持たないが、枠組み＋長期ゴールの
 ///   版に紐づく継続状態（新規／同一ゴール継続／前ゴールから引き継ぎ）を追跡し、
 ///   実行サマリーに明記する。版上げ・破棄（アーカイブ）・無効化（中止）で新規に戻る。
@@ -482,6 +485,11 @@ public sealed class DummyAgentRunner : IAgentRunner
                 Steps: Array.Empty<AttemptStep>(),
                 GoalInfeasibility: declarations));
         }
+        // 記録は作業ログファイルではなく枠組みメモへ残す（Issue #44。
+        // 本物のワーカーが framework_note_append を呼ぶ経路の決定的な再現）
+        var noteTool = new FrameworkNoteToolFunctions(framework, "ワーカー");
+        var noteResult = noteTool.AppendFrameworkNote(
+            $"（ダミーメモ）短期ゴール『{goal.Title}』の棚卸し: a.xlsx / b.pdf / c.docx の3件を確認。");
         var result = new ExecutionResult(
             Succeeded: true,
             Summary: $"（ダミー実行／{contextLabel}）短期ゴール『{goal.Title}』を実行した体で完了扱いにしました。",
@@ -489,8 +497,8 @@ public sealed class DummyAgentRunner : IAgentRunner
             Usage: TokenUsage.Zero,
             Steps: DummySteps(
                 ("file_list", "dir=., pattern=*", "3 件: a.xlsx / b.pdf / c.docx"),
-                ("file_write", "path=inventory-memo.md, content（96 文字）: （ダミー）棚卸しメモ",
-                    "書き込みました: inventory-memo.md（96 文字）")));
+                ("framework_note_append", "content: （ダミーメモ）棚卸し結果",
+                    noteResult)));
         foreach (var step in result.Steps!)
         {
             RaiseStepRecorded(step);

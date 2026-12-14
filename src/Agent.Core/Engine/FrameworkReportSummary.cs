@@ -20,9 +20,14 @@ public static class FrameworkReportSummary
         var report = framework.Reports.OrderBy(r => r.CycleNumber).LastOrDefault();
         if (report is null)
         {
-            return $"枠組み『{framework.Goal.Title}』にはまだサイクル報告がありません" +
+            var noReport = $"枠組み『{framework.Goal.Title}』にはまだサイクル報告がありません" +
                    $"（状態: {FrontStatusSnapshot.FrameworkStatusLabel(framework.Status)}、" +
                    $"完了サイクル {framework.CycleCount} 件）。";
+            var earlyNotes = FrameworkNotes.RecentLines(framework, 5);
+            return earlyNotes.Count == 0
+                ? noReport
+                : noReport + "\n- 枠組みメモ（直近）:\n"
+                  + string.Join("\n", earlyNotes.Select(l => $"  - {l}"));
         }
         return Build(framework, report);
     }
@@ -94,6 +99,13 @@ public static class FrameworkReportSummary
         if (report.InterventionNote is not null)
         {
             lines.Add($"- 上司の介入: {report.InterventionNote}");
+        }
+        // 枠組みメモの直近分（Issue #44）。作業中の記録を窓口が拾えるようにする
+        var noteLines = FrameworkNotes.RecentLines(framework, 5);
+        if (noteLines.Count > 0)
+        {
+            lines.Add("- 枠組みメモ（直近）:");
+            lines.AddRange(noteLines.Select(l => $"  - {l}"));
         }
         return string.Join("\n", lines);
     }

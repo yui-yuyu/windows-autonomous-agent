@@ -2277,6 +2277,15 @@ public sealed class GoalCycleEngine
         framework.ParentFrameworkId = parent.Id;
         framework.ParentWorkFolderName = parent.WorkFolderName;
         framework.ParentContextSummary = BuildParentContextSummary(parent);
+        // 枠組みメモは親の直近分を引き継ぐ（素材共通の派生で記録を活かす。Issue #44）
+        framework.Notes = parent.Notes.TakeLast(50)
+            .Select(n => new FrameworkNote
+            {
+                RecordedAt = n.RecordedAt,
+                Author = n.Author,
+                Text = n.Text,
+            })
+            .ToList();
         FrameworkWorkspace.EnsureFolderName(framework);
         var activate = _state.ActiveFramework is null;
         _state.Frameworks.Add(framework);
@@ -2326,6 +2335,11 @@ public sealed class GoalCycleEngine
         if (parent.Lessons.Count > 0)
         {
             lines.Add($"派生元の教訓（直近）: {string.Join("／", parent.Lessons.TakeLast(3))}");
+        }
+        var parentNotes = FrameworkNotes.RecentLines(parent, 5);
+        if (parentNotes.Count > 0)
+        {
+            lines.Add($"派生元の枠組みメモ（直近）: {string.Join("／", parentNotes)}");
         }
         return string.Join("\n", lines);
     }

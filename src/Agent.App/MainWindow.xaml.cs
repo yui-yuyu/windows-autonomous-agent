@@ -714,6 +714,17 @@ public partial class MainWindow : System.Windows.Window
             lines.Add("■ 文脈圧縮");
             lines.AddRange(cycleCompactions.Select(e => $"- {FormatCompactionLine(e)}"));
         }
+        // このサイクルの時間帯に追記された枠組みメモ（Issue #44）
+        var cycleNotes = (ActiveFw?.Notes ?? new List<FrameworkNote>())
+            .Where(n => n.RecordedAt >= report.StartedAt && n.RecordedAt <= report.FinishedAt)
+            .OrderBy(n => n.RecordedAt)
+            .ToList();
+        if (cycleNotes.Count > 0)
+        {
+            lines.Add("");
+            lines.Add("■ 枠組みメモ（このサイクルで追記）");
+            lines.AddRange(cycleNotes.Select(n => $"- {FrameworkNotes.FormatLine(n)}"));
+        }
         return string.Join(Environment.NewLine, lines);
     }
 
@@ -1017,6 +1028,12 @@ public partial class MainWindow : System.Windows.Window
             node.Items.Add(BuildCompactionsNode(framework.CompactionEvents));
         }
 
+        // 枠組みメモ（ワーカー／プランナーの記録）も直下にぶら下げる（Issue #44）
+        if (framework.Notes.Count > 0)
+        {
+            node.Items.Add(BuildFrameworkNotesNode(framework.Notes));
+        }
+
         // 報告を短期ゴールへ対応付ける（Id 一致が基本。旧データはタイトルでフォールバック）
         var attached = new HashSet<int>();
         foreach (var shortGoal in framework.ShortTermGoals)
@@ -1090,6 +1107,27 @@ public partial class MainWindow : System.Windows.Window
             {
                 Header = $"[{InterventionKindLabel(intervention.Kind)}] {intervention.Detail}",
                 Tag = $"{intervention.OccurredAt:yyyy/MM/dd HH:mm:ss}／種別: {intervention.Kind}\n{intervention.Detail}",
+            });
+        }
+        return node;
+    }
+
+    /// <summary>枠組みメモのノード。新しい順に、書き手と本文を並べる（Issue #44）。</summary>
+    private static System.Windows.Controls.TreeViewItem BuildFrameworkNotesNode(
+        IReadOnlyList<FrameworkNote> notes)
+    {
+        var node = new System.Windows.Controls.TreeViewItem
+        {
+            Header = $"枠組みメモ（{notes.Count} 件）",
+            Tag = "ワーカー／プランナーが framework_note_append で残した時系列の記録です。" +
+                  "作業ログファイルの代わりの置き場所で、プランナーの文脈と窓口の報告要約にも直近分が入ります。",
+        };
+        foreach (var note in notes.OrderByDescending(n => n.RecordedAt))
+        {
+            node.Items.Add(new System.Windows.Controls.TreeViewItem
+            {
+                Header = FrameworkNotes.FormatLine(note),
+                Tag = $"{note.RecordedAt:yyyy/MM/dd HH:mm:ss}／書き手: {note.Author}\n{note.Text}",
             });
         }
         return node;

@@ -155,8 +155,10 @@ public static class FrameworkWorkspace
     public static string PromptLines(string frameworksRoot, GoalFramework framework)
     {
         var own = FolderPath(frameworksRoot, framework);
-        var lines = $"- 専用の作業フォルダ: {own}（中間ファイル・作業ログ・成果物は" +
-                    "このフォルダ配下に置くこと。ファイルツールではこの絶対パスで" +
+        var lines = $"- 専用の作業フォルダ: {own}（中間ファイル・成果物は" +
+                    "このフォルダ配下に置くこと。記録目的の作業ログ・中間メモは" +
+                    "ファイルではなく framework_note_append で枠組みメモへ残すこと。" +
+                    "ファイルツールではこの絶対パスで" +
                     "指定する。入力文書の共有領域（作業ルート）は読み取りのみで、" +
                     "相対パスは作業ルート基準）";
         var parent = FolderPathForName(frameworksRoot, framework.ParentWorkFolderName);

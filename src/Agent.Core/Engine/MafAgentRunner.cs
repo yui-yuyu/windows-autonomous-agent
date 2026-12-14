@@ -66,6 +66,9 @@ namespace Agent.Core.Engine;
 /// ReportCycleResultAsync でプランナーへ報告として投入され、文脈に蓄積される。
 /// プランナーには作業ルートの読み取り専用ツール（file_list / file_read）を渡し、
 /// 過去の成果物の実物を見てから次の短期ゴールやロードマップの見直しを決めさせる。
+/// プランナーとワーカーには枠組みメモの追記ツール（framework_note_append）も渡し、
+/// 記録目的の作業ログ・中間メモはファイルではなく枠組みの状態へ残させる（Issue #44）。
+/// プランナーの文脈には直近メモを含め、窓口は報告要約経由で拾える。検証者には渡さない。
 /// セッションはシリアライズしてファイルへ保存し（AgentSettings.PlannerSessionFilePath）、
 /// 起動時に復元する。長期ゴールの差し替え・ゴール更新ではセッションを作り直す。
 /// 継続セッションが実行時エラーで使えない場合は、その回だけ従来の単発セッションへ
@@ -601,6 +604,7 @@ public sealed class MafAgentRunner : IAgentRunner
                 Tools = PlannerToolBuilder.Build(FrameworkWorkspace.CreateScopedFileTools(
                         _settings.ResolvedWorkRoot, _settings.ResolvedFrameworksRoot, framework))
                     .Concat(KnowledgeToolBuilder.Build(_knowledge, KnowledgeRole.Planner))
+                    .Concat(FrameworkNoteToolBuilder.Build(framework, "プランナー"))
                     .ToList(),
                 RawRepresentationFactory = CreateReasoningFactory(
                     _settings.ResolvedReasoningEffortPlanner),
@@ -1214,6 +1218,8 @@ public sealed class MafAgentRunner : IAgentRunner
             "file_write（テキスト書き出し）／file_replace_regex（正規表現置換）。" +
             "対象は共有領域（作業ルート、読み取りのみ）と枠組み専用フォルダ（読み書き）で、" +
             "バイナリ形式（Excel/PDF等）の中身は直接読めない",
+            "- 枠組みメモツール（常時）: framework_note_append（記録を枠組みの状態へ直接残す。" +
+            "作業ログ・中間メモはファイルではなくこちらへ書く）",
             "- スキルを指定しないゴール: ファイル基本ツールのみ（CLIツールは使えない）",
         };
         if (skills.Count == 0)
@@ -1295,6 +1301,20 @@ public sealed class MafAgentRunner : IAgentRunner
         return purpose;
     }
 
+    /// <summary>
+    /// 枠組みメモの直近分をプランナー文脈用の節にする（Issue #44）。
+    /// ワーカー／プランナーが残した記録を、次の判断材料として渡す。
+    /// メモが無ければ「（なし）」。
+    /// </summary>
+    private static string FrameworkNotesSection(GoalFramework framework)
+    {
+        var lines = FrameworkNotes.RecentLines(framework, 10);
+        return lines.Count == 0
+            ? "- 枠組みメモ（直近）: （なし）"
+            : "- 枠組みメモ（直近。作業中の記録。判断材料にすること）:\n"
+              + string.Join("\n", lines.Select(l => $"  - {l}"));
+    }
+
     public async Task<RoadmapCreationResult> CreateRoadmapAsync(
         GoalFramework framework, CancellationToken cancellationToken)
     {
@@ -1305,6 +1325,7 @@ public sealed class MafAgentRunner : IAgentRunner
             - 長期ゴール: 『{goal.Title}』（v{goal.Version}）
             - 長期ゴールの説明: {goal.Description}
             {PurposeSection(framework)}
+            {FrameworkNotesSection(framework)}
             - 作業ルート: {_settings.ResolvedWorkRoot}（入力文書の共有領域。読み取りのみ。中間ファイルと成果物は専用の作業フォルダへ置く）
             ロードマップのステップと完了条件は、目的（何のためにやるか・誰が使うか・
             何が分かれば成功か）に沿って定め、非ゴールに踏み込むステップは作らないでください。
@@ -1382,6 +1403,7 @@ public sealed class MafAgentRunner : IAgentRunner
             ロードマップの進捗を評価してください。
             - 長期ゴール: 『{goal.Title}』（v{goal.Version}）
             {PurposeSection(framework)}
+            {FrameworkNotesSection(framework)}
             - 長期ゴールの完了条件:
             {(goal.CompletionCriteria.Count == 0 ? "（未設定）" : string.Join("\n", goal.CompletionCriteria.Select(c => $"  - {c}")))}
             - ロードマップ（ステップと現在の状態）:
@@ -1491,12 +1513,14 @@ public sealed class MafAgentRunner : IAgentRunner
             {(backlog.Count == 0 ? "（なし）" : string.Join("\n", backlog))}
             - 教訓メモ:
             {(framework.Lessons.Count == 0 ? "（なし）" : string.Join("\n", framework.Lessons.Select(l => $"- {l}")))}
+            {FrameworkNotesSection(framework)}
             - 上司役からの指示（直近。提案ではこれを優先すること）:
             {supervisorInstructionsSection}
             - ワーカーに渡る道具（スキルとツール。ゴールはこの道具で実現できる形で立てること）:
             {skillCatalog}
 
-            長期ゴールに貢献する短期ゴール候補を2〜3件提案してください。
+            長期ゴールに貢献する短期ゴール候補を提案してください。候補は原則1件で、
+            代替案に意味がある場合だけ最大3件まで。単純な仕事では候補1件に絞ってください。
             目的は「現在のステップ（最も手前の未完了ステップ）」の完了であり、過去の短期ゴールの
             結果と成果物（必要なら file_read で実物を確認）を見て、ステップ完了までの残作業から
             逆算して候補を決めてください。
@@ -2316,6 +2340,10 @@ public sealed class MafAgentRunner : IAgentRunner
         var toolList = built.ToList();
         toolList.AddRange(KnowledgeToolBuilder.Build(
             _knowledge, KnowledgeRole.Worker, stepRecorder));
+        // 枠組みメモの追記ツールも常備装備として渡す（記録目的の作業ログ・
+        // 中間メモをファイル量産せず枠組みの状態へ残すため。Issue #44）
+        toolList.AddRange(FrameworkNoteToolBuilder.Build(
+            framework, "ワーカー", stepRecorder));
         tools = toolList;
         if (tools is not null)
         {
@@ -2652,7 +2680,9 @@ public sealed class MafAgentRunner : IAgentRunner
         受けて文脈に蓄積します。あなたは継続セッションで動作しており、過去の依頼・報告・自分の
         判断を覚えています。進捗の正本は状態ストア側にあり、あなたはその写しを見て判断します。
         使えるツールは作業ルートの読み取り専用ツール（file_list / file_read）と、
-        共有ナレッジの書き込みツール（knowledge_append / knowledge_update）です。
+        共有ナレッジの書き込みツール（knowledge_append / knowledge_update）と、
+        枠組みメモの追記ツール（framework_note_append）です。判断の経緯や次に効く
+        気付きは、枠組みメモへ短く残してください（依頼文の直近メモはその記録です）。
         過去の成果物（アウトプット）の実物確認が必要なときは、推測で決めず file_read で確認して
         から判断してください。作業ルートへの書き込みはできません（実行は作業担当の役割です）。
 
@@ -2665,6 +2695,11 @@ public sealed class MafAgentRunner : IAgentRunner
         分かる書き方にし、出どころは本文に書かないでください（更新履歴に記録されます）。
 
         判断の原則:
+        - 仕事の大きさに合わせて軽く回してください。実行時間は出力の量で決まるため、
+          単純な依頼（一覧の取得、短い確認、単発の調べもの等）を大きな仕事の形に
+          膨らませないでください。単純な仕事はロードマップ1ステップ・短期ゴール候補
+          1件・記述は簡潔に、で十分です。大きな仕事では従来どおり丁寧に分解して
+          ください。どの応答も、必要な情報だけを短く書いてください。
         - 長期ゴールには「目的」（何のためにやるか・背景・誰が使うか・何が分かれば成功か・
           非ゴール）が付いています。ロードマップと短期ゴールの「狙い」（rationale）・
           期待する成果物は、すべてこの目的から作ってください。目的に沿わない作業や、
@@ -2694,19 +2729,23 @@ public sealed class MafAgentRunner : IAgentRunner
         【依頼種別: ロードマップ生成】
         応答はJSONオブジェクトのみ:
         {"goalCompletionCriteria":["...", "..."],"steps":[{"title":"...","completionCriteria":["...", "..."]}]}
-        steps は3〜7件にしてください。各ステップは数件の短期ゴールで完了できる大きさにし、
-        title は成果物や状態の変化が分かる名前にしてください。完了条件は、各条件について
-        「対象（何を）／範囲・上限（どこまでか。必要な場合のみ）／確認方法（どの成果物・証拠で
-        確認するか）」が分かる形で具体的に書き、「確認する」「検討する」のような判定できない
-        条件は書かないでください。範囲や上限を後段の判定に委ねず、必要な場合は条件の側で
-        定めてください。確認方法は、実行担当に渡る道具（ファイル基本ツールと、スキルで
-        使えるCLIツール）で作れる証拠で書いてください。
+        steps は仕事の大きさに合わせてください。単純な依頼は1件で十分です。大きな仕事でも
+        7件を超えないでください。各ステップは数件の短期ゴールで完了できる大きさにし、
+        title は成果物や状態の変化が分かる名前にしてください。完了条件は1ステップあたり
+        1〜2件に絞り、各条件について「対象（何を）／確認方法（どの成果物・証拠で確認するか）」
+        が分かる形で簡潔に書いてください。「確認する」「検討する」のような判定できない
+        条件は書かないでください。確認方法は、実行担当に渡る道具（ファイル基本ツールと、
+        スキルで使えるCLIツール）で作れる証拠で書いてください。goalCompletionCriteria も
+        1〜2件に絞ってください。
 
         【依頼種別: 短期ゴール提案】
         応答はJSONオブジェクトのみ:
         {"proposals":[{"title":"...","rationale":"...","expectedArtifact":"...","budgetSteps":10,"skillName":null,"roadmapStepId":null}],"roadmapRevision":null,"longTermGoalChangeProposal":null,"proposedGoalTitle":null,"proposedGoalDescription":null}
-        候補は2〜3件。すべて「現在のステップ（最も手前の未完了ステップ）」を前進させるものにし、
-        roadmapStepId にそのステップの id を含めてください。
+        候補は原則1件で、代替案に意味がある場合だけ最大3件まで。単純な仕事では1件に
+        絞ってください。すべて「現在のステップ（最も手前の未完了ステップ）」を前進させる
+        ものにし、roadmapStepId にそのステップの id を含めてください。rationale と
+        expectedArtifact は各1〜2文で簡潔に書いてください。不要な項目
+        （roadmapRevision 等）は省略して構いません。
         合否の物差しとしての検証基準は作りません。完了の判断は実行担当の自己確認と
         あなたのステップ評価で行い、検証者は方向の逸脱だけを確認します。その代わり、
         rationale（狙い）と expectedArtifact（期待する成果物）は、ステップ評価で
@@ -2734,14 +2773,16 @@ public sealed class MafAgentRunner : IAgentRunner
         応答はJSONオブジェクトのみ:
         {"steps":[{"stepId":"...","status":"NotStarted|InProgress|Completed","rationale":"判定根拠"}],"goalAchieved":false,"notes":"全体の進捗メモ","revisionNote":null,"handover":"窓口への申し送り"}
         steps には、状態を変えるべきステップだけを含めてください。完了条件を証拠から確認できない
-        ステップを Completed にしないでください。推測で完了にしないでください。rationale には
-        どの証拠からそう判断したかを具体的に書いてください。goalAchieved は、全ステップが
+        ステップを Completed にしないでください。推測で完了にしないでください。rationale は
+        根拠の証拠を指す一言に留め、notes も短くしてください。不要な項目（revisionNote 等）は
+        省略して構いません。goalAchieved は、全ステップが
         Completed で、かつ長期ゴールの完了条件をすべて満たす場合にだけ true にしてください。
         ロードマップ自体の大幅な組み替えが必要と判断した場合は、revisionNote に理由と組み替え案を
         書いてください（自動では組み替えません）。それ以外の場合は null にしてください。
         handover は窓口への申し送りです。与えられた長期ゴールと目的に照らして、依頼者へ伝えるべき
         報告を書いてください。内容は、分かったこと・できたことの要点、成果物をファイルにまとめた
-        場合はそのパス、次にやることです。実行担当の作業概要は材料であり、そのまま写すのではなく、
+        場合はそのパス、次にやることです。必要な分だけを書き、定型の前置きや繰り返しは
+        付けないでください。実行担当の作業概要は材料であり、そのまま写すのではなく、
         目的に対して何が分かり何が残っているかをあなたの言葉でまとめてください。調査結果のような
         テキスト自体が成果の場合は、要点を省略せず本文として書いてください（切り詰められず全文が
         窓口へ渡ります）。達成したサイクルでは、この申し送りが依頼者への完了報告の本文になります。
@@ -2850,7 +2891,7 @@ public sealed class MafAgentRunner : IAgentRunner
           （読み取り専用）。状態の詳細が要る場面では、推測せずこれで確認すること。
         - list_goals: 登録簿の枠組み一覧（状態・進捗・確認待ちの有無）を見る（読み取り専用）。
         - get_framework_report: 枠組みの実施内容（直近報告: プランナーの窓口への
-          申し送り全文・成果物の所在・次にやること）を読む（読み取り専用）。作業結果や
+          申し送り全文・成果物の所在・次にやること・枠組みメモの直近分）を読む（読み取り専用）。作業結果や
           成果物について聞かれたら、推測せずこれで確認してから答えること。申し送りが
           依頼者向け報告の本文であり、get_status 側は短縮表示のため、詳しく答える
           場合はこちらで全文を読むこと。完了・確認待ち・エラー時の報告は、依頼を受けた
@@ -2987,6 +3028,8 @@ public sealed class MafAgentRunner : IAgentRunner
 
     private const string ProposeInstructions = """
         あなたは自律エージェントの計画担当です。長期ゴールに向けて、次に取り組むべき短期ゴールを提案します。
+        候補は原則1件で、代替案に意味がある場合だけ最大3件まで。単純な仕事では1件に
+        絞り、rationale と expectedArtifact は各1〜2文で簡潔に書いてください。
         応答はJSON配列のみを返してください。説明文やコードフェンスは付けないでください。
         形式: [{"title":"...","rationale":"...","expectedArtifact":"...","budgetSteps":10,"skillName":null,"roadmapStepId":null}]
         合否の物差しとしての検証基準は作りません。完了の判断は実行担当の自己確認と
@@ -3017,14 +3060,15 @@ public sealed class MafAgentRunner : IAgentRunner
         あなたは自律エージェントの計画担当です。長期ゴールを達成までのロードマップに分解します。
         応答はJSONオブジェクトのみを返してください。説明文やコードフェンスは付けないでください。
         形式: {"goalCompletionCriteria":["...", "..."],"steps":[{"title":"...","completionCriteria":["...", "..."]}]}
-        steps は3〜7件にしてください。多すぎる分解は進捗を細切れにするため避けてください。
-        各ステップは、数件の短期ゴールで完了できる大きさにし、title は成果物や状態の変化が分かる名前にしてください。
-        completionCriteria（各ステップの完了条件と goalCompletionCriteria: 長期ゴールの完了条件）は、
-        各条件について「対象（何を）／範囲・上限（どこまでか。必要な場合のみ）／確認方法（どの成果物・
-        証拠で確認するか）」が分かる形で書いてください。確認方法が成果物や記録（ファイルの有無・内容、
-        件数、ログなど）から確認できない条件は書かないでください。「確認する」「検討する」のような、
-        完了したかどうか判定できない条件も書かないでください。範囲や上限を後段の判定に委ねず、
-        必要な場合は条件の側で定めてください。
+        steps は仕事の大きさに合わせてください。単純な依頼（一覧の取得、短い確認等）は
+        1件で十分です。大きな仕事でも7件を超えないでください。多すぎる分解は進捗を
+        細切れにするため避けてください。各ステップは、数件の短期ゴールで完了できる大きさにし、
+        title は成果物や状態の変化が分かる名前にしてください。
+        completionCriteria（各ステップの完了条件と goalCompletionCriteria: 長期ゴールの完了条件）は
+        1ステップあたり1〜2件に絞り、各条件について「対象（何を）／確認方法（どの成果物・
+        証拠で確認するか）」が分かる形で簡潔に書いてください。確認方法が成果物や記録（ファイルの
+        有無・内容、件数、ログなど）から確認できない条件は書かないでください。「確認する」
+        「検討する」のような、完了したかどうか判定できない条件も書かないでください。
         仕組みの前提: 「伝える」「通知する」「送信する」「会話へ投稿する」こと自体は報告配達の
         仕組みが担い、実行担当にその手段はありません。「伝える」系のゴールでは、伝える内容
         （申し送りテキストや成果物ファイル）が用意できていることを完了条件にしてください。
@@ -3037,13 +3081,15 @@ public sealed class MafAgentRunner : IAgentRunner
         形式: {"steps":[{"stepId":"...","status":"NotStarted|InProgress|Completed","rationale":"判定根拠"}],"goalAchieved":false,"notes":"全体の進捗メモ","revisionNote":null,"handover":"窓口への申し送り"}
         steps には、状態を変えるべきステップだけを含めてください（変えないステップは省略可）。
         完了条件を証拠から確認できないステップを Completed にしないでください。推測で完了にしないでください。
-        rationale には、どの証拠からそう判断したかを具体的に書いてください。
+        rationale は根拠の証拠を指す一言に留め、notes も短くしてください。不要な項目
+        （revisionNote 等）は省略して構いません。
         goalAchieved は、全ステップが Completed で、かつ長期ゴールの完了条件をすべて満たす場合にだけ
         true にしてください。
         ロードマップ自体の組み替え（ステップの追加・削除・順序変更）が必要と判断した場合は、
         revisionNote に理由と組み替え案を書いてください。それ以外の場合は null にしてください。
         handover は窓口への申し送りです。長期ゴールと目的に照らして、依頼者へ伝えるべき報告
-        （分かったこと・できたことの要点、成果物ファイルのパス、次にやること）を書いてください。
+        （分かったこと・できたことの要点、成果物ファイルのパス、次にやること）を、必要な分だけ
+        書いてください。定型の前置きや繰り返しは付けないでください。
         実行担当の作業概要は材料であり、そのまま写さないでください。テキスト自体が成果の場合は
         要点を省略せず本文として書いてください（切り詰められず全文が窓口へ渡ります）。
         「伝える」系のゴールでは、伝える内容が申し送りとして用意できた時点でステップ完了・
@@ -3064,11 +3110,14 @@ public sealed class MafAgentRunner : IAgentRunner
         完了の判断について: 合否の物差しとしての検証基準はありません。作業が終わったら、
         完了前に自分の作業を目的と狙いに照らして自己確認し、品質の確認と修正も作業の中で
         済ませてください。後段の検証者は方向の逸脱だけを確認し、品質の合否は判定しません。
-        メモの規律について: 中間メモは新規ファイルを量産せず、専用の作業フォルダの作業ログ
-        （worklog.md）への追記に寄せてください。証拠は成果物そのもので足りる場合は、
-        証拠用のメモを別に作らないでください。棚卸し結果など後続の作業で再利用する
-        情報は、作業ログに残してください。あなたの文脈は短期ゴールをまたいで維持される
-        ため、ゴールごとに現状把握メモを作り直す必要はありません。
+        メモの規律について: 記録目的の作業ログや中間メモは、ファイルを作らず
+        framework_note_append で枠組みメモへ直接残してください。棚卸し結果など後続の
+        作業で再利用する情報や、判断の経緯は枠組みメモに短く書いてください。成果物
+        そのものは従来どおりファイルに書き出してください（メモは成果物の代わりでは
+        ありません）。証拠は成果物そのもので足りる場合は、証拠用のメモを作らないで
+        ください。記録が不要な単純な作業では、メモを書かなくて構いません。あなたの
+        文脈は短期ゴールをまたいで維持されるため、ゴールごとに現状把握メモを
+        作り直す必要はありません。
         ゴールの実現可能性について: 作業を始める前に、期待する成果物が「与えられたツールで
         実現できるか」を確認してください。どう工夫しても道具では実現できない場合は、作業を
         始めずに次の形式で申告だけを返してください。

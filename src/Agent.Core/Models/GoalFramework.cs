@@ -247,6 +247,14 @@ public sealed class GoalFramework
     public List<string> Lessons { get; set; } = new();
 
     /// <summary>
+    /// 枠組みメモ（Issue #44）。ワーカー／プランナーが framework_note_append で
+    /// 直接追記する時系列の記録で、作業ログファイルの代わりの置き場所。
+    /// 上限つき（FrameworkNotes.MaxNotes）。再開ではそのまま引き継がれ、
+    /// 派生では親の直近分が引き継がれる。旧 state.json では空。
+    /// </summary>
+    public List<FrameworkNote> Notes { get; set; } = new();
+
+    /// <summary>
     /// 上司役の自由文の指示（窓口チャット経由で記録）。この枠組みのプランナーが
     /// 提案時に参照する。
     /// </summary>

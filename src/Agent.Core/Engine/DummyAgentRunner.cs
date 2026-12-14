@@ -827,27 +827,67 @@ public sealed class DummyAgentRunner : IAgentRunner
 
             if (toolResult is not null)
             {
-                // 応答を適用した直後は確認待ちが解けているため、サマリー側の確認待ち表示は落とす
-                var summary = BuildDummyFrontReply(
-                    state, currentPhase, runState, loopError,
-                    action is not null ? null : pending, null, null);
-                return new FrontDeskReply($"（ダミー窓口）{toolResult}\n{summary}", TokenUsage.Zero);
+                return new FrontDeskReply($"（ダミー窓口）{toolResult}", TokenUsage.Zero);
             }
             return new FrontDeskReply(
-                BuildDummyFrontReply(state, currentPhase, runState, loopError, pending, null, null),
+                BuildDummyFrontReply(state, currentPhase, runState, loopError,
+                    pending, null, null, text),
                 TokenUsage.Zero);
         }
 
         var reply = BuildDummyFrontReply(
-            state, currentPhase, runState, loopError, pending, action, instruction);
+            state, currentPhase, runState, loopError, pending, action, instruction, text);
         return new FrontDeskReply(reply, TokenUsage.Zero, action, note, instruction);
     }
 
-    /// <summary>ダミー窓口の定型応答文を組み立てる（現況サマリー＋解釈結果の宣言）。</summary>
+    /// <summary>
+    /// 挨拶・呼びかけだけの発話か（Issue #43。本物の窓口と同じく、挨拶には
+    /// 状況報告ではなく挨拶を返す）。短い発話に限る。
+    /// </summary>
+    private static bool IsDummyGreeting(string text)
+    {
+        if (text.Length > 12)
+        {
+            return false;
+        }
+        string[] greetings =
+        {
+            "もしもし", "こんにちは", "こんばんは", "おはよう", "やあ", "どうも",
+            "お疲れ", "おつかれ", "聞こえる", "聞こえますか", "hello", "hi",
+        };
+        return greetings.Any(g => text.Contains(g, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>状況・進捗を聞く発話か。状況サマリーはこの場合だけ返す（Issue #43）。</summary>
+    private static bool IsDummyStatusQuery(string text)
+    {
+        string[] keywords =
+        {
+            "状況", "進捗", "状態", "どうなって", "何してる", "なにしてる",
+            "稼働", "トークン", "確認待ち",
+        };
+        return keywords.Any(text.Contains);
+    }
+
+    /// <summary>
+    /// ダミー窓口の定型応答文を組み立てる。挨拶には挨拶を返し、現況サマリーは
+    /// 状況を聞かれたときだけ返す（Issue #43。本物の窓口の作法に合わせる）。
+    /// </summary>
     private static string BuildDummyFrontReply(
         AgentState state, CyclePhase phase, EngineRunState runState, string? loopError,
-        CycleReport? pending, SupervisorResponseKind? action, string? instruction)
+        CycleReport? pending, SupervisorResponseKind? action, string? instruction,
+        string userText)
     {
+        if (action is null && instruction is null && IsDummyGreeting(userText))
+        {
+            return "（ダミー窓口）もしもし、聞こえています。" +
+                   "作業の依頼や、状況の確認をどうぞ。";
+        }
+        if (action is null && instruction is null && !IsDummyStatusQuery(userText))
+        {
+            return "（ダミー窓口）承知しました。" +
+                   "「状況」で現況、「ゴール追加: タイトル」で登録、「ゴール一覧」で一覧が見られます。";
+        }
         var lines = new List<string>();
         if (action is { } applied)
         {

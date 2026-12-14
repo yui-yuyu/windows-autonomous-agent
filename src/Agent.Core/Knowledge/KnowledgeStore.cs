@@ -263,9 +263,12 @@ public sealed class KnowledgeStore
     /// 役割へ渡す共有ナレッジを組み立てる。タグの合う分類のうち本文が空でないものだけを
     /// 含め、1分類が上限を超えたら切り詰めて注記する。includeIndex が true の場合は
     /// 目次（全分類のタイトル・要約・配布タグ）も先頭に含める（指示役＝窓口用）。
+    /// indexOnly が true の場合は目次だけを渡し、本文は knowledge_read で引く形にする
+    /// （窓口の毎ターンの文脈を軽くし、応答を引っ張らないため。Issue #43）。
     /// 更新履歴の内容は決して含めない。
     /// </summary>
-    public KnowledgeDistribution BuildDistribution(KnowledgeRole role, bool includeIndex = false)
+    public KnowledgeDistribution BuildDistribution(
+        KnowledgeRole role, bool includeIndex = false, bool indexOnly = false)
     {
         lock (_lock)
         {
@@ -274,14 +277,23 @@ public sealed class KnowledgeStore
             var sections = new List<string>();
             var titles = new List<string>();
 
-            if (includeIndex)
+            if (includeIndex || indexOnly)
             {
-                sections.Add(BuildIndexSection(categories));
+                sections.Add(BuildIndexSection(categories, indexOnly));
             }
             foreach (var category in categories)
             {
                 if (!category.Roles.Contains(role))
                 {
+                    continue;
+                }
+                if (indexOnly)
+                {
+                    // 本文は配らず、配布対象の分類名だけを記録する
+                    if (ParseCategoryFile(category.FilePath).Body.Trim().Length > 0)
+                    {
+                        titles.Add(category.Title);
+                    }
                     continue;
                 }
                 var body = ParseCategoryFile(category.FilePath).Body.Trim();
@@ -299,27 +311,33 @@ public sealed class KnowledgeStore
                 titles.Add(category.Title);
             }
 
-            if (titles.Count == 0 && !includeIndex)
+            if (titles.Count == 0 && !includeIndex && !indexOnly)
             {
                 return new KnowledgeDistribution(string.Empty, titles, HashOf(string.Empty));
             }
-            var section = "\n" +
-            "以下は役割横断で共有されるナレッジです（分類ごとに配布）。判断の前提として使ってください。" +
-            "現在の状態や証拠と食い違う場合は現在の事実を優先し、必要ならナレッジ更新ツールで直してください。\n" +
-            string.Join("\n\n", sections);
+            var section = indexOnly
+                ? "\n【共有ナレッジ目次】\n" + string.Join("\n\n", sections)
+                : "\n" +
+                  "以下は役割横断で共有されるナレッジです（分類ごとに配布）。判断の前提として使ってください。" +
+                  "現在の状態や証拠と食い違う場合は現在の事実を優先し、必要ならナレッジ更新ツールで直してください。\n" +
+                  string.Join("\n\n", sections);
             return new KnowledgeDistribution(section, titles, HashOf(section));
         }
     }
 
     /// <summary>目次をプロンプト用の節にする（指示役が全体を把握するための一覧）。</summary>
-    private static string BuildIndexSection(IReadOnlyList<KnowledgeCategoryInfo> categories)
+    private static string BuildIndexSection(
+        IReadOnlyList<KnowledgeCategoryInfo> categories, bool indexOnly = false)
     {
         var lines = categories.Select(c =>
         $"- {c.Title}（{c.Id}）: {c.Summary}" +
         $"［配布先: {(c.Roles.Count == 0 ? "なし" : string.Join("/", c.Roles.Select(KnowledgeRoles.Label)))}］" +
         $"更新 {c.UpdatedAt:yyyy/MM/dd}／{c.CharCount} 文字");
-        return "（指示役として全体を把握するための一覧。本文は下の配布分のみ）\n" +
-        string.Join("\n", lines);
+        var note = indexOnly
+            ? "（指示役として全体を把握するための一覧。本文は配布されません。" +
+              "内容が必要なときは knowledge_read で分類名を指定して読んでください）"
+            : "（指示役として全体を把握するための一覧。本文は下の配布分のみ）";
+        return note + "\n" + string.Join("\n", lines);
     }
 
     /// <summary>

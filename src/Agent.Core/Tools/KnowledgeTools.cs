@@ -77,10 +77,11 @@ public sealed class KnowledgeToolFunctions
                 Core, result => result);
     }
 
-    [Description("共有ナレッジの分類の本文を読む（整理役用）。")]
+    [Description("共有ナレッジの分類の本文を読む。目次だけが渡されている場合に、内容が必要な分類を指定して読む。")]
     public string ReadKnowledge(
         [Description("分類の表示名または Id")] string category)
     {
+        NotifyToolCalled("knowledge_read");
         var body = _store.ReadCategoryBody(category);
         if (body is null)
         {
@@ -117,19 +118,25 @@ public static class KnowledgeToolBuilder
 {
     /// <summary>
     /// 通常の役割（窓口・プランナー・ワーカー）へ渡す追記・更新ツールを組み立てる。
+    /// includeRead が true の場合は読み取りも渡す（窓口用。本文は毎ターン配布せず
+    /// 目次だけを渡し、必要なときに引く形のため。Issue #43）。
     /// </summary>
     public static IList<AITool> Build(
         KnowledgeStore store, KnowledgeRole writer, StepRecorder? recorder = null,
-        Action<string>? onToolCalled = null)
+        Action<string>? onToolCalled = null, bool includeRead = false)
     {
         var host = new KnowledgeToolFunctions(store, writer, recorder, onToolCalled);
-        return new List<AITool>
+        var tools = new List<AITool>();
+        if (includeRead)
         {
-            Create(host, nameof(KnowledgeToolFunctions.AppendKnowledge), "knowledge_append",
-                "共有ナレッジの分類へ内容を追記する（環境の事実・教訓・人間関係の情報など）。"),
-            Create(host, nameof(KnowledgeToolFunctions.UpdateKnowledge), "knowledge_update",
-                "共有ナレッジの分類の本文を置き換える（訂正・統合・失効用。変更前後は更新履歴に残る）。"),
-        };
+            tools.Add(Create(host, nameof(KnowledgeToolFunctions.ReadKnowledge), "knowledge_read",
+                "共有ナレッジの分類の本文を読む（目次で当たりを付け、必要な分類だけ読む）。"));
+        }
+        tools.Add(Create(host, nameof(KnowledgeToolFunctions.AppendKnowledge), "knowledge_append",
+            "共有ナレッジの分類へ内容を追記する（環境の事実・教訓・人間関係の情報など）。"));
+        tools.Add(Create(host, nameof(KnowledgeToolFunctions.UpdateKnowledge), "knowledge_update",
+            "共有ナレッジの分類の本文を置き換える（訂正・統合・失効用。変更前後は更新履歴に残る）。"));
+        return tools;
     }
 
     /// <summary>

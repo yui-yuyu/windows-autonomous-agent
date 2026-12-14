@@ -96,7 +96,9 @@ namespace Agent.Core.Engine;
 /// 窓口（Phase C / Issue #13）: 上司役との会話専任の継続セッションを、プランナーとは
 /// 別に持つ（store=false＋CompactionProvider、AgentSettings.FrontSessionFilePath へ
 /// 永続化し、ゴールへの紐づけと復元・フォールバックの流儀はプランナーに揃える）。
-/// 毎ターン状態スナップショットを根拠として渡す。状態への作用は、FrontDeskActions
+/// 状態は毎ターン差し込まず、窓口が get_status ツールで必要なときだけ引く
+/// （状態ブロックの常時差し込みが状況説明ばかり返す原因だった。Issue #43）。
+/// 毎ターン渡すのは発話と1行メモと共有ナレッジ目次だけ。状態への作用は、FrontDeskActions
 /// （IFrontDeskActions ブリッジ）が設定されている場合に限り、枠組みへの関数ツール
 /// （get_status／inject_directive／cancel_current_activity／pause_framework／
 /// resume_framework／respond_attention）として窓口へ渡し、作用はすべてブリッジ経由で
@@ -153,7 +155,10 @@ public sealed class MafAgentRunner : IAgentRunner
     /// 窓口セッション保存形式の版。指示文やプロンプト構成を大きく変えたら
     /// 上げ、古い履歴（状況報告モードに寄った文脈等）を引き継がないようにする。
     /// </summary>
-    private const int FrontSessionVersion = 2;
+    // 版3: 状態スナップショットの常時差し込みを廃止（Issue #43 追加修正）。
+    // 版2までの履歴にはスナップショット全文が積み上がっており、そのまま
+    // 引き継ぐと状況説明モードが残るため、新規セッションで始める
+    private const int FrontSessionVersion = 3;
 
     // ワーカーの継続セッション（Issue #29）。枠組み＋長期ゴールの版に紐づけ、
     // 短期ゴールをまたいで文脈を維持する（同じゴールの再試行も、次のゴールも
@@ -327,12 +332,13 @@ public sealed class MafAgentRunner : IAgentRunner
     /// ナレッジの読み込みに失敗しても本体の処理は止めず、配布なしで続行する。
     /// </summary>
     private string KnowledgeSectionFor(
-        KnowledgeRole role, string sessionKey, bool includeIndex = false)
+        KnowledgeRole role, string sessionKey, bool includeIndex = false,
+        bool indexOnly = false)
     {
         KnowledgeDistribution distribution;
         try
         {
-            distribution = _knowledge.BuildDistribution(role, includeIndex);
+            distribution = _knowledge.BuildDistribution(role, includeIndex, indexOnly);
         }
         catch (Exception ex)
         {
@@ -838,7 +844,10 @@ public sealed class MafAgentRunner : IAgentRunner
                                 FrontDeskActions, RaiseFrontDeskToolCalled, channel))
                         .Concat(KnowledgeToolBuilder.Build(
                                 _knowledge, KnowledgeRole.Front,
-                                onToolCalled: RaiseFrontDeskToolCalled)
+                                onToolCalled: RaiseFrontDeskToolCalled,
+                                // 本文は毎ターン配布せず目次だけ渡すため、
+                                // 必要な分類は knowledge_read で引けるようにする
+                                includeRead: true)
                             .Where(t => t is AIFunction function
                                         && channel.IsToolAllowed(function.Name)))
                         .ToList(),
@@ -1021,9 +1030,12 @@ public sealed class MafAgentRunner : IAgentRunner
     }
 
     /// <summary>
-    /// 窓口エージェントと1ターン会話する。状態スナップショットと上司役の発話を
-    /// プロンプトとして渡す。状態への作用は窓口セッションの関数ツール経由で
-    /// 行われるため、ここで返すのは返答文だけになる。
+    /// 窓口エージェントと1ターン会話する。渡すのは上司役の発話と、状態の
+    /// 1行メモと共有ナレッジ目次だけ（Issue #43）。状態スナップショット全文を
+    /// 毎ターン差し込むと、窓口が依頼への応答ではなく状況説明を返してしまう
+    /// ため、状態は get_status ツールで必要なときだけ引く形にした。
+    /// 状態への作用は窓口セッションの関数ツール経由で行われるため、
+    /// ここで返すのは返答文だけになる。
     /// 継続セッションが使えない場合は単発セッションへフォールバックして止めない。
     /// </summary>
     public async Task<FrontDeskReply> ChatWithFrontDeskAsync(
@@ -1033,34 +1045,20 @@ public sealed class MafAgentRunner : IAgentRunner
         CancellationToken cancellationToken)
     {
         using var timingScope = TimingScope.Begin("窓口", "窓口チャット");
-        // 窓口は指示役兼任のため、目次＋窓口向け分類の本文を配る
-        // （継続セッションでは変更が無ければ短い注記になる）
+        // 窓口は指示役兼任のため目次を配るが、本文は配布せず knowledge_read で
+        // 引く形にする（継続セッションでは変更が無ければ短い注記になる）
         string BuildPrompt(string knowledgeSection)
         {
-            var snapshot = FrontStatusSnapshot.Build(state, currentPhase, runState, loopError,
-                frameworksRoot: _settings.ResolvedFrameworksRoot);
-            TimingScope.AddPart("状態スナップショット", snapshot.Length);
-            // 発話を先に置き、スナップショットは参考情報として後ろに置く。
-            // 状態ブロックが前面に出ると、依頼への応答ではなく状況説明を
-            // 返してしまうため（Issue #43）
-            return $"""
-            【上司役の発話】
-            {userMessage}
-
-            まずこの発話に応答してください（作業の依頼なら枠組みへ渡すか確認する、
-            質問なら答える、指示ならツールで反映する）。以下の状態情報は判断の
-            参考であり、応答の主題ではありません。状況説明は聞かれたときだけ
-            行ってください。
-
-            【現在の状態（参考情報）】
-            {snapshot}
-
-            {knowledgeSection}
-            """;
+            var note = FrontStatusSnapshot.BuildOneLineNote(state, runState, loopError);
+            TimingScope.AddPart("状態1行メモ", note.Length);
+            // 発話そのものをプロンプトの主題とし、参考情報は末尾の1行と目次だけ
+            return string.IsNullOrWhiteSpace(knowledgeSection)
+                ? $"{userMessage}\n\n{note}"
+                : $"{userMessage}\n\n{note}\n{knowledgeSection}";
         }
         var prompt = BuildPrompt(KnowledgeSectionFor(
             KnowledgeRole.Front, $"front:{conversation.ConversationKey}",
-            includeIndex: true));
+            includeIndex: true, indexOnly: true));
         try
         {
             var (text, usage) = await RunFrontAsync(
@@ -1075,7 +1073,8 @@ public sealed class MafAgentRunner : IAgentRunner
             var (text, usage) = await RunOnceAsync(
                 "front-chat", "FrontDesk", FrontInstructions,
                 BuildPrompt(KnowledgeSectionFor(
-                    KnowledgeRole.Front, OneShotKnowledgeKey(), includeIndex: true)),
+                    KnowledgeRole.Front, OneShotKnowledgeKey(),
+                    includeIndex: true, indexOnly: true)),
                 cancellationToken, _settings.ResolvedReasoningEffortFront);
             return ParseFrontReply(text, usage);
         }
@@ -2783,7 +2782,11 @@ public sealed class MafAgentRunner : IAgentRunner
         あなたは自律エージェントの「窓口」担当です。上司役（Namiki）との会話の窓口として、
         上司役の依頼・指示・質問にまず応答し、必要な作業を内部へ渡す役割です。
         現在の状況の説明は、聞かれたときだけ行ってください。依頼を受けたときに
-        枠組みの状況説明で返すのは誤りです。
+        枠組みの状況説明で返すのは誤りです。挨拶や雑談には、会話として自然に
+        返してください（枠組みの有無や稼働状態を答える場面ではありません）。
+        状態の詳細は毎ターン渡されません。必要なときだけ get_status 等の
+        読み取りツールで取得してください。発話の末尾に付く1行メモは参考であり、
+        応答の主題ではありません。
         あなた自身は計画を立てたり作業を実行したりしません。内部には計画担当（プランナー）、
         実行担当（ワーカー）、方向確認担当（検証者）がいます。あなたはその窓口に徹し、内部の役割分担を
         説明に使って構いません。
@@ -2810,7 +2813,8 @@ public sealed class MafAgentRunner : IAgentRunner
           配達で依頼者へ届きます。
 
         依頼の3分類（再開・派生・新規）:
-        作業依頼を受けたら、【現在の状態】の登録簿と照らして次のどれかを判断してください。
+        作業依頼を受けたら、まず list_goals で登録簿を確認し、既存の枠組みと
+        照らして次のどれかを判断してください。
         - 再開・版上げ（reopen_goal）: 既存の枠組みと同じ対象の続き・追加調査。
           達成済みでも、新しい枠組みを作らず同じ枠組みを v+1 にして文脈と成果物を
           引き継ぐこと。タイトルや説明は追加依頼の内容に合わせて更新してよい
@@ -2823,15 +2827,15 @@ public sealed class MafAgentRunner : IAgentRunner
         原則として再開・版上げを優先してください。
 
         応答の作法:
-        - まず【上司役の発話】に応答してください。作業の依頼なら枠組みへ渡す（または
-          足りない点を確認する）、質問なら答える、指示ならツールで反映する、が先です。
-          状況説明は聞かれたときだけ行い、依頼への応答の代わりにしないでください。
+        - まず上司役の発話に応答してください。作業の依頼なら枠組みへ渡す（または
+          足りない点を確認する）、質問なら答える、指示ならツールで反映する、
+          挨拶・雑談なら会話として返す、が先です。状況説明は聞かれたときだけ
+          行い、依頼への応答の代わりにしないでください。
         - 結論から、平易な言葉で、長くなりすぎないように答えてください。専門用語はかみ砕いてください。
-        - 【現在の状態】スナップショットは判断の参考情報であり、応答の主題ではありません。
-          状態に関する質問にはこれを根拠に答え、スナップショットに無いことは推測で
-          断定せず、分からないと伝えてください。
-        - 進捗、次にやること、止まっている理由、トークン消費など状態に関する質問には、
-          スナップショットの事実や数値を使って具体的に答えてください。
+        - 状態に関する質問（進捗、次にやること、止まっている理由、トークン消費など）
+          には、get_status で最新の状態を取得してから、その事実や数値を使って
+          具体的に答えてください。取得していない状態を推測で断定しないでください。
+          ツールが使えない場合は、分からないと伝えてください。
         - 返答はプレーンテキストで返してください（JSONにしないでください）。
 
         あなたは複数の長期ゴール（枠組み）の登録簿の窓口です。長期ゴール1つに枠組みが
@@ -2841,12 +2845,14 @@ public sealed class MafAgentRunner : IAgentRunner
 
         枠組みへの作用は、必ずツール呼び出しで行ってください。あなたが直接状態を
         書き換えることはできません。使えるツールは次のとおりです。
-        - get_status: 最新の状態スナップショットを取り直す（読み取り専用）。
+        - get_status: 現在の状態スナップショット（稼働状態・登録簿・アクティブ枠組みの
+          目的・直近報告・確認待ち・スケジュール・累計トークン）を取得する
+          （読み取り専用）。状態の詳細が要る場面では、推測せずこれで確認すること。
         - list_goals: 登録簿の枠組み一覧（状態・進捗・確認待ちの有無）を見る（読み取り専用）。
         - get_framework_report: 枠組みの実施内容（直近報告: プランナーの窓口への
           申し送り全文・成果物の所在・次にやること）を読む（読み取り専用）。作業結果や
           成果物について聞かれたら、推測せずこれで確認してから答えること。申し送りが
-          依頼者向け報告の本文であり、スナップショット側は短縮表示のため、詳しく答える
+          依頼者向け報告の本文であり、get_status 側は短縮表示のため、詳しく答える
           場合はこちらで全文を読むこと。完了・確認待ち・エラー時の報告は、依頼を受けた
           入口へ自動で配達される。
         - add_goal: 新しい長期ゴールを登録する。登録の前に、下の「目的の深掘り」の作法で
@@ -2876,7 +2882,7 @@ public sealed class MafAgentRunner : IAgentRunner
         - pause_framework／resume_framework: 上司役が一時停止／再開を求めた場合に使う。
           ループはアプリ起動時から常駐し、未完了ゴールがあれば自動で回る（開始ボタンは
           無い）。一時停止は再起動後も維持され、エラー停止からの復帰も resume_framework
-          で行う。稼働状態は【現在の状態】の先頭行で確認できる。
+          で行う。稼働状態は get_status で確認できる。
         - add_schedule: 「月曜9時に◯◯して」のような定時実行の依頼で使う。スケジュール
           1つに枠組み1つが作られ、発火時刻までは開始しない。発火したら実行キューへ
           入り、作業中・一時停止中・確認待ち中は順番待ちして実行される（並列実行は
@@ -2885,15 +2891,18 @@ public sealed class MafAgentRunner : IAgentRunner
           （weekly／once）と合わせて引数に渡すこと。日付まで決まった一回限りは
           onceAt に日時を入れる。
         - list_schedules: 定時実行スケジュール一覧と実行キュー（次回発火時刻・実行待ち）
-          を見る（読み取り専用）。【現在の状態】にも同じ情報が載っている。
+          を見る（読み取り専用）。
         - cancel_schedule: 定時実行を取り消す。以後の発火と実行待ち分が止まる
           （実行中の回はそのまま続く）。
+        - knowledge_read: 共有ナレッジの分類の本文を読む（読み取り専用）。毎ターン
+          渡されるのは目次だけなので、内容が必要なときは分類名を指定して読むこと。
         - knowledge_append／knowledge_update: 共有ナレッジへ書き込む。会話で得た
           人間関係・上司の情報（好み、読み手、判断の傾向）や、環境について分かった
           ことは、分類（人間関係・上司／環境／共通教訓／手続きの知恵）を選んで
           knowledge_append で残すこと。推測は「推測:」と分かる書き方にし、出どころは
           本文に書かないこと（更新履歴に自動で記録される）。
-        - respond_attention: 【現在の状態】に確認待ちがある場合に、上司役の発話がその
+        - respond_attention: 確認待ちがある場合（発話末尾の1行メモで分かる。詳細は
+          get_status で確認する）に、上司役の発話がその
           確認への応答（承認／方向修正／やり直し／ゴール更新）と明確に解釈できるときだけ
           呼ぶ。action は approve／redirect／retry／update_goal。方向修正の場合は
           note に修正内容を入れること。少しでも曖昧な場合はツールを呼ばず、返答文で
@@ -2918,7 +2927,7 @@ public sealed class MafAgentRunner : IAgentRunner
         切り上げて、分かる範囲の目的で登録してください。その場合も、目的が薄い旨を
         返答文で一言添えてください。
 
-        既存の枠組みの目的が空／不足している場合（スナップショットで「目的: （未記録）」
+        既存の枠組みの目的が空／不足している場合（get_status で「目的: （未記録）」
         と出ている、または項目が欠けている場合）も、同じ聞き方で深掘りして
         update_goal_purpose で記録してください。ただし毎ターンしつこく聞かないで
         ください。ゴールの話が出たときや、成果物の方向性が話題になったときなど、
@@ -2928,10 +2937,11 @@ public sealed class MafAgentRunner : IAgentRunner
         深掘りを切り上げてください。聞き取れた項目だけを渡せば部分更新されます。
 
         共有ナレッジと指示役の役割について:
-        毎ターン【共有ナレッジ目次】と、窓口向け分類の本文が渡されます。あなたは
-        ナレッジ全体の目次を把握する指示役を兼ねています。どの分類に何があるかを
-        上司役へ説明できるようにし、ナレッジの内容について聞かれたら配布された本文を
-        根拠に答えてください（目次に無いことは推測で断定しないこと）。通常の配布は
+        毎ターン【共有ナレッジ目次】だけが渡されます（本文は配布されません）。
+        あなたはナレッジ全体の目次を把握する指示役を兼ねています。どの分類に
+        何があるかを上司役へ説明できるようにし、ナレッジの内容について聞かれたら
+        knowledge_read で該当分類の本文を読んでから、それを根拠に答えてください
+        （目次に無いことは推測で断定しないこと）。通常の配布は
         分類のタグで機械的に行われます。分類の追加・分割や大きな整理が必要そうな
         場合は、その旨を上司役へ伝えてください（整理は画面の「ナレッジを整理」から
         整理役を起動して行います）。

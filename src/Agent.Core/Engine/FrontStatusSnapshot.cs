@@ -5,7 +5,10 @@ namespace Agent.Core.Engine;
 
 /// <summary>
 /// 窓口へ渡す状態スナップショットを組み立てる共通部品。
-/// 窓口のプロンプト（毎ターンの文脈）と get_status／list_goals ツールの両方から使う。
+/// 全文は get_status／list_goals ツールから引く形とし、毎ターンのプロンプトには
+/// 差し込まない（状態ブロックが毎ターン渡ると、窓口が依頼への応答ではなく
+/// 状況説明を返してしまうため。Issue #43）。毎ターン渡すのは
+/// <see cref="BuildOneLineNote"/> の1行だけ。
 /// 窓口が現況の質問（進捗・次にやること・止まっている理由・トークン消費）に
 /// 根拠を持って答えられる材料をここへ集約する。正本は状態ストアであり、これはその写し。
 /// 枠組みの一般化により、登録簿全体の一覧と、アクティブな枠組みの詳細を載せる。
@@ -173,6 +176,44 @@ public static class FrontStatusSnapshot
                   $"（読 {state.TotalCachedReadTokens:N0}／書 {state.TotalCacheWriteTokens:N0}）" +
                   $" / 出力 {state.TotalOutputTokens:N0} / 合計 {state.TotalTokens:N0}");
         return string.Join("\n", lines);
+    }
+
+    /// <summary>
+    /// 毎ターンのプロンプトに添える1行メモ（Issue #43）。
+    /// アクティブ枠組みの有無と確認待ちの有無だけを伝え、詳細は
+    /// get_status で引く形にする。状況説明の材料を毎ターン渡さないための最小限。
+    /// </summary>
+    public static string BuildOneLineNote(
+        AgentState state, EngineRunState? runState = null, string? loopError = null)
+    {
+        var effectiveRunState = runState ?? DeriveRunState(state);
+        var framework = state.ActiveFramework;
+        var parts = new List<string>();
+        if (framework is null)
+        {
+            parts.Add("アクティブな枠組みなし");
+        }
+        else
+        {
+            parts.Add($"アクティブな枠組み『{framework.Goal.Title}』" +
+                      $"（{FrameworkStatusLabel(framework.Status)}）");
+            if (framework.PendingAttentionReport is not null)
+            {
+                parts.Add("確認待ちあり");
+            }
+        }
+        if (effectiveRunState is EngineRunState.Paused)
+        {
+            parts.Add("一時停止中");
+        }
+        else if (effectiveRunState is EngineRunState.Error)
+        {
+            parts.Add(string.IsNullOrWhiteSpace(loopError)
+                ? "エラー停止中"
+                : $"エラー停止中（{loopError}）");
+        }
+        return $"（参考: {string.Join("／", parts)}。" +
+               "状態の詳細が要るときは get_status で取得してください）";
     }
 
     /// <summary>常駐ループの稼働状態の日本語表示（画面の状態表示とも共用する）。</summary>

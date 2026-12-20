@@ -5,8 +5,10 @@ namespace Agent.Core.Settings;
 /// 接続まわりの値は「実環境変数 > .env ファイル > このクラスのプロパティ」の優先順位で解決する。
 /// なお .env はアプリ起動時にプロセス環境変数へも適用される（DotEnv.ApplyToProcessEnvironment、
 /// 実環境変数は上書きしない）ため、本クラスが環境変数経由で引く値とも矛盾しない。
-/// 対象の環境変数: AZURE_OPENAI_ENDPOINT / AZURE_OPENAI_DEPLOYMENT / AZURE_OPENAI_API_KEY /
-/// AZURE_OPENAI_API_VERSION / AZURE_OPENAI_HEADERS / AZURE_OPENAI_QUERY。
+/// 対象の環境変数: AGENT_MODEL_PROVIDER（azure / meta、既定 azure）/
+/// AZURE_OPENAI_ENDPOINT / AZURE_OPENAI_DEPLOYMENT / AZURE_OPENAI_API_KEY /
+/// AZURE_OPENAI_API_VERSION / AZURE_OPENAI_HEADERS / AZURE_OPENAI_QUERY /
+/// MODEL_API_KEY / META_MODEL_API_MODEL / META_MODEL_API_ENDPOINT。
 /// .env の探索順は DotEnv を参照。キー等の値をログに出してはいけない。
 /// </summary>
 public sealed class AgentSettings
@@ -37,6 +39,25 @@ public sealed class AgentSettings
 
     /// <summary>リクエストへ付与する追加クエリパラメータ（直接指定する場合のみ）。</summary>
     public Dictionary<string, string> AzureQueryParameters { get; set; } = new();
+
+    /// <summary>
+    /// モデル接続先プロバイダ（直接指定する場合のみ。"azure" / "meta"）。
+    /// 未指定なら Azure OpenAI（従来動作）。通常は環境変数／.env の
+    /// AGENT_MODEL_PROVIDER で切り替える。
+    /// </summary>
+    public string? Provider { get; set; }
+
+    /// <summary>
+    /// Meta Model API のエンドポイント（直接指定する場合のみ）。
+    /// 既定は公式の https://api.meta.ai/v1。ゲートウェイ経由等で変える場合だけ上書きする。
+    /// </summary>
+    public string MetaEndpoint { get; set; } = "https://api.meta.ai/v1";
+
+    /// <summary>
+    /// Meta Model API のモデル名（直接指定する場合のみ）。既定は muse-ember-1.1。
+    /// muse-spark-1.3 / muse-wonder-1.0 等へ差し替えられる。全役割で共通の1モデル。
+    /// </summary>
+    public string MetaModel { get; set; } = "muse-ember-1.1";
 
     /// <summary>
     /// 実際に使うエンドポイント。環境変数／.env があればそちらを優先する。
@@ -84,6 +105,56 @@ public sealed class AgentSettings
         }
     }
 
+    /// <summary>
+    /// 実際に使うプロバイダ。環境変数／.env の AGENT_MODEL_PROVIDER があればそちらを優先する。
+    /// "azure" / "azure-openai" で Azure OpenAI、"meta" / "meta-model-api" で Meta Model API。
+    /// 未指定は Azure OpenAI（既存環境の動作を変えない）。解釈できない値は
+    /// 黙って倒さず、設定ミスとして例外で知らせる。
+    /// </summary>
+    public ModelProvider ResolvedModelProvider
+    {
+        get
+        {
+            var value = GetConfiguredValue("AGENT_MODEL_PROVIDER") ?? Provider;
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return ModelProvider.AzureOpenAi;
+            }
+            return value.Trim().ToLowerInvariant().Replace("-", "").Replace("_", "").Replace(" ", "") switch
+            {
+                "azure" or "azureopenai" => ModelProvider.AzureOpenAi,
+                "meta" or "metamodelapi" or "modelapi" => ModelProvider.MetaModelApi,
+                _ => throw new InvalidOperationException(
+                    $"AGENT_MODEL_PROVIDER の値 '{value}' を解釈できません。" +
+                    "\"azure\"（Azure OpenAI）か \"meta\"（Meta Model API）を指定してください。"),
+            };
+        }
+    }
+
+    /// <summary>実際に使う Meta Model API エンドポイント。環境変数／.env があればそちらを優先する。</summary>
+    public string ResolvedMetaEndpoint =>
+        GetConfiguredValue("META_MODEL_API_ENDPOINT") ?? MetaEndpoint;
+
+    /// <summary>実際に使う Meta Model API のモデル名。環境変数／.env があればそちらを優先する。</summary>
+    public string ResolvedMetaModel =>
+        GetConfiguredValue("META_MODEL_API_MODEL") ?? MetaModel;
+
+    /// <summary>
+    /// Meta Model API の API キー。環境変数／.env の MODEL_API_KEY からのみ読む
+    /// （設定プロパティやリポジトリへ平文で置かせないため、直接指定の口は作らない）。
+    /// </summary>
+    public string? ResolvedMetaApiKey => GetConfiguredValue("MODEL_API_KEY");
+
+    /// <summary>
+    /// 実際に使うモデル名（Azure はデプロイ名、Meta はモデル名）。
+    /// セッションログの表示や Responses リクエストのモデル指定に使う。
+    /// </summary>
+    public string ResolvedModelName => ResolvedModelProvider switch
+    {
+        ModelProvider.MetaModelApi => ResolvedMetaModel,
+        _ => ResolvedAzureDeploymentName,
+    };
+
     /// <summary>実環境変数 > .env の順で値を引く（どちらも無ければ null）。</summary>
     private static string? GetConfiguredValue(string name)
     {
@@ -124,6 +195,79 @@ public sealed class AgentSettings
         && !ResolvedAzureEndpoint.Contains('<')
         && Uri.TryCreate(ResolvedAzureEndpoint, UriKind.Absolute, out _)
         && !string.IsNullOrWhiteSpace(ResolvedAzureDeploymentName);
+
+    /// <summary>
+    /// Meta Model API 接続に使える設定が揃っているか（キー・モデル名・エンドポイント）。
+    /// </summary>
+    public bool HasMetaConfiguration =>
+        !string.IsNullOrWhiteSpace(ResolvedMetaApiKey)
+        && !string.IsNullOrWhiteSpace(ResolvedMetaModel)
+        && Uri.TryCreate(ResolvedMetaEndpoint, UriKind.Absolute, out _);
+
+    /// <summary>
+    /// 選択中プロバイダの接続設定が揃っているか。
+    /// App はこれを見て MafAgentRunner と DummyAgentRunner を切り替える。
+    /// </summary>
+    public bool HasModelConfiguration
+    {
+        get
+        {
+            try
+            {
+                return ResolvedModelProvider switch
+                {
+                    ModelProvider.MetaModelApi => HasMetaConfiguration,
+                    _ => HasAzureConfiguration,
+                };
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// プロバイダ設定の不備を人間向けに説明する文字列（問題なければ null）。
+    /// Meta を選んだのに MODEL_API_KEY が無い等、「設定したつもりなのにダミーで動く」
+    /// 状態を画面で分かるようにするためのもの。Azure 未設定（プレースホルダのまま）は
+    /// 従来どおりダミーフォールバックが正常系なのでエラー扱いしない。
+    /// </summary>
+    public string? ModelConfigurationError
+    {
+        get
+        {
+            ModelProvider provider;
+            try
+            {
+                provider = ResolvedModelProvider;
+            }
+            catch (InvalidOperationException ex)
+            {
+                return ex.Message;
+            }
+            if (provider != ModelProvider.MetaModelApi)
+            {
+                return null;
+            }
+            if (string.IsNullOrWhiteSpace(ResolvedMetaApiKey))
+            {
+                return "Meta Model API が選択されていますが、API キーが設定されていません。" +
+                    "環境変数 MODEL_API_KEY（または .env）にキーを設定して再起動してください。";
+            }
+            if (string.IsNullOrWhiteSpace(ResolvedMetaModel))
+            {
+                return "Meta Model API のモデル名が空です。" +
+                    "META_MODEL_API_MODEL に muse-ember-1.1 等を指定してください。";
+            }
+            if (!Uri.TryCreate(ResolvedMetaEndpoint, UriKind.Absolute, out _))
+            {
+                return $"Meta Model API のエンドポイント '{ResolvedMetaEndpoint}' が URL として解釈できません。" +
+                    "META_MODEL_API_ENDPOINT を確認してください（既定は https://api.meta.ai/v1）。";
+            }
+            return null;
+        }
+    }
 
     /// <summary>ファイルツールの作業ルート（直接指定する場合のみ）。</summary>
     public string WorkRoot { get; set; } = string.Empty;

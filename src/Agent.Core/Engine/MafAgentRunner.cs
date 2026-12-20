@@ -12,14 +12,17 @@ using Azure.Identity;
 using Microsoft.Agents.AI;
 using Microsoft.Agents.AI.Compaction;
 using Microsoft.Extensions.AI;
+using OpenAI;
 using OpenAI.Responses;
 
 namespace Agent.Core.Engine;
 
 /// <summary>
 /// Microsoft Agent Framework（MAF）による IAgentRunner 実装（Issue #4）。
-/// Azure OpenAI の Responses クライアントをエージェント化して使う
-/// （GPT-6 Luna ではツールコールが Responses API 前提のため、Chat Completions は使わない）。
+/// Azure OpenAI（既定）または Meta Model API（Issue #46、AGENT_MODEL_PROVIDER=meta）の
+/// Responses クライアントをエージェント化して使う
+/// （GPT-6 Luna ではツールコールが Responses API 前提のため、Chat Completions は使わない。
+/// Meta 側も Responses API 対応で、暗号化推論の持ち越しが使える）。
 /// 履歴管理は store=false のクライアント側方式に統一する（CreateAgent 参照）。
 /// 方向確認は毎回新しいセッションで実行し、状態を共有しない
 /// （実行セッションと分離し、目的・ゴール・作業概要・成果物の所在だけから
@@ -133,7 +136,7 @@ public sealed class MafAgentRunner : IAgentRunner
     // 窓口チャットはサイクルと並行しうるため、ロックで守る。
     private readonly Dictionary<string, string> _knowledgeHashes = new();
     private readonly object _knowledgeHashLock = new();
-    private readonly Lazy<AzureOpenAIClient> _client;
+    private readonly Lazy<OpenAIClient> _client;
 
     // プランナーの継続セッション（Phase A）。エンジンの呼び出しは逐次だが、
     // 念のためセマフォで直列化する。セッションは枠組み（長期ゴール1つ分の束）ごとに
@@ -421,10 +424,34 @@ public sealed class MafAgentRunner : IAgentRunner
         _transport = transport;
         _toolSetup = toolSetup;
         _knowledge = knowledgeStore ?? new KnowledgeStore(_settings.ResolvedKnowledgeRoot);
-        _client = new Lazy<AzureOpenAIClient>(CreateClient);
+        _client = new Lazy<OpenAIClient>(CreateClient);
     }
 
-    private AzureOpenAIClient CreateClient()
+    /// <summary>
+    /// 選択中プロバイダのクライアントを作る（Issue #46）。
+    /// Azure は従来どおり AzureOpenAIClient（デプロイ名が URL パスに入る）。
+    /// Meta Model API は OpenAI 互換のため標準 OpenAIClient を
+    /// https://api.meta.ai/v1 へ向け、モデル名はリクエスト本文で送る
+    /// （AsIChatClientWithStoredOutputDisabled へ渡すモデル名がそのまま本文に入る）。
+    /// どちらも OpenAIClient として扱えるので、Responses＋store=false の
+    /// 後段（CreateStoreDisabledChatClient）と reasoning effort 適用は共通。
+    /// </summary>
+    private OpenAIClient CreateClient()
+    {
+        // 設定不備（Meta 選択時のキー欠落等）は、暗号めいた接続エラーではなく
+        // 何を設定すればよいか分かる例外で知らせる
+        if (_settings.ModelConfigurationError is { } configurationError)
+        {
+            throw new InvalidOperationException(configurationError);
+        }
+        return _settings.ResolvedModelProvider switch
+        {
+            ModelProvider.MetaModelApi => CreateMetaClient(),
+            _ => CreateAzureClient(),
+        };
+    }
+
+    private AzureOpenAIClient CreateAzureClient()
     {
         var endpoint = new Uri(_settings.ResolvedAzureEndpoint);
         var options = new AzureOpenAIClientOptions();
@@ -445,6 +472,24 @@ public sealed class MafAgentRunner : IAgentRunner
         return string.IsNullOrWhiteSpace(apiKey)
             ? new AzureOpenAIClient(endpoint, new DefaultAzureCredential(), options)
             : new AzureOpenAIClient(endpoint, new ApiKeyCredential(apiKey), options);
+    }
+
+    private OpenAIClient CreateMetaClient()
+    {
+        var options = new OpenAIClientOptions
+        {
+            Endpoint = new Uri(_settings.ResolvedMetaEndpoint),
+        };
+        // セッションログ記録を差し込み、最終形のリクエストを残す（Azure 経路と同じ）。
+        // Azure 用の追加ヘッダ／クエリ（api-version 等）は Meta へは付けない。
+        options.AddPolicy(new SessionLogPolicy(), PipelinePosition.BeforeTransport);
+        if (_transport is not null)
+        {
+            options.Transport = _transport;
+        }
+        // キーの存在は CreateClient の ModelConfigurationError チェックで保証済み。
+        // ApiKeyCredential が Authorization: Bearer を付与する。
+        return new OpenAIClient(new ApiKeyCredential(_settings.ResolvedMetaApiKey!), options);
     }
 
     /// <summary>
@@ -522,7 +567,7 @@ public sealed class MafAgentRunner : IAgentRunner
         return _client.Value
             .GetResponsesClient()
             .AsIChatClientWithStoredOutputDisabled(
-                _settings.ResolvedAzureDeploymentName,
+                _settings.ResolvedModelName,
                 includeReasoningEncryptedContent: true);
 #pragma warning restore OPENAI001, MAAI001
     }
@@ -538,7 +583,7 @@ public sealed class MafAgentRunner : IAgentRunner
     {
         AIAgent agent = CreateAgent(name, instructions, tools, reasoningEffort);
         using var log = SessionLog.Begin(
-            _settings.LogDirectory, sessionKind, name, _settings.ResolvedAzureDeploymentName);
+            _settings.LogDirectory, sessionKind, name, _settings.ResolvedModelName);
         var session = await agent.CreateSessionAsync(cancellationToken);
         DeclarePromptChars(prompt);
         AgentResponse response;
@@ -785,7 +830,7 @@ public sealed class MafAgentRunner : IAgentRunner
             var session = await EnsurePlannerSessionAsync(framework, cancellationToken);
             using var log = SessionLog.Begin(
                 _settings.LogDirectory, $"planner-{operationKind}", "Planner",
-                _settings.ResolvedAzureDeploymentName);
+                _settings.ResolvedModelName);
             log.CompactionMarker = PlannerCompactionMarker;
             DeclarePromptChars(prompt);
             AgentResponse response;
@@ -1000,7 +1045,7 @@ public sealed class MafAgentRunner : IAgentRunner
             var agent = agentOverride ?? sessionAgent;
             using var log = SessionLog.Begin(
                 _settings.LogDirectory, logKind, "FrontDesk",
-                _settings.ResolvedAzureDeploymentName);
+                _settings.ResolvedModelName);
             log.CompactionMarker = FrontCompactionMarker;
             DeclarePromptChars(prompt);
             AgentResponse response;
@@ -1740,7 +1785,7 @@ public sealed class MafAgentRunner : IAgentRunner
                 WorkerSessionKind.SameGoal => "execute-continue",
                 _ => "execute-next-goal",
             },
-            "Executor", _settings.ResolvedAzureDeploymentName);
+            "Executor", _settings.ResolvedModelName);
         log.CompactionMarker = WorkerCompactionMarker;
         var knowledgeSection = KnowledgeSectionFor(
             KnowledgeRole.Worker, WorkerKnowledgeKey(framework));

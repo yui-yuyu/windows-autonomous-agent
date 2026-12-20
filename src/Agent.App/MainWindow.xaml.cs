@@ -61,8 +61,11 @@ public partial class MainWindow : System.Windows.Window
         // 共有ナレッジ（Issue #25）: 枠組み横断の知識ストア。ランナーと画面で
         // 同じ実体を共有し、配布・書き込み・整理・表示を一貫させる
         _knowledge = new KnowledgeStore(_settings.ResolvedKnowledgeRoot);
-        // Azure 設定が揃っていれば MAF 実装、無ければダミーにフォールバックする
-        IAgentRunner runner = _settings.HasAzureConfiguration
+        // 選択中プロバイダ（Azure 既定／Meta）の設定が揃っていれば MAF 実装、
+        // 無ければダミーにフォールバックする。Meta 選択時のキー欠落等は
+        // ModelConfigurationError としてランナー名に表示し、黙ってダミーで
+        // 動いている状態に気づけるようにする（Issue #46）
+        IAgentRunner runner = _settings.HasModelConfiguration
             ? new MafAgentRunner(_settings, toolSetup: _toolSetup, knowledgeStore: _knowledge)
             : new DummyAgentRunner(_knowledge, _settings.LogDirectory);
         if (runner is MafAgentRunner mafRunner)
@@ -71,7 +74,13 @@ public partial class MainWindow : System.Windows.Window
             mafRunner.DiagnosticLog += message => Dispatcher.Invoke(
                 () => StatusText.Text = $"状態: {message}");
         }
-        _runnerName = runner is MafAgentRunner ? "MAF（Azure OpenAI）" : "ダミー";
+        _runnerName = runner is MafAgentRunner
+            ? _settings.ResolvedModelProvider == ModelProvider.MetaModelApi
+                ? $"MAF（Meta Model API / {_settings.ResolvedMetaModel}）"
+                : "MAF（Azure OpenAI）"
+            : _settings.ModelConfigurationError is { } configurationError
+                ? $"ダミー（設定エラー: {configurationError}）"
+                : "ダミー";
         _engine = new GoalCycleEngine(
             runner, _state, _settings.ResolvedMaxFeasibilityRounds,
             stagnationCycleLimit: _settings.ResolvedStagnationCycleLimit,

@@ -2339,8 +2339,12 @@ public partial class MainWindow : System.Windows.Window
             {
                 _folderEditItems.Add(new FolderEditItem(entry.Path, entry.Mode));
             }
-            FolderEditStatusText.Text =
-                $"保存先: {sourcePath}（既存の folders.json）。保存しても反映は再起動後です。";
+            FolderEditStatusText.Text = string.Equals(
+                    sourcePath, WorkFolders.CanonicalPath, StringComparison.OrdinalIgnoreCase)
+                ? $"保存先: {sourcePath}（exe と同じフォルダ）。保存しても反映は再起動後です。"
+                : $"現在読んでいるのは {sourcePath} ですが、保存先は exe と同じフォルダの " +
+                  $"{WorkFolders.CanonicalPath} です（保存後はそちらが優先され、" +
+                  "旧ファイルは読まれなくなります）。反映は再起動後です。";
         }
         else
         {
@@ -2414,9 +2418,10 @@ public partial class MainWindow : System.Windows.Window
     }
 
     /// <summary>
-    /// 対象フォルダ一覧を folders.json へ保存する。保存先は既存ファイルが
-    /// あればその場所、無ければ %AppData% 配下。存在確認の警告があれば
-    /// 確認を挟み、反映は再起動後である旨を表示する。
+    /// 対象フォルダ一覧を folders.json へ保存する。保存先は常に exe と
+    /// 同じフォルダ（既存ファイルが %AppData% 側にあってもこちらへ寄せる。
+    /// 探索で exe 側が優先されるため、旧ファイルは残っても読まれない）。
+    /// 存在確認の警告があれば確認を挟み、反映は再起動後である旨を表示する。
     /// </summary>
     private void FolderSaveButton_Click(object sender, System.Windows.RoutedEventArgs e)
     {
@@ -2439,9 +2444,7 @@ public partial class MainWindow : System.Windows.Window
                 return;
             }
         }
-        var savePath = _settings.ResolvedWorkFolders.SourcePath
-            ?? WorkFolders.FindExistingPath()
-            ?? WorkFolders.DefaultSavePath;
+        var savePath = WorkFolders.DefaultSavePath;
         try
         {
             WorkFolders.Save(savePath, entries);
@@ -2470,7 +2473,7 @@ public partial class MainWindow : System.Windows.Window
         if (path is null || !System.IO.File.Exists(path))
         {
             StatusText.Text =
-                $"状態: {displayName} が見つかりません（探索順は exe 隣 → カレント → %AppData%\\WindowsAutonomousAgent\\）";
+                $"状態: {displayName} が見つかりません（探索順は exe と同じフォルダ → %AppData%\\WindowsAutonomousAgent\\）";
             return;
         }
         try

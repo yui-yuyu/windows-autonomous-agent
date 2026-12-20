@@ -2,8 +2,9 @@ namespace Agent.Core.Settings;
 
 /// <summary>
 /// 軽量な .env ローダ。
-/// 探索順は「アプリ実行ファイルの隣（AppContext.BaseDirectory）→ カレントディレクトリ →
-/// %AppData%\WindowsAutonomousAgent\.env」で、最初に見つかった1ファイルだけを読む。
+/// 正の置き場所は実行ファイル（exe）と同じフォルダで、探索順は
+/// 「exe と同じフォルダ（AppContext.BaseDirectory）→ %AppData%\WindowsAutonomousAgent\.env」。
+/// 最初に見つかった1ファイルだけを読む。カレントディレクトリは起動方法で変わるため見ない。
 /// 形式は KEY=VALUE のみ（# コメント行・空行は無視、値の前後の空白と引用符は除去）。
 /// 読み込んだ値はログ等に出してはいけない（キー等の秘密情報を含み得るため）。
 /// </summary>
@@ -65,13 +66,15 @@ public static class DotEnv
         return new Dictionary<string, string>();
     }
 
-    private static IEnumerable<string> CandidatePaths()
+    internal static IEnumerable<string> CandidatePaths() => CandidatePaths(
+        AppContext.BaseDirectory,
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+
+    /// <summary>探索候補（exe と同じフォルダ → %AppData% 配下）。テスト用の口も兼ねる。</summary>
+    internal static IEnumerable<string> CandidatePaths(string baseDirectory, string appDataDirectory)
     {
-        yield return Path.Combine(AppContext.BaseDirectory, ".env");
-        yield return Path.Combine(Directory.GetCurrentDirectory(), ".env");
-        yield return Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "WindowsAutonomousAgent", ".env");
+        yield return Path.Combine(baseDirectory, ".env");
+        yield return Path.Combine(appDataDirectory, "WindowsAutonomousAgent", ".env");
     }
 
     private static IReadOnlyDictionary<string, string> Parse(string path)

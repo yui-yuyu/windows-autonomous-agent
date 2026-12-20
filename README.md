@@ -57,7 +57,7 @@ Windows向け従業員型 自律エージェント（開発中）
 
 ## モデル接続の設定
 
-接続先は環境変数（または exe 隣・作業フォルダ・`%AppData%\WindowsAutonomousAgent\` の `.env`）で切り替えます。実環境変数が `.env` より優先されます。
+接続先は環境変数（または exe と同じフォルダ・`%AppData%\WindowsAutonomousAgent\` の `.env`。exe 側が優先で、カレントディレクトリは見ません）で切り替えます。実環境変数が `.env` より優先されます。
 
 - Azure OpenAI（既定）: `AZURE_OPENAI_ENDPOINT`（Responses API 用に `/openai/v1/` まで含める）/ `AZURE_OPENAI_DEPLOYMENT` / `AZURE_OPENAI_API_KEY`（無ければ Entra ID）
 - Meta Model API: `AGENT_MODEL_PROVIDER=meta`、`MODEL_API_KEY`、`META_MODEL_API_MODEL`（モデル名、例 `muse-ember-1.1` / `muse-spark-1.3`）を設定。モデル名に既定は無く、未指定だと設定エラーとして表示されダミーランナーで起動します。エンドポイントは既定 `https://api.meta.ai/v1`（`META_MODEL_API_ENDPOINT` で変更可）
@@ -67,7 +67,7 @@ Windows向け従業員型 自律エージェント（開発中）
 ## 作業対象フォルダの設定（folders.json）
 
 対象フォルダを複数指定し、フォルダごとに読み書き／読み取りのみを決められます。
-exe 隣・カレントディレクトリ・`%AppData%\WindowsAutonomousAgent\` の順に `folders.json` を探し、最初に見つかった1ファイルだけ使います。
+正の置き場所は exe と同じフォルダです。exe と同じフォルダ → `%AppData%\WindowsAutonomousAgent\` の順に `folders.json` を探し、最初に見つかった1ファイルだけ使います（カレントディレクトリは見ません）。設定タブからの保存先も exe と同じフォルダです。
 
 ```json
 [

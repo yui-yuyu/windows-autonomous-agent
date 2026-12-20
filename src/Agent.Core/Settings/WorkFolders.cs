@@ -77,9 +77,10 @@ public sealed class WorkFoldersConfig
 }
 
 /// <summary>
-/// folders.json の読み込み。探索順は .env と同じ
-/// 「実行ファイルの隣 → カレントディレクトリ → %AppData%\WindowsAutonomousAgent\」
-/// で、最初に見つかった1ファイルだけ使う。
+/// folders.json の読み込み。正の置き場所は実行ファイル（exe）と同じフォルダで、
+/// 探索順は .env と同じ「exe と同じフォルダ → %AppData%\WindowsAutonomousAgent\」。
+/// 最初に見つかった1ファイルだけ使う。カレントディレクトリは起動方法で変わる
+/// （作業フォルダ等）ため見ない。
 /// 形式: [{ "path": "C:\\...", "mode": "readwrite" }, { "path": "...", "mode": "readonly" }]
 /// path は %VAR% 形式の環境変数と先頭の ~（ホームフォルダ）を展開する。
 /// mode 省略時は readonly（安全側）。不正な JSON・存在しないパス・不正な mode・
@@ -104,12 +105,15 @@ public static class WorkFolders
         CandidatePaths().FirstOrDefault(File.Exists);
 
     /// <summary>
-    /// 設定タブから新規保存する場合の保存先
-    /// （%AppData%\WindowsAutonomousAgent\folders.json）。
+    /// folders.json の正の置き場所（exe と同じフォルダ）。
+    /// 設定タブからの保存先もここで、既存ファイルが %AppData% 側にあっても
+    /// 保存時にこちらへ寄せる（探索で exe 側が優先されるため矛盾しない。
+    /// 旧ファイルは残るが読まれなくなる）。
     /// </summary>
-    public static string DefaultSavePath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        "WindowsAutonomousAgent", FileName);
+    public static string CanonicalPath => Path.Combine(AppContext.BaseDirectory, FileName);
+
+    /// <summary>設定タブから保存する場合の保存先（exe と同じフォルダ）。</summary>
+    public static string DefaultSavePath => CanonicalPath;
 
     /// <summary>
     /// folders.json の項目を生パスのまま読む（設定タブの編集用）。
@@ -240,13 +244,15 @@ public static class WorkFolders
     public static WorkFoldersConfig Load(string fallbackWorkRoot) =>
         LoadFrom(CandidatePaths().FirstOrDefault(File.Exists), fallbackWorkRoot);
 
-    internal static IEnumerable<string> CandidatePaths()
+    internal static IEnumerable<string> CandidatePaths() => CandidatePaths(
+        AppContext.BaseDirectory,
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+
+    /// <summary>探索候補（exe と同じフォルダ → %AppData% 配下）。テスト用の口も兼ねる。</summary>
+    internal static IEnumerable<string> CandidatePaths(string baseDirectory, string appDataDirectory)
     {
-        yield return Path.Combine(AppContext.BaseDirectory, FileName);
-        yield return Path.Combine(Directory.GetCurrentDirectory(), FileName);
-        yield return Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "WindowsAutonomousAgent", FileName);
+        yield return Path.Combine(baseDirectory, FileName);
+        yield return Path.Combine(appDataDirectory, "WindowsAutonomousAgent", FileName);
     }
 
     /// <summary>指定パスの folders.json を読む（null なら従来動作）。テスト用の口も兼ねる。</summary>

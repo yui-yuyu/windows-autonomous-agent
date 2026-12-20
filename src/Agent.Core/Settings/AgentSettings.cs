@@ -279,8 +279,8 @@ public sealed class AgentSettings
     private WorkFoldersConfig? _workFolders;
 
     /// <summary>
-    /// 作業対象フォルダの解決結果。folders.json（実行ファイルの隣 →
-    /// カレントディレクトリ → %AppData%\WindowsAutonomousAgent\ の順で探索）が
+    /// 作業対象フォルダの解決結果。folders.json（exe と同じフォルダ →
+    /// %AppData%\WindowsAutonomousAgent\ の順で探索。カレントは見ない）が
     /// あればそれが正で、AGENT_WORK_ROOT とは併用しない。無ければ従来の
     /// 作業ルート単一フォルダ。不正な項目は警告（Warnings）に出して無効化し、
     /// 全滅なら従来の作業ルートへフォールバックする。初回解決時に読み込んで保持する

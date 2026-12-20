@@ -86,9 +86,152 @@ public sealed class WorkFoldersConfig
 /// 展開できない環境変数は
 /// 警告を出して該当項目を無効化し、全滅なら従来の作業ルートへフォールバックする。
 /// </summary>
+/// <summary>
+/// folders.json の項目1件（未展開の生パス＋モード）。
+/// 設定タブの編集用で、%VAR% や ~ を含むパスをそのまま保持する。
+/// </summary>
+public sealed record WorkFolderEntry(string Path, WorkFolderMode Mode)
+{
+    public string ModeText => Mode == WorkFolderMode.ReadWrite ? "readwrite" : "readonly";
+}
+
 public static class WorkFolders
 {
     public const string FileName = "folders.json";
+
+    /// <summary>探索で最初に見つかった folders.json のパス（無ければ null）。</summary>
+    public static string? FindExistingPath() =>
+        CandidatePaths().FirstOrDefault(File.Exists);
+
+    /// <summary>
+    /// 設定タブから新規保存する場合の保存先
+    /// （%AppData%\WindowsAutonomousAgent\folders.json）。
+    /// </summary>
+    public static string DefaultSavePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "WindowsAutonomousAgent", FileName);
+
+    /// <summary>
+    /// folders.json の項目を生パスのまま読む（設定タブの編集用）。
+    /// 読めない・形式が違う場合は空一覧を返す（警告は Load 側が出す）。
+    /// </summary>
+    public static IReadOnlyList<WorkFolderEntry> LoadRawEntries(string foldersJsonPath)
+    {
+        var entries = new List<WorkFolderEntry>();
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(foldersJsonPath));
+            if (document.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                return entries;
+            }
+            foreach (var entry in document.RootElement.EnumerateArray())
+            {
+                if (entry.ValueKind != JsonValueKind.Object
+                    || !entry.TryGetProperty("path", out var pathElement)
+                    || pathElement.ValueKind != JsonValueKind.String
+                    || string.IsNullOrWhiteSpace(pathElement.GetString()))
+                {
+                    continue;
+                }
+                var mode = WorkFolderMode.ReadOnly;
+                if (entry.TryGetProperty("mode", out var modeElement)
+                    && modeElement.ValueKind == JsonValueKind.String)
+                {
+                    var rawMode = modeElement.GetString()?.Trim().ToLowerInvariant()
+                        .Replace("-", "").Replace("_", "").Replace(" ", "");
+                    if (rawMode is "readwrite" or "rw")
+                    {
+                        mode = WorkFolderMode.ReadWrite;
+                    }
+                }
+                entries.Add(new WorkFolderEntry(pathElement.GetString()!.Trim(), mode));
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or IOException
+                                   or UnauthorizedAccessException)
+        {
+            return Array.Empty<WorkFolderEntry>();
+        }
+        return entries;
+    }
+
+    /// <summary>
+    /// 項目一覧を folders.json 形式で書き出す（設定タブの保存用）。
+    /// 生パスをそのまま保存し、展開は読み込み側に任せる。
+    /// </summary>
+    public static void Save(string foldersJsonPath, IReadOnlyList<WorkFolderEntry> entries)
+    {
+        var directory = Path.GetDirectoryName(Path.GetFullPath(foldersJsonPath));
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+        var payload = entries.Select(e => new Dictionary<string, string>
+        {
+            ["path"] = e.Path.Trim(),
+            ["mode"] = e.ModeText,
+        }).ToList();
+        var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        });
+        File.WriteAllText(foldersJsonPath, json + Environment.NewLine);
+    }
+
+    /// <summary>
+    /// 保存前の確認。展開できない環境変数・存在しないフォルダ・空項目・重複を
+    /// 警告として返す（保存自体は止めない。呼び出し側で確認を挟む）。
+    /// </summary>
+    public static IReadOnlyList<string> ValidateEntries(IReadOnlyList<WorkFolderEntry> entries)
+    {
+        var warnings = new List<string>();
+        if (entries.Count == 0)
+        {
+            warnings.Add("対象フォルダが1件もありません。保存すると従来の作業ルートへフォールバックします。");
+            return warnings;
+        }
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in entries)
+        {
+            var rawPath = entry.Path.Trim();
+            if (rawPath.Length == 0)
+            {
+                warnings.Add("空のパスがあります。");
+                continue;
+            }
+            var expanded = PathExpansion.Expand(rawPath, out var unresolved);
+            if (unresolved.Count > 0)
+            {
+                warnings.Add(
+                    $"'{rawPath}' の環境変数 " +
+                    string.Join("、", unresolved.Select(name => $"%{name}%")) +
+                    " を展開できません。");
+                continue;
+            }
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(expanded);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException
+                                       or PathTooLongException)
+            {
+                warnings.Add($"'{rawPath}' を解釈できません: {ex.Message}");
+                continue;
+            }
+            if (!seen.Add(fullPath))
+            {
+                warnings.Add($"同じフォルダが重複しています: {fullPath}");
+            }
+            if (!Directory.Exists(fullPath))
+            {
+                warnings.Add($"フォルダが存在しません: {fullPath}");
+            }
+        }
+        return warnings;
+    }
 
     /// <summary>
     /// 対象フォルダを解決する。folders.json が無ければ fallbackWorkRoot

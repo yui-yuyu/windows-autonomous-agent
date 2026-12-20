@@ -10,6 +10,17 @@ namespace Agent.Core.Settings;
 public static class DotEnv
 {
     private static readonly Lazy<IReadOnlyDictionary<string, string>> Cache = new(Load);
+    private static string? _sourcePath;
+
+    /// <summary>実際に読み込んだ .env のパス（見つからなければ null）。設定タブの表示用。</summary>
+    public static string? SourcePath
+    {
+        get
+        {
+            _ = Cache.Value;
+            return _sourcePath;
+        }
+    }
 
     /// <summary>AgentSettings の初期化時に .env を読み込ませるための入口。</summary>
     internal static void EnsureLoaded() => _ = Cache.Value;
@@ -47,6 +58,7 @@ public static class DotEnv
         {
             if (File.Exists(path))
             {
+                _sourcePath = path;
                 return Parse(path);
             }
         }

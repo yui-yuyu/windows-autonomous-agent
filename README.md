@@ -10,7 +10,7 @@ Windows向け従業員型 自律エージェント（開発中）
 
 - .NET 10（LTS）/ WPF、トレイ常駐
 - エージェント基盤: Microsoft Agent Framework（接続予定）
-- モデル: Azure GPT-6 Luna（既定）／ Meta Model API（Muse Ember 1.1 等、設定で切り替え）
+- モデル: Azure GPT-6 Luna（既定）／ Meta Model API（モデル名は設定で明示指定）
 - ツール: 登録済み CLI 実行ファイルの呼び出し＋ファイル基本ツール（ネイティブ実装）
 - スキル: Agent Skills（SKILL.md）。1スキル = 1つの作業手順
 
@@ -60,9 +60,9 @@ Windows向け従業員型 自律エージェント（開発中）
 接続先は環境変数（または exe 隣・作業フォルダ・`%AppData%\WindowsAutonomousAgent\` の `.env`）で切り替えます。実環境変数が `.env` より優先されます。
 
 - Azure OpenAI（既定）: `AZURE_OPENAI_ENDPOINT`（Responses API 用に `/openai/v1/` まで含める）/ `AZURE_OPENAI_DEPLOYMENT` / `AZURE_OPENAI_API_KEY`（無ければ Entra ID）
-- Meta Model API: `AGENT_MODEL_PROVIDER=meta` と `MODEL_API_KEY` を設定。モデルは既定 `muse-ember-1.1`（`META_MODEL_API_MODEL` で変更可、例 `muse-spark-1.3`）。エンドポイントは既定 `https://api.meta.ai/v1`（`META_MODEL_API_ENDPOINT` で変更可）
+- Meta Model API: `AGENT_MODEL_PROVIDER=meta`、`MODEL_API_KEY`、`META_MODEL_API_MODEL`（モデル名、例 `muse-ember-1.1` / `muse-spark-1.3`）を設定。モデル名に既定は無く、未指定だと設定エラーとして表示されダミーランナーで起動します。エンドポイントは既定 `https://api.meta.ai/v1`（`META_MODEL_API_ENDPOINT` で変更可）
 - 役割ごとの推論 effort（`AGENT_REASONING_EFFORT` / `_PLANNER` / `_WORKER` / `_VERIFY` / `_FRONT`）はどちらのプロバイダでも効きます
-- Meta を選んで `MODEL_API_KEY` が無い場合は、起動時の状態表示に設定エラーとして出ます（ダミーランナーで起動）
+- Meta を選んで `MODEL_API_KEY` や `META_MODEL_API_MODEL` が無い場合は、起動時の状態表示に設定エラーとして出ます（ダミーランナーで起動）
 
 ## ビルド
 

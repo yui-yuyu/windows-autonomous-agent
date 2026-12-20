@@ -54,10 +54,11 @@ public sealed class AgentSettings
     public string MetaEndpoint { get; set; } = "https://api.meta.ai/v1";
 
     /// <summary>
-    /// Meta Model API のモデル名（直接指定する場合のみ）。既定は muse-ember-1.1。
-    /// muse-spark-1.3 / muse-wonder-1.0 等へ差し替えられる。全役割で共通の1モデル。
+    /// Meta Model API のモデル名（直接指定する場合のみ）。既定値は置かない。
+    /// Meta を選ぶ場合は環境変数／.env の META_MODEL_API_MODEL で明示指定が必須
+    /// （例 muse-ember-1.1 / muse-spark-1.3）。全役割で共通の1モデル。
     /// </summary>
-    public string MetaModel { get; set; } = "muse-ember-1.1";
+    public string? MetaModel { get; set; }
 
     /// <summary>
     /// 実際に使うエンドポイント。環境変数／.env があればそちらを優先する。
@@ -135,8 +136,11 @@ public sealed class AgentSettings
     public string ResolvedMetaEndpoint =>
         GetConfiguredValue("META_MODEL_API_ENDPOINT") ?? MetaEndpoint;
 
-    /// <summary>実際に使う Meta Model API のモデル名。環境変数／.env があればそちらを優先する。</summary>
-    public string ResolvedMetaModel =>
+    /// <summary>
+    /// 実際に使う Meta Model API のモデル名。環境変数／.env があればそちらを優先する。
+    /// 既定値は無く、未指定なら null（Meta 選択時は設定エラーとして扱う）。
+    /// </summary>
+    public string? ResolvedMetaModel =>
         GetConfiguredValue("META_MODEL_API_MODEL") ?? MetaModel;
 
     /// <summary>
@@ -151,7 +155,7 @@ public sealed class AgentSettings
     /// </summary>
     public string ResolvedModelName => ResolvedModelProvider switch
     {
-        ModelProvider.MetaModelApi => ResolvedMetaModel,
+        ModelProvider.MetaModelApi => ResolvedMetaModel ?? string.Empty,
         _ => ResolvedAzureDeploymentName,
     };
 
@@ -257,8 +261,8 @@ public sealed class AgentSettings
             }
             if (string.IsNullOrWhiteSpace(ResolvedMetaModel))
             {
-                return "Meta Model API のモデル名が空です。" +
-                    "META_MODEL_API_MODEL に muse-ember-1.1 等を指定してください。";
+                return "Meta Model API が選択されていますが、モデル名が指定されていません（既定モデルはありません）。" +
+                    "環境変数 META_MODEL_API_MODEL（または .env）に muse-ember-1.1 等のモデル名を指定して再起動してください。";
             }
             if (!Uri.TryCreate(ResolvedMetaEndpoint, UriKind.Absolute, out _))
             {

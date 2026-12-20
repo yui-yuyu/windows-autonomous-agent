@@ -11,6 +11,6 @@ public enum ModelProvider
     /// <summary>Azure OpenAI（既定。従来動作）。</summary>
     AzureOpenAi,
 
-    /// <summary>Meta Model API（https://api.meta.ai/v1、既定モデル muse-ember-1.1）。</summary>
+    /// <summary>Meta Model API（https://api.meta.ai/v1、モデル名は META_MODEL_API_MODEL で明示指定が必須）。</summary>
     MetaModelApi,
 }

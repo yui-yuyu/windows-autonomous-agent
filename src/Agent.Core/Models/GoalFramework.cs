@@ -21,6 +21,18 @@ public sealed class GoalPurpose
     public string SuccessDefinition { get; set; } = string.Empty;
     /// <summary>やらなくていいこと（非ゴール）。</summary>
     public List<string> NonGoals { get; set; } = new();
+    /// <summary>
+    /// 成果物ファイルが要るか（Issue #48）。true のときだけ成果物をファイルに
+    /// 残し、false／未記録（null・旧 state.json）は既定の「不要」で、結果は
+    /// チャット報告（申し送り）に含める。窓口が深掘りのときに基準
+    /// （依頼が成果物を求める／後で参照・再利用・共有／長くてチャットに
+    /// 載せにくい／定期実行の記録）で判断して記録する。
+    /// </summary>
+    public bool? ArtifactFileRequired { get; set; }
+
+    /// <summary>成果物ファイルが要るか（未記録は既定の不要）。</summary>
+    [JsonIgnore]
+    public bool ArtifactFileNeeded => ArtifactFileRequired == true;
 
     /// <summary>目的が何も記録されていないか。</summary>
     [JsonIgnore]
@@ -29,7 +41,8 @@ public sealed class GoalPurpose
         && string.IsNullOrWhiteSpace(Background)
         && string.IsNullOrWhiteSpace(Audience)
         && string.IsNullOrWhiteSpace(SuccessDefinition)
-        && NonGoals.All(n => string.IsNullOrWhiteSpace(n));
+        && NonGoals.All(n => string.IsNullOrWhiteSpace(n))
+        && ArtifactFileRequired is null;
 
     /// <summary>
     /// 目的の部分更新を取り込む（update_goal_purpose 用）。更新側で値のある項目だけを
@@ -61,6 +74,12 @@ public sealed class GoalPurpose
             NonGoals = nonGoals;
             changed.Add("やらなくていいこと");
         }
+        if (update.ArtifactFileRequired is { } required
+            && required != ArtifactFileRequired)
+        {
+            ArtifactFileRequired = required;
+            changed.Add("成果物ファイルの要否");
+        }
         return changed;
     }
 
@@ -76,8 +95,10 @@ public sealed class GoalPurpose
     }
 
     /// <summary>
-    /// プロンプトへ埋め込む目的の行一覧。未記録の項目は出さない。
-    /// 目的が空の場合は空リストを返す（呼び出し側で「未記録」と明示するか決める）。
+    /// プロンプトへ埋め込む目的の行一覧。未記録の項目は出さないが、
+    /// 成果物ファイルの要否だけは既定（不要）も含めて常に出す（Issue #48。
+    /// 出さないと各役割が「成果物はファイルに残す」前提で動いてしまう）。
+    /// 目的が空かどうかは IsEmpty で判定すること。
     /// </summary>
     public List<string> ToPromptLines()
     {
@@ -103,6 +124,9 @@ public sealed class GoalPurpose
         {
             lines.Add($"- やらなくていいこと（非ゴール）: {string.Join("／", nonGoals)}");
         }
+        lines.Add(ArtifactFileNeeded
+            ? "- 成果物ファイル: 要る（専用の作業フォルダへファイルに残し、報告で所在を伝える）"
+            : "- 成果物ファイル: 不要（既定。ファイルは作らず、結果は報告に含める）");
         return lines;
     }
 }

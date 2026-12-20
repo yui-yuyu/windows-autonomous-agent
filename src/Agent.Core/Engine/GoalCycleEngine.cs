@@ -2310,6 +2310,7 @@ public sealed class GoalCycleEngine
         Audience = source.Audience,
         SuccessDefinition = source.SuccessDefinition,
         NonGoals = new List<string>(source.NonGoals),
+        ArtifactFileRequired = source.ArtifactFileRequired,
     };
 
     /// <summary>派生時点の親の要約（直近報告・成果物の所在・作業フォルダ）。</summary>
@@ -2557,8 +2558,12 @@ public sealed class GoalCycleEngine
                 $"発火時刻を解釈できません: {timeOfDay}（\"HH:mm\" 形式で指定してください）",
                 nameof(timeOfDay));
         }
+        // 定期実行は回ごとの記録を残す意味があるため、明示が無ければ
+        // 成果物ファイル要りが既定（Issue #48）。不要と明示されれば従う
+        var effectivePurpose = purpose ?? new GoalPurpose();
+        effectivePurpose.ArtifactFileRequired ??= true;
         var framework = GoalFramework.Create(
-            title, description ?? string.Empty, purpose ?? new GoalPurpose());
+            title, description ?? string.Empty, effectivePurpose);
         var schedule = new GoalSchedule
         {
             FrameworkId = framework.Id,

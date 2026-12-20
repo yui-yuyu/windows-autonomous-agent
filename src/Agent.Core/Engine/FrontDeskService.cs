@@ -303,7 +303,7 @@ public sealed class FrontDeskService
             .Where(e => !string.IsNullOrWhiteSpace(e)).ToList();
         if (evidence.Count > 0)
         {
-            material.Add("成果物の所在: " + string.Join("／", evidence));
+            material.Add("証拠: " + string.Join("／", evidence));
         }
         if (report.NeedsSupervisorAttention
             && !string.IsNullOrWhiteSpace(report.EscalationReason))

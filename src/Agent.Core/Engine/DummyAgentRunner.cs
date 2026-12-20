@@ -242,6 +242,8 @@ public sealed class DummyAgentRunner : IAgentRunner
         Measure("プランナー", "ロードマップ生成", framework,
             DistributeKnowledge(KnowledgeRole.Planner));
         var goal = framework.Goal;
+        // 成果物ファイルが不要な目的では、完了条件にファイル作成を必須にしない（Issue #48）
+        var artifactNeeded = framework.Purpose.ArtifactFileNeeded;
         var roadmap = new Roadmap
         {
             GoalId = goal.Id,
@@ -266,7 +268,7 @@ public sealed class DummyAgentRunner : IAgentRunner
                     CompletionCriteria = new List<string>
                     {
                         "棚卸し件数 = 要約件数 + スキップ件数",
-                        "要約レポートが作成されている",
+                        artifactNeeded ? "要約レポートが作成されている" : "要約結果が報告に含まれている",
                     },
                 },
                 new()
@@ -284,7 +286,7 @@ public sealed class DummyAgentRunner : IAgentRunner
         IReadOnlyList<string> goalCriteria = new[]
         {
             "全ステップが完了している",
-            "要約レポートが成果物として保存されている",
+            artifactNeeded ? "要約レポートが成果物として保存されている" : "結果が報告に含まれている",
         };
         return Task.FromResult(new RoadmapCreationResult(roadmap, goalCriteria, TokenUsage.Zero));
     }
@@ -343,7 +345,7 @@ public sealed class DummyAgentRunner : IAgentRunner
         };
         if (evidence.Count > 0)
         {
-            handoverLines.Add("成果物の所在: " + string.Join("／", evidence));
+            handoverLines.Add("証拠: " + string.Join("／", evidence));
         }
         handoverLines.Add(achieved
             ? "次にやること: 長期ゴールを達成しました。追加の依頼があれば窓口へどうぞ。"
@@ -368,13 +370,15 @@ public sealed class DummyAgentRunner : IAgentRunner
             new ShortTermGoalProposal(
                 Title: $"現状棚卸し: {goalTitle}",
                 Rationale: "長期ゴールの現在地を把握し、次の作業の前提を固める",
-                ExpectedArtifact: "現状メモ（Markdown）",
+                ExpectedArtifact: framework.Purpose.ArtifactFileNeeded
+                    ? "現状メモ（Markdown）" : "現状の要点（報告に含める）",
                 BudgetSteps: 10,
                 RoadmapStepId: StepIdAt(0)),
             new ShortTermGoalProposal(
                 Title: "対象フォルダの文書抽出と要約レポート作成",
                 Rationale: "最初のスキル doc-summary の実地確認",
-                ExpectedArtifact: "要約レポート（Markdown）",
+                ExpectedArtifact: framework.Purpose.ArtifactFileNeeded
+                    ? "要約レポート（Markdown）" : "要約結果（報告に含める）",
                 BudgetSteps: 20,
                 SkillName: "doc-summary",
                 RoadmapStepId: StepIdAt(1)),
@@ -557,7 +561,9 @@ public sealed class DummyAgentRunner : IAgentRunner
         }
         var revisedArtifact = markerText.Contains("（往復上限）")
             ? goal.ExpectedArtifact + "（再申告）"
-            : "成果物（Markdown）。ファイル基本ツールで作成・確認できる形にする";
+            : framework.Purpose.ArtifactFileNeeded
+                ? "成果物（Markdown）。ファイル基本ツールで作成・確認できる形にする"
+                : "結果の報告テキスト。ファイル基本ツールで確認できる形にする";
         return Task.FromResult(new GoalFeasibilityJudgment(
             CriteriaFeasibilityDecision.RevisedCriteria,
             "（ダミー判断）申告されたゴールは与えられたツールでは実現できないため、" +
@@ -604,7 +610,7 @@ public sealed class DummyAgentRunner : IAgentRunner
                 Notes: DirectionText.ComposeNotes(false, DriftSeverity.Minor, reason, evidence),
                 Usage: TokenUsage.Zero));
         }
-        var onTrackEvidence = "（ダミー方向確認）作業概要と成果物の所在が目的・短期ゴールの狙いに沿っています。";
+        var onTrackEvidence = "（ダミー方向確認）作業概要と証拠が目的・短期ゴールの狙いに沿っています（成果物ファイルの有無は根拠にしません）。";
         return Task.FromResult(new DirectionCheckResult(
             OnTrack: true,
             Severity: DriftSeverity.None,

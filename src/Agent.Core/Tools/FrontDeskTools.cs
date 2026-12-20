@@ -71,17 +71,19 @@ public sealed class FrontDeskToolFunctions
         [Description("目的: 成果物を誰が読む／使うか")] string? audience = null,
         [Description("目的: 何が分かったら／できたら成功か")] string? successDefinition = null,
         [Description("目的: やらなくていいこと（非ゴール）")] string? nonGoals = null,
+        [Description("目的: 成果物ファイルが要るか。依頼が成果物を求める／後で参照・再利用・共有する／長くてチャットに載せにくい／定期実行の記録、のいずれかなら true。その場の確認・短い答え・確認だけの目的や、迷う場合は false（既定は不要で、結果はチャット報告に含める）")] bool? artifactFileRequired = null,
         CancellationToken cancellationToken = default)
     {
         NotifyToolCalled("add_goal");
         return _actions.AddGoalAsync(title, description,
-            BuildPurpose(why, background, audience, successDefinition, nonGoals),
+            BuildPurpose(why, background, audience, successDefinition, nonGoals, artifactFileRequired),
             cancellationToken);
     }
 
     private static GoalPurpose BuildPurpose(
         string? why, string? background, string? audience,
-        string? successDefinition, string? nonGoals) => new()
+        string? successDefinition, string? nonGoals,
+        bool? artifactFileRequired = null) => new()
     {
         Why = why?.Trim() ?? string.Empty,
         Background = background?.Trim() ?? string.Empty,
@@ -92,6 +94,7 @@ public sealed class FrontDeskToolFunctions
             : nonGoals.Split(new[] { '、', '／', '/', ';', '；' },
                     StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .ToList(),
+        ArtifactFileRequired = artifactFileRequired,
     };
 
     [Description("既存の枠組みを再開・版上げする。同じ対象の続き・追加調査の依頼では、新しい枠組みを作らずこちらを使う。長期ゴールが v+1 になり、目的・これまでの文脈・成果物・作業フォルダを引き継いでロードマップだけ作り直す。達成済み・アーカイブ済みの枠組みでも再開できる。")]
@@ -105,11 +108,12 @@ public sealed class FrontDeskToolFunctions
         [Description("目的の更新: 成果物を誰が読む／使うか（変わる場合のみ）")] string? audience = null,
         [Description("目的の更新: 何が分かったら／できたら成功か（変わる場合のみ）")] string? successDefinition = null,
         [Description("目的の更新: やらなくていいこと（変わる場合のみ）")] string? nonGoals = null,
+        [Description("目的の更新: 成果物ファイルが要るか（変わる場合のみ。既定は不要）")] bool? artifactFileRequired = null,
         CancellationToken cancellationToken = default)
     {
         NotifyToolCalled("reopen_goal");
         return _actions.ReopenGoalAsync(frameworkIdOrTitle, newTitle, newDescription,
-            reason, BuildPurpose(why, background, audience, successDefinition, nonGoals),
+            reason, BuildPurpose(why, background, audience, successDefinition, nonGoals, artifactFileRequired),
             cancellationToken);
     }
 
@@ -123,11 +127,12 @@ public sealed class FrontDeskToolFunctions
         [Description("目的: 成果物を誰が読む／使うか（親と違う場合のみ）")] string? audience = null,
         [Description("目的: 何が分かったら／できたら成功か")] string? successDefinition = null,
         [Description("目的: やらなくていいこと（非ゴール）")] string? nonGoals = null,
+        [Description("目的: 成果物ファイルが要るか。依頼が成果物を求める／後で参照・再利用・共有する／長くてチャットに載せにくい／定期実行の記録、のいずれかなら true。その場の確認・短い答え・確認だけの目的や、迷う場合は false（既定は不要で、結果はチャット報告に含める）")] bool? artifactFileRequired = null,
         CancellationToken cancellationToken = default)
     {
         NotifyToolCalled("derive_goal");
         return _actions.DeriveGoalAsync(parentFrameworkIdOrTitle, title, description,
-            BuildPurpose(why, background, audience, successDefinition, nonGoals),
+            BuildPurpose(why, background, audience, successDefinition, nonGoals, artifactFileRequired),
             cancellationToken);
     }
 
@@ -157,11 +162,12 @@ public sealed class FrontDeskToolFunctions
         [Description("目的: 成果物を誰が読む／使うか（聞き取れた場合のみ）")] string? audience = null,
         [Description("目的: 何が分かったら／できたら成功か（聞き取れた場合のみ）")] string? successDefinition = null,
         [Description("目的: やらなくていいこと（非ゴール。聞き取れた場合のみ）")] string? nonGoals = null,
+        [Description("目的: 成果物ファイルが要るか（判断できた場合のみ。既定は不要）")] bool? artifactFileRequired = null,
         CancellationToken cancellationToken = default)
     {
         NotifyToolCalled("update_goal_purpose");
         return _actions.UpdateGoalPurposeAsync(frameworkIdOrTitle,
-            BuildPurpose(why, background, audience, successDefinition, nonGoals),
+            BuildPurpose(why, background, audience, successDefinition, nonGoals, artifactFileRequired),
             cancellationToken);
     }
 
@@ -210,11 +216,12 @@ public sealed class FrontDeskToolFunctions
         [Description("目的: 成果物を誰が読む／使うか")] string? audience = null,
         [Description("目的: 何が分かったら／できたら成功か（1回分の完了の定義）")] string? successDefinition = null,
         [Description("目的: やらなくていいこと（非ゴール）")] string? nonGoals = null,
+        [Description("目的: 成果物ファイルが要るか。依頼が成果物を求める／後で参照・再利用・共有する／長くてチャットに載せにくい／定期実行の記録、のいずれかなら true。その場の確認・短い答え・確認だけの目的や、迷う場合は false（既定は不要で、結果はチャット報告に含める）")] bool? artifactFileRequired = null,
         CancellationToken cancellationToken = default)
     {
         NotifyToolCalled("add_schedule");
         return _actions.AddScheduleAsync(title, description,
-            BuildPurpose(why, background, audience, successDefinition, nonGoals),
+            BuildPurpose(why, background, audience, successDefinition, nonGoals, artifactFileRequired),
             daysOfWeek, timeOfDay, recurrence, onceAt, cancellationToken);
     }
 

@@ -84,7 +84,7 @@ public static class FrontStatusSnapshot
                 lines.Add($"  - 説明: {goal.Description}");
             }
             var purposeLines = framework.Purpose.ToPromptLines().ToList();
-            if (purposeLines.Count == 0)
+            if (framework.Purpose.IsEmpty)
             {
                 lines.Add("  - 目的: （未記録）");
             }

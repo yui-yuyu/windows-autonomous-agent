@@ -982,7 +982,7 @@ public partial class MainWindow : System.Windows.Window
                              : $"（フォルダ {FrameworkWorkspace.FolderPathForName(_settings.ResolvedFrameworksRoot, framework.ParentWorkFolderName)} は読み取り専用）"));
         }
         var purposeLines = framework.Purpose.ToPromptLines();
-        if (purposeLines.Count == 0)
+        if (framework.Purpose.IsEmpty)
         {
             tagLines.Add("目的: （未記録。窓口チャットで深掘りすると記録されます）");
         }

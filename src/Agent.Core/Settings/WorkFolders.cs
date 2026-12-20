@@ -81,7 +81,9 @@ public sealed class WorkFoldersConfig
 /// 「実行ファイルの隣 → カレントディレクトリ → %AppData%\WindowsAutonomousAgent\」
 /// で、最初に見つかった1ファイルだけ使う。
 /// 形式: [{ "path": "C:\\...", "mode": "readwrite" }, { "path": "...", "mode": "readonly" }]
-/// mode 省略時は readonly（安全側）。不正な JSON・存在しないパス・不正な mode は
+/// path は %VAR% 形式の環境変数と先頭の ~（ホームフォルダ）を展開する。
+/// mode 省略時は readonly（安全側）。不正な JSON・存在しないパス・不正な mode・
+/// 展開できない環境変数は
 /// 警告を出して該当項目を無効化し、全滅なら従来の作業ルートへフォールバックする。
 /// </summary>
 public static class WorkFolders
@@ -207,11 +209,21 @@ public static class WorkFolders
             }
         }
 
+        var expanded = PathExpansion.Expand(rawPath, out var unresolved);
+        if (unresolved.Count > 0)
+        {
+            warnings.Add(
+                $"folders.json の path '{rawPath}' の環境変数 " +
+                string.Join("、", unresolved.Select(name => $"%{name}%")) +
+                " を展開できないため無効化しました" +
+                "（環境変数を設定してから再起動してください）。");
+            return null;
+        }
+
         string fullPath;
         try
         {
-            fullPath = Path.GetFullPath(
-                Environment.ExpandEnvironmentVariables(rawPath));
+            fullPath = Path.GetFullPath(expanded);
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException
                                    or PathTooLongException)

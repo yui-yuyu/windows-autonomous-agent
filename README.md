@@ -71,11 +71,12 @@ exe 隣・カレントディレクトリ・`%AppData%\WindowsAutonomousAgent\` �
 
 ```json
 [
-  { "path": "C:\\Users\\namit\\Documents\\work", "mode": "readwrite" },
-  { "path": "C:\\Users\\namit\\Documents\\reference", "mode": "readonly" }
+  { "path": "%USERPROFILE%\\Documents\\work", "mode": "readwrite" },
+  { "path": "~/Documents/reference", "mode": "readonly" }
 ]
 ```
 
+- `path` は `%USERPROFILE%` 等の環境変数（`%VAR%` 形式）と先頭の `~`（ホームフォルダ）を展開します。`AGENT_WORK_ROOT` 等のパス設定でも同じ展開が効きます。展開できない環境変数を含む項目は警告を出して無効化します
 - `mode` は `readwrite`（読み書き）／`readonly`（読み取りのみ）。省略時は `readonly`
 - 相対パスと CLI ツールの作業ディレクトリは主フォルダ（先頭の `readwrite`、無ければ先頭）基準
 - 読み取りのみのフォルダへの書き込みはコードで遮断されます。中間ファイルと成果物は従来どおり枠組み専用フォルダへ置かれます

@@ -306,11 +306,11 @@ public sealed class AgentSettings
             var configured = GetConfiguredValue("AGENT_WORK_ROOT");
             if (!string.IsNullOrWhiteSpace(configured))
             {
-                return Path.GetFullPath(configured);
+                return PathExpansion.ExpandToFullPath(configured);
             }
             if (!string.IsNullOrWhiteSpace(WorkRoot))
             {
-                return Path.GetFullPath(WorkRoot);
+                return PathExpansion.ExpandToFullPath(WorkRoot);
             }
             return Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -336,11 +336,11 @@ public sealed class AgentSettings
             var configured = GetConfiguredValue("AGENT_FRAMEWORKS_ROOT");
             if (!string.IsNullOrWhiteSpace(configured))
             {
-                return Path.GetFullPath(configured);
+                return PathExpansion.ExpandToFullPath(configured);
             }
             if (!string.IsNullOrWhiteSpace(FrameworksRoot))
             {
-                return Path.GetFullPath(FrameworksRoot);
+                return PathExpansion.ExpandToFullPath(FrameworksRoot);
             }
             return Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -365,11 +365,11 @@ public sealed class AgentSettings
             var configured = GetConfiguredValue("AGENT_KNOWLEDGE_ROOT");
             if (!string.IsNullOrWhiteSpace(configured))
             {
-                return Path.GetFullPath(configured);
+                return PathExpansion.ExpandToFullPath(configured);
             }
             if (!string.IsNullOrWhiteSpace(KnowledgeRoot))
             {
-                return Path.GetFullPath(KnowledgeRoot);
+                return PathExpansion.ExpandToFullPath(KnowledgeRoot);
             }
             return Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -382,9 +382,10 @@ public sealed class AgentSettings
     /// （配布物では exe 隣の skills フォルダを指す）。
     /// </summary>
     public string ResolvedSkillsRoot =>
-        Path.IsPathRooted(SkillsRoot)
-            ? SkillsRoot
-            : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, SkillsRoot));
+        Path.IsPathRooted(PathExpansion.Expand(SkillsRoot, out _))
+            ? PathExpansion.ExpandToFullPath(SkillsRoot)
+            : Path.GetFullPath(Path.Combine(
+                AppContext.BaseDirectory, PathExpansion.Expand(SkillsRoot, out _)));
 
     /// <summary>状態ファイルの保存先。既定は %AppData%/WindowsAutonomousAgent/state.json。</summary>
     public string StateFilePath { get; set; } = Path.Combine(

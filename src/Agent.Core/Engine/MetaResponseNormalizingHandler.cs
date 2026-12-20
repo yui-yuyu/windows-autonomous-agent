@@ -19,8 +19,15 @@ namespace Agent.Core.Engine;
 ///   トップレベル項目が含まれる
 /// そのため、SDK が読む前に本文を最小の正規形へ寄せる:
 /// トップレベルは既知項目だけ残し、output 項目の id は種別ごとの接頭辞＋
-/// 安全な文字だけの形へ書き換える（encrypted_content や call_id、本文は
-/// そのまま保持する）。PipelineMessage.Response は外部から差し替えられない
+/// 安全な文字だけの形へ書き換える。
+/// さらに reasoning 項目の encrypted_content は Base64url 形式
+/// （- と _ を含む）で返るが、SDK は通常の Base64 として読もうとして
+/// FormatException（System.Text.Json.ThrowHelper）になる。そのため
+/// レスポンス側で Base64url → 通常の Base64（パディング補完）へ変換し、
+/// リクエスト側（履歴の送り返し）で通常の Base64 → Base64url へ戻して、
+/// Meta が期待する形式で往復させる。変換できない値はその項目から
+/// encrypted_content を落とし、応答自体は読める形にする。
+/// PipelineMessage.Response は外部から差し替えられない
 /// ため、パイプラインポリシーではなく HTTP ハンドラ層で書き換える。
 /// 正規化に失敗した場合は元の本文のまま後段へ渡す（ベストエフォート）。
 /// </summary>
@@ -40,6 +47,14 @@ public sealed class MetaResponseNormalizingHandler(HttpMessageHandler innerHandl
     protected override async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request, CancellationToken cancellationToken)
     {
+        try
+        {
+            ConvertRequestEncryptedContent(request);
+        }
+        catch
+        {
+            // 変換の失敗で呼び出し自体を失敗させない（元の本文で送る）
+        }
         var response = await base.SendAsync(request, cancellationToken)
             .ConfigureAwait(false);
         try
@@ -89,6 +104,7 @@ public sealed class MetaResponseNormalizingHandler(HttpMessageHandler innerHandl
             foreach (var item in output.OfType<JsonObject>())
             {
                 NormalizeItemId(item);
+                ConvertEncryptedContent(item, toStandardBase64: true);
             }
         }
         var text = normalized.ToJsonString();
@@ -99,6 +115,117 @@ public sealed class MetaResponseNormalizingHandler(HttpMessageHandler innerHandl
         var mediaType = response.Content.Headers.ContentType?.MediaType
                         ?? "application/json";
         response.Content = new StringContent(text, Encoding.UTF8, mediaType);
+    }
+
+    /// <summary>
+    /// リクエスト本文（履歴の送り返し）の encrypted_content を通常の
+    /// Base64 から Base64url へ戻す。保存済みセッションに Base64url の
+    /// まま残っている値はそのまま送る（変換は冪等）。
+    /// </summary>
+    private static void ConvertRequestEncryptedContent(HttpRequestMessage request)
+    {
+        var path = request.RequestUri?.AbsolutePath ?? string.Empty;
+        if (!path.EndsWith("/responses", StringComparison.Ordinal)
+            || request.Content is null)
+        {
+            return;
+        }
+        var body = request.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+        if (string.IsNullOrWhiteSpace(body) || !body.TrimStart().StartsWith('{')
+            || JsonNode.Parse(body) is not JsonObject root)
+        {
+            return;
+        }
+        var changed = false;
+        foreach (var item in FindEncryptedContentHolders(root))
+        {
+            changed |= ConvertEncryptedContent(item, toStandardBase64: false);
+        }
+        if (!changed)
+        {
+            return;
+        }
+        var mediaType = request.Content.Headers.ContentType?.MediaType
+                        ?? "application/json";
+        request.Content = new StringContent(
+            root.ToJsonString(), Encoding.UTF8, mediaType);
+    }
+
+    private static IEnumerable<JsonObject> FindEncryptedContentHolders(JsonNode node)
+    {
+        switch (node)
+        {
+            case JsonObject obj:
+                if (obj.ContainsKey("encrypted_content"))
+                {
+                    yield return obj;
+                }
+                foreach (var child in obj.Select(pair => pair.Value).OfType<JsonNode>())
+                {
+                    foreach (var found in FindEncryptedContentHolders(child))
+                    {
+                        yield return found;
+                    }
+                }
+                break;
+            case JsonArray array:
+                foreach (var child in array.OfType<JsonNode>())
+                {
+                    foreach (var found in FindEncryptedContentHolders(child))
+                    {
+                        yield return found;
+                    }
+                }
+                break;
+        }
+    }
+
+    /// <summary>
+    /// encrypted_content の Base64 形式を変換する。レスポンス側は
+    /// Base64url → 通常の Base64、リクエスト側はその逆。既に目的の形式の
+    /// 値は触らない。デコードできない値は項目から落とす。
+    /// 変更したら true。
+    /// </summary>
+    private static bool ConvertEncryptedContent(JsonObject item, bool toStandardBase64)
+    {
+        if (item["encrypted_content"]?.GetValue<string>() is not { } value
+            || string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+        var isUrlSafe = value.Contains('-') || value.Contains('_');
+        var isStandard = value.Contains('+') || value.Contains('/')
+                         || value.EndsWith('=');
+        if (toStandardBase64 && !isUrlSafe && isStandard)
+        {
+            return false;
+        }
+        if (!toStandardBase64 && isUrlSafe)
+        {
+            return false;
+        }
+        try
+        {
+            var standard = value.Replace('-', '+').Replace('_', '/');
+            standard = standard.PadRight(
+                standard.Length + (4 - standard.Length % 4) % 4, '=');
+            var bytes = Convert.FromBase64String(standard);
+            var converted = toStandardBase64
+                ? Convert.ToBase64String(bytes)
+                : Convert.ToBase64String(bytes)
+                    .Replace('+', '-').Replace('/', '_').TrimEnd('=');
+            if (string.Equals(converted, value, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            item["encrypted_content"] = converted;
+            return true;
+        }
+        catch (FormatException)
+        {
+            item.Remove("encrypted_content");
+            return true;
+        }
     }
 
     /// <summary>
@@ -135,3 +262,4 @@ public sealed class MetaResponseNormalizingHandler(HttpMessageHandler innerHandl
         item["id"] = prefix + safe;
     }
 }
+

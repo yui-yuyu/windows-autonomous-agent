@@ -630,10 +630,13 @@ public sealed class DummyAgentRunner : IAgentRunner
                 "承認／方向修正／やり直し／ゴール更新のどれで進めるか教えてください。",
             _ => "エラーで止まってしまいました。再開を指示してもらえれば再起動します。",
         };
+        var material = StripDeliveryHeadline(request.Kind, request.MaterialText);
         var title = string.IsNullOrWhiteSpace(request.FrameworkTitle)
             ? string.Empty
             : $"『{request.FrameworkTitle}』について、";
-        var text = $"{title}{opening}\n{request.MaterialText}";
+        var text = string.IsNullOrWhiteSpace(material)
+            ? $"{title}{opening}"
+            : $"{title}{opening}\n{material}";
         return Task.FromResult<FrontDeskReply?>(
             new FrontDeskReply(text, TokenUsage.Zero));
     }
@@ -835,7 +838,8 @@ public sealed class DummyAgentRunner : IAgentRunner
 
             if (toolResult is not null)
             {
-                return new FrontDeskReply($"（ダミー窓口）{toolResult}", TokenUsage.Zero);
+                return new FrontDeskReply(
+                    $"（ダミー窓口）{StripInternalMemo(toolResult)}", TokenUsage.Zero);
             }
             return new FrontDeskReply(
                 BuildDummyFrontReply(state, currentPhase, runState, loopError,
@@ -889,46 +893,46 @@ public sealed class DummyAgentRunner : IAgentRunner
         if (action is null && instruction is null && IsDummyGreeting(userText))
         {
             return "（ダミー窓口）もしもし、聞こえています。" +
-                   "作業の依頼や、状況の確認をどうぞ。";
+                   "何かお手伝いしましょうか？";
+        }
+        if (action is not null && !IsDummyStatusQuery(userText))
+        {
+            return "（ダミー窓口）承知しました。その内容で進めます。";
+        }
+        if (instruction is not null && !IsDummyStatusQuery(userText))
+        {
+            return "（ダミー窓口）承知しました。今後の作業に反映します。";
         }
         if (action is null && instruction is null && !IsDummyStatusQuery(userText))
         {
-            return "（ダミー窓口）承知しました。" +
-                   "「状況」で現況、「ゴール追加: タイトル」で登録、「ゴール一覧」で一覧が見られます。";
+            return "（ダミー窓口）承知しました。作業の依頼や、状況の確認をどうぞ。" +
+                   "ダミー窓口では「ゴール追加: タイトル」の形式でも受け付けます。";
         }
         var lines = new List<string>();
-        if (action is { } applied)
+        if (action is not null)
         {
-            var label = applied switch
-            {
-                SupervisorResponseKind.Approve => "承認",
-                SupervisorResponseKind.Redirect => "方向修正",
-                SupervisorResponseKind.Retry => "やり直し",
-                SupervisorResponseKind.UpdateGoal => "ゴール更新",
-                _ => applied.ToString(),
-            };
-            lines.Add($"（ダミー窓口）確認待ちへの応答「{label}」として受け付けました。");
+            lines.Add("（ダミー窓口）承知しました。その内容で進めます。");
         }
         else if (instruction is not null)
         {
-            lines.Add("（ダミー窓口）指示として記録しました。プランナーが今後の提案で参照します。");
+            lines.Add("（ダミー窓口）承知しました。今後の作業に反映します。");
         }
 
         var framework = state.ActiveFramework;
         lines.Add(framework is null
-            ? $"アクティブな枠組みはありません（登録簿 {state.Frameworks.Count} 件）。" +
-              "「ゴール追加: タイトル」で登録できます。"
-            : $"アクティブな枠組みは『{framework.Goal.Title}』" +
-              $"（v{framework.Goal.Version}／{FrontStatusSnapshot.FrameworkStatusLabel(framework.Status)}、" +
-              $"登録簿 {state.Frameworks.Count} 件）です。");
+            ? $"いま進めている作業はありません（受け付け済みの依頼は {state.Frameworks.Count} 件）。" +
+              "「ゴール追加: タイトル」で依頼できます。"
+            : $"いま進めているのは『{framework.Goal.Title}』" +
+              $"（{FrontStatusSnapshot.FrameworkStatusLabel(framework.Status)}、" +
+              $"受け付け済みの依頼は {state.Frameworks.Count} 件）です。");
         if (framework?.Roadmap is { } roadmap)
         {
-            lines.Add($"ロードマップはステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
+            lines.Add($"進捗は {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
                       (roadmap.CurrentStep is { } current
-                          ? $"、現在はステップ{current.Order}『{current.Title}』です。"
+                          ? $"、現在は『{current.Title}』です。"
                           : "しています。"));
         }
-        lines.Add($"完了サイクルは {framework?.CycleCount ?? 0} 件、現在のフェーズは {phase} です。" +
+        lines.Add($"完了した作業単位は {framework?.CycleCount ?? 0} 件、現在の段階は {phase} です。" +
                   $"全体の累計トークンは合計 {state.TotalTokens:N0} です。");
         lines.Add($"稼働状態は {FrontStatusSnapshot.RunStateLabel(runState)}" +
                   (runState == EngineRunState.Error && loopError is not null
@@ -938,14 +942,79 @@ public sealed class DummyAgentRunner : IAgentRunner
                           : string.Empty) + "です。");
         if (pending is not null && action is null)
         {
-            lines.Add($"サイクル #{pending.CycleNumber} の報告が確認待ちです。" +
+            lines.Add("確認をお願いしている事項があります。" +
                       "「承認」「方向修正: 内容」「やり直し」「ゴール更新」のいずれかで応答できます。");
         }
         else if (pending is null)
         {
-            lines.Add("現在、確認待ちの事項はありません。");
+            lines.Add("現在、確認をお願いしている事項はありません。");
         }
         return string.Join("\n", lines);
+    }
+
+    /// <summary>
+    /// 配達材料の先頭にある見出しを取り除く。ダミーの冒頭文と材料の見出しが
+    /// 同じ内容を繰り返さないようにするため。本文の改行や字下げは保つ。
+    /// </summary>
+    private static string StripDeliveryHeadline(
+        ReportDeliveryKind kind, string materialText)
+    {
+        var material = (materialText ?? string.Empty).Trim();
+        if (kind == ReportDeliveryKind.LoopError)
+        {
+            const string prefix = "エラーで止まってしまいました。理由は";
+            const string suffix = "再開を指示してもらえれば再起動します";
+            if (material.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                var reason = material[prefix.Length..];
+                var suffixIndex = reason.IndexOf(suffix, StringComparison.Ordinal);
+                if (suffixIndex >= 0)
+                {
+                    reason = reason[..suffixIndex].Trim();
+                }
+                return reason.Length == 0 ? string.Empty : $"理由は{reason}";
+            }
+            return material;
+        }
+
+        string[] headlines =
+        {
+            "依頼の作業が完了しました。",
+            "定時実行の今回分が完了しました。",
+            "確認をお願いしたい事項があります。",
+        };
+        foreach (var headline in headlines)
+        {
+            if (material.StartsWith(headline, StringComparison.Ordinal))
+            {
+                return material[headline.Length..].TrimStart('\r', '\n');
+            }
+        }
+        return material;
+    }
+
+    /// <summary>
+    /// ツール結果に含まれる「（内部メモ: ...）」を取り除く。本物の窓口は
+    /// 指示文で内部メモを相手へ出さない作法だが、ダミーは結果文をそのまま
+    /// 返すため、ここで落とす。
+    /// </summary>
+    private static string StripInternalMemo(string toolResult)
+    {
+        var result = toolResult;
+        while (true)
+        {
+            var start = result.IndexOf("（内部メモ:", StringComparison.Ordinal);
+            if (start < 0)
+            {
+                return result.Trim();
+            }
+            var end = result.IndexOf('）', start);
+            if (end < 0)
+            {
+                return result[..start].Trim();
+            }
+            result = result[..start] + result[(end + 1)..];
+        }
     }
 
     public Task<TokenUsage> ReportSupervisorInstructionAsync(

@@ -76,14 +76,16 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         var framework = _engine.AddFramework(title, description, purpose, CurrentOrigin);
         var isActive = State.ActiveFrameworkId == framework.Id;
         var purposeNote = framework.Purpose.IsEmpty
-            ? "目的は未記録です。深掘りで聞き取れたら update_goal_purpose で記録してください。"
-            : "目的も枠組みに記録しました（プランナー・ワーカー・検証者が共有します）。";
-        var startNote = _engine.IsPaused
-            ? "現在は一時停止中のため、再開の指示があるまで作業は始まりません。"
-            : "ループは常駐しているため、自動で作業が始まります。";
-        return Task.FromResult(isActive
-            ? $"新しい長期ゴール『{framework.Goal.Title}』を登録し、アクティブにしました。{startNote}{purposeNote}"
-            : $"新しい長期ゴール『{framework.Goal.Title}』を下書きとして登録しました。作業を始めるには switch_goal で切り替えてください。{purposeNote}");
+            ? "（内部メモ: 目的は未記録。聞き取れたら update_goal_purpose で記録する）"
+            : string.Empty;
+        if (!isActive)
+        {
+            return Task.FromResult(
+                $"『{framework.Goal.Title}』を受け付けました。いま進めている作業があるため、こちらは開始待ちです。{purposeNote}");
+        }
+        return Task.FromResult(_engine.IsPaused
+            ? $"『{framework.Goal.Title}』を受け付けました。現在は一時停止中なので、再開の指示があるまで始めません。{purposeNote}"
+            : $"『{framework.Goal.Title}』を受け付けました。作業を始めます。{purposeNote}");
     }
 
     public async Task<string> ReopenGoalAsync(
@@ -95,13 +97,9 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
             var framework = await _engine.ReopenFrameworkAsync(
                 frameworkIdOrTitle, newTitle, newDescription, reason, purpose,
                 CurrentOrigin, cancellationToken);
-            var startNote = _engine.IsPaused
-                ? "現在は一時停止中のため、再開の指示があるまで作業は始まりません。"
-                : "ループは常駐しているため、自動で作業が始まります。";
-            return $"枠組み『{framework.Goal.Title}』を再開し、長期ゴールを " +
-                   $"v{framework.Goal.Version} にしました。目的・これまでの文脈・成果物・" +
-                   $"作業フォルダ（{FrameworkWorkspace.FolderPath(_engine.FrameworksRoot, framework)}）を引き継ぎ、" +
-                   $"ロードマップは作り直します。{startNote}";
+            return _engine.IsPaused
+                ? $"『{framework.Goal.Title}』を受け付けました。前回の内容を引き継ぎますが、現在は一時停止中なので、再開の指示があるまで始めません。"
+                : $"『{framework.Goal.Title}』を受け付けました。前回の内容を引き継いで作業を始めます。";
         }
         catch (InvalidOperationException ex)
         {
@@ -122,17 +120,14 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
             var framework = _engine.DeriveFramework(
                 parentFrameworkIdOrTitle, title, description, purpose, CurrentOrigin);
             var isActive = State.ActiveFrameworkId == framework.Id;
-            var startNote = _engine.IsPaused
-                ? "現在は一時停止中のため、再開の指示があるまで作業は始まりません。"
-                : "ループは常駐しているため、自動で作業が始まります。";
-            return Task.FromResult(isActive
-                ? $"派生元の報告要約と作業フォルダ（読み取り専用）を引き継いで、" +
-                  $"新しい長期ゴール『{framework.Goal.Title}』を登録し、アクティブにしました。" +
-                  $"専用の作業フォルダは {FrameworkWorkspace.FolderPath(_engine.FrameworksRoot, framework)} です。{startNote}"
-                : $"派生元の報告要約と作業フォルダ（読み取り専用）を引き継いで、" +
-                  $"新しい長期ゴール『{framework.Goal.Title}』を下書きとして登録しました。" +
-                  $"作業を始めるには switch_goal で切り替えてください。" +
-                  $"専用の作業フォルダは {FrameworkWorkspace.FolderPath(_engine.FrameworksRoot, framework)} です。");
+            if (!isActive)
+            {
+                return Task.FromResult(
+                    $"『{framework.Goal.Title}』を受け付けました。関連する前回の内容を引き継ぎますが、いま進めている作業があるため、こちらは開始待ちです。");
+            }
+            return Task.FromResult(_engine.IsPaused
+                ? $"『{framework.Goal.Title}』を受け付けました。関連する前回の内容を引き継ぎますが、現在は一時停止中なので、再開の指示があるまで始めません。"
+                : $"『{framework.Goal.Title}』を受け付けました。関連する前回の内容を引き継いで作業を始めます。");
         }
         catch (InvalidOperationException ex)
         {
@@ -148,13 +143,13 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
             var wasRunning = _engine.IsCycleRunning;
             var framework = await _engine.SwitchFrameworkAsync(
                 frameworkIdOrTitle, cancellationToken);
-            var pendingNote = framework.PendingAttentionReport is { } pending
-                ? $"この枠組みにはサイクル #{pending.CycleNumber} の確認待ちが残っています。"
+            var pendingNote = framework.PendingAttentionReport is not null
+                ? "確認をお願いしたい事項が残っています。"
                 : string.Empty;
             return (wasRunning
-                       ? "実行中の活動を中止してから、"
+                       ? "いまの作業を止めて、"
                        : string.Empty)
-                   + $"アクティブな枠組みを『{framework.Goal.Title}』へ切り替えました。{pendingNote}";
+                   + $"『{framework.Goal.Title}』を進めます。{pendingNote}";
         }
         catch (InvalidOperationException ex)
         {
@@ -170,9 +165,9 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
             var framework = await _engine.ArchiveFrameworkAsync(
                 frameworkIdOrTitle, cancellationToken);
             var activeNote = State.ActiveFramework is null
-                ? "アクティブな枠組みは無くなりました。次に作業する枠組みを switch_goal で選んでください。"
-                : $"現在のアクティブな枠組みは『{State.ActiveFramework.Goal.Title}』です。";
-            return $"枠組み『{framework.Goal.Title}』をアーカイブしました。記録は残ります。{activeNote}";
+                ? "次に進める作業は決まっていません。"
+                : $"いま進めているのは『{State.ActiveFramework.Goal.Title}』です。";
+            return $"『{framework.Goal.Title}』を閉じました。記録は残ります。{activeNote}";
         }
         catch (InvalidOperationException ex)
         {
@@ -191,18 +186,14 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
             if (changed.Count == 0)
             {
                 return Task.FromResult(
-                    $"枠組み『{framework.Goal.Title}』の目的に変更はありませんでした" +
-                    "（新しい内容が無いか、既に同じ内容が記録されています）。");
+                    $"『{framework.Goal.Title}』の目的は、すでにその内容になっていました。");
             }
             var missing = framework.Purpose.MissingFieldLabels();
             var missingNote = missing.Count == 0
-                ? "目的の主要項目はそろいました。"
-                : $"まだ未記録の項目: {string.Join("／", missing)}" +
-                  "（聞き取れたら update_goal_purpose で足してください）。";
+                ? string.Empty
+                : $"（内部メモ: 目的の未記録項目は {string.Join("／", missing)}。聞き取れたら update_goal_purpose で足す）";
             return Task.FromResult(
-                $"枠組み『{framework.Goal.Title}』の目的を更新しました" +
-                $"（{string.Join("／", changed)}）。" +
-                "次回以降の提案・実行・検証の文脈へ反映されます。" + missingNote);
+                $"『{framework.Goal.Title}』の目的を更新しました。今後の作業に反映します。{missingNote}");
         }
         catch (InvalidOperationException ex)
         {
@@ -239,7 +230,7 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
             _engine.LogForDiagnostics($"上司指示のプランナー投入に失敗しました（記録は状態に残っています）: {ex.Message}");
         }
 
-        return $"指示を記録しました: {text}（枠組み『{framework.Goal.Title}』に残し、そのプランナーが今後の提案で参照します）";
+        return "承知しました。今後の作業に反映します。";
     }
 
     public Task<string> CancelCurrentActivityAsync(
@@ -251,8 +242,8 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
             SupervisorInterventionKind.Cancel,
             cancelled ? $"実行中のサイクルを中止: {detail}" : $"中止が指示されたが実行中のサイクルなし: {detail}");
         return Task.FromResult(cancelled
-            ? "実行中のサイクル／短期ゴールの中止を開始しました。中止されたことは理由とともに報告へ記録されます。"
-            : "現在実行中のサイクルはありません。中止する対象がないため、何もしていません。");
+            ? "止める指示を出しました。いまの作業は区切りのところで止まります。"
+            : "いま実行中の作業はありませんでした。");
     }
 
     public Task<string> PauseFrameworkAsync(CancellationToken cancellationToken)
@@ -260,8 +251,7 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         _engine.Pause();
         _engine.RecordIntervention(SupervisorInterventionKind.Pause, "フレームワークを一時停止");
         return Task.FromResult(
-            "フレームワークを一時停止しました。現在のサイクルが終わったところで止まります。" +
-            "再開の指示があるまで新しいサイクルは始まらず、アプリを再起動しても停止したままです。");
+            "一時停止しました。いまの作業が終わったところで止まり、再開の指示があるまで次は始めません。");
     }
 
     public Task<string> ResumeFrameworkAsync(CancellationToken cancellationToken)
@@ -272,8 +262,8 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         _engine.Resume();
         _engine.RecordIntervention(SupervisorInterventionKind.Resume, "フレームワークを再開");
         return Task.FromResult(wasError
-            ? $"エラー停止（{loopError}）からループを再起動して再開しました。"
-            : "フレームワークを再開しました。未完了ゴールがあれば自動でサイクルが回ります。");
+            ? $"エラーで止まっていたため、再起動して再開しました（{loopError}）。"
+            : "再開しました。残っている作業があれば進めます。");
     }
 
     public Task<string> AddScheduleAsync(
@@ -340,16 +330,13 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
                 timeOfDay ?? string.Empty, parsedOnceAt, CurrentOrigin);
             var next = ScheduleCalculator.NextFireAt(schedule, _engine.Now);
             var nextNote = next is { } nextAt
-                ? $"次回は {nextAt:yyyy/MM/dd}({ScheduleCalculator.DayLabel(nextAt.DayOfWeek)}) {nextAt:HH:mm} に発火します。"
-                : "次回発火は未定です。";
+                ? $"次回は {nextAt:yyyy/MM/dd}({ScheduleCalculator.DayLabel(nextAt.DayOfWeek)}) {nextAt:HH:mm} に実行します。"
+                : "次回の実行時刻は未定です。";
             var purposeNote = framework.Purpose.IsEmpty
-                ? "目的は未記録です。深掘りで聞き取れたら update_goal_purpose で記録してください。"
-                : "目的も枠組みに記録しました（毎回の実行で共通に使われます）。";
+                ? "（内部メモ: 目的は未記録。聞き取れたら update_goal_purpose で記録する）"
+                : string.Empty;
             return Task.FromResult(
-                $"定時実行『{framework.Goal.Title}』を登録しました" +
-                $"（{ScheduleCalculator.Describe(schedule)}）。{nextNote}" +
-                "発火したら実行キューへ入り、作業中なら順番待ちして実行されます。" +
-                purposeNote);
+                $"『{framework.Goal.Title}』を予定しました（{ScheduleCalculator.Describe(schedule)}）。{nextNote}{purposeNote}");
         }
         catch (ArgumentException ex)
         {
@@ -369,13 +356,13 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         {
             var (schedule, framework) = _engine.CancelSchedule(
                 scheduleIdOrFrameworkIdOrTitle);
-            var runningNote = framework?.CurrentScheduleRunNumber is { } runNumber
-                ? $"実行中の第{runNumber}回はそのまま続きます。"
+            var runningNote = framework?.CurrentScheduleRunNumber is not null
+                ? "いま実行中の分はそのまま続きます。"
                 : string.Empty;
             return Task.FromResult(
-                $"定時実行『{framework?.Goal.Title ?? schedule.FrameworkId}』" +
+                $"『{framework?.Goal.Title ?? schedule.FrameworkId}』の予定" +
                 $"（{ScheduleCalculator.Describe(schedule)}）を取り消しました。" +
-                "以後の発火は止まり、実行待ち分も取り除きました。" + runningNote);
+                "今後は実行しません。" + runningNote);
         }
         catch (InvalidOperationException ex)
         {
@@ -400,7 +387,7 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
             _engine.RecordIntervention(
                 SupervisorInterventionKind.AttentionResponse,
                 $"確認応答『{KindLabel(kind.Value)}』が指示されたが、確認待ちは無かったため未適用");
-            return "現在、確認待ちの報告はありません。そのため応答は適用されませんでした。";
+            return "いま確認をお願いしている事項はありませんでした。";
         }
 
         if (kind == SupervisorResponseKind.UpdateGoal
@@ -409,7 +396,7 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
             _engine.RecordIntervention(
                 SupervisorInterventionKind.AttentionResponse,
                 $"ゴール更新が指示されたが、サイクル #{pending.CycleNumber} に変更提案が無いため未適用");
-            return $"サイクル #{pending.CycleNumber} の確認事項には長期ゴールの変更提案が含まれていないため、ゴール更新は適用できませんでした。";
+            return "いまの確認事項には、目標を変更する提案が含まれていないため、その応答はできませんでした。";
         }
 
         await _engine.RespondToSupervisorAsync(kind.Value, note);
@@ -417,7 +404,7 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
             SupervisorInterventionKind.AttentionResponse,
             $"サイクル #{pending.CycleNumber}『{pending.ShortTermGoalTitle}』へ『{KindLabel(kind.Value)}』で応答" +
             (string.IsNullOrWhiteSpace(note) ? string.Empty : $": {note.Trim()}"));
-        return $"確認待ちのサイクル #{pending.CycleNumber}『{pending.ShortTermGoalTitle}』へ『{KindLabel(kind.Value)}』で応答しました。";
+        return "承知しました。その内容で進めます。";
     }
 
     /// <summary>ツール引数の action 文字列を応答の種類へ解釈する（英語キーと日本語表記の両対応）。</summary>

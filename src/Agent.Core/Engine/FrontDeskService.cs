@@ -293,10 +293,6 @@ public sealed class FrontDeskService
                 ? "定時実行の今回分が完了しました。"
                 : "依頼の作業が完了しました。"
             : "確認をお願いしたい事項があります。";
-        var fallback = framework is not null
-            ? headline + "\n" + FrameworkReportSummary.Build(framework, report)
-            : headline + $"\n- サイクル #{report.CycleNumber}『{report.ShortTermGoalTitle}』" +
-              $"\n- 完了内容: {report.CompletedSummary}";
         // 窓口に会話の文脈へ合う報告文を書かせる（Issue #38）。
         // 材料は申し送り（無ければ作業概要）と成果物の所在・確認理由
         var material = new List<string> { headline };
@@ -315,13 +311,19 @@ public sealed class FrontDeskService
             material.Add($"確認をお願いしたい理由: {report.EscalationReason}");
             if (!string.IsNullOrWhiteSpace(report.LongTermGoalChangeProposal))
             {
-                material.Add($"長期ゴールの変更提案: {report.LongTermGoalChangeProposal}");
+                material.Add($"目標の変更提案: {report.LongTermGoalChangeProposal}");
             }
         }
+        var materialText = string.Join(
+            "\n", material.Where(m => !string.IsNullOrWhiteSpace(m)));
+        // 生成失敗時のフォールバックも、内部報告の羅列ではなく結果中心にする
+        var fallback = kind == ReportDeliveryKind.AttentionRequired
+            ? materialText +
+              "\n承認／方向修正／やり直し／ゴール更新のどれで進めるか教えてください。"
+            : materialText;
         var text = await ComposeReportTextAsync(
             kind.Value, origin, framework?.Goal.Title,
-            string.Join("\n", material.Where(m => !string.IsNullOrWhiteSpace(m))),
-            fallback, cancellationToken);
+            materialText, fallback, cancellationToken);
         await DeliverAsync(
             new DeliveredReport(kind.Value, origin, text, framework, report),
             cancellationToken);
@@ -339,16 +341,12 @@ public sealed class FrontDeskService
         {
             return;
         }
-        var fallback = "エラーで停止しました。\n" +
-                       $"- 理由: {message}\n" +
-                       "- 次にやること: 窓口で再開を指示するとループを再起動します" +
+        var fallback = $"エラーで止まってしまいました。理由は{message}です。" +
+                       "再開を指示してもらえれば再起動します" +
                        "（一時停止中だった場合は停止したままです）。";
         var text = await ComposeReportTextAsync(
             ReportDeliveryKind.LoopError, origin, framework?.Goal.Title,
-            $"エラーで停止しました。理由: {message}。" +
-            "窓口で再開を指示するとループを再起動します" +
-            "（一時停止中だった場合は停止したままです）。",
-            fallback, cancellationToken);
+            fallback, fallback, cancellationToken);
         await DeliverAsync(
             new DeliveredReport(
                 ReportDeliveryKind.LoopError, origin, text, framework, null),

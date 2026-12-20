@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using Agent.Core.Settings;
 
 namespace Agent.Core.Tools;
 
@@ -17,6 +18,13 @@ namespace Agent.Core.Tools;
 /// 共有領域への書き込み指定は自フォルダ配下へ振り替え、実際の保存先
 /// （絶対パス）を返す。範囲指定なし（専用フォルダ未指定）の場合は従来どおり
 /// 作業ルート配下の読み書きになる。
+///
+/// folders.json で対象フォルダを複数指定した場合は、共有領域がその一覧に
+/// 置き換わる（sharedFolders）。相対パスは主フォルダ（先頭の読み書き、
+/// 無ければ先頭）基準。読み書きフォルダへの書き込みはそのまま許可し、
+/// 読み取りのみフォルダへの絶対パス指定の書き込みは遮断する。
+/// 相対パスでの書き込みは、主フォルダが読み書きなら主フォルダへ、
+/// 読み取りのみなら従来どおり自フォルダ配下へ振り替える。
 /// </summary>
 public sealed class FileTools
 {
@@ -24,15 +32,18 @@ public sealed class FileTools
     private readonly string? _frameworksRoot;
     private readonly string? _ownFolder;
     private readonly string? _parentFolder;
+    private readonly IReadOnlyList<WorkFolder>? _sharedFolders;
 
     public FileTools(
         string workRoot,
         string? frameworksRoot = null,
         string? ownFolderAbsolutePath = null,
-        string? parentFolderAbsolutePath = null)
+        string? parentFolderAbsolutePath = null,
+        IReadOnlyList<WorkFolder>? sharedFolders = null)
     {
         _workRoot = Path.GetFullPath(workRoot);
         Directory.CreateDirectory(_workRoot);
+        _sharedFolders = sharedFolders is { Count: > 0 } ? sharedFolders : null;
         _frameworksRoot = string.IsNullOrWhiteSpace(frameworksRoot)
             ? null
             : Path.GetFullPath(frameworksRoot);
@@ -116,7 +127,7 @@ public sealed class FileTools
         }
         if (IsUnderPath(full, _ownFolder)
             || (_parentFolder is not null && IsUnderPath(full, _parentFolder))
-            || IsUnderPath(full, _workRoot))
+            || IsUnderSharedArea(full))
         {
             // 作業ルート配下の旧 frameworks/ 領域は、移行済み実体の読み取りとして
             // 自・派生元分だけ許す（他枠組みの旧フォルダは遮断）
@@ -129,11 +140,29 @@ public sealed class FileTools
         throw Forbidden(path);
     }
 
+    /// <summary>
+    /// 指定パスを含む共有フォルダ（folders.json 指定時）。入れ子指定では
+    /// 最も深い（パスの長い）フォルダのモードを優先する。
+    /// </summary>
+    private WorkFolder? FindSharedFolder(string fullPath) =>
+        _sharedFolders?
+            .Where(f => IsUnderPath(fullPath, f.Path))
+            .OrderByDescending(f => f.Path.Length)
+            .FirstOrDefault();
+
+    /// <summary>共有領域（作業ルートまたは folders.json の対象フォルダ）配下か。</summary>
+    private bool IsUnderSharedArea(string fullPath) =>
+        _sharedFolders is not null
+            ? FindSharedFolder(fullPath) is not null
+            : IsUnderPath(fullPath, _workRoot);
+
     private InvalidOperationException Forbidden(string path) => new(
         $"アクセス可能な範囲外です: {path}" +
         $"（自分のフォルダ: {_ownFolder}" +
         (_parentFolder is not null ? $"、派生元（読み取りのみ）: {_parentFolder}" : string.Empty) +
-        $"、共有領域（読み取りのみ）: {_workRoot}）");
+        (_sharedFolders is not null
+            ? $"、対象フォルダ: {string.Join(" / ", _sharedFolders.Select(f => f.Describe()))}）"
+            : $"、共有領域（読み取りのみ）: {_workRoot}）"));
 
     /// <summary>作業ルート配下の旧 frameworks/ 領域か。</summary>
     private bool IsLegacyFrameworksPath(string fullPath) =>
@@ -194,13 +223,31 @@ public sealed class FileTools
                 $"自分の作業フォルダ以外への書き込みは禁止されています: {path}" +
                 $"（書き込み先は {_ownFolder} 配下にしてください）");
         }
-        if (IsUnderPath(full, _workRoot))
+        if (IsUnderSharedArea(full))
         {
             if (IsLegacyFrameworksPath(full))
             {
                 throw new InvalidOperationException(
                     $"自分の作業フォルダ以外への書き込みは禁止されています: {path}" +
                     $"（書き込み先は {_ownFolder} 配下にしてください）");
+            }
+            if (_sharedFolders is not null)
+            {
+                var folder = FindSharedFolder(full)!;
+                if (folder.IsReadWrite)
+                {
+                    return full;
+                }
+                if (Path.IsPathRooted((path ?? string.Empty).Trim()))
+                {
+                    // 読み取りのみフォルダへの絶対パス指定は意図が明確なので遮断する
+                    throw new InvalidOperationException(
+                        $"読み取りのみの対象フォルダへは書き込めません: {path}" +
+                        $"（書き込み先は {_ownFolder} 配下か、読み書きフォルダにしてください）");
+                }
+                // 相対指定は従来どおり自フォルダ配下へ振り替える
+                return Path.Combine(
+                    _ownFolder, Path.GetRelativePath(_workRoot, full));
             }
             // 共有領域への書き込みは自フォルダ配下へ振り替える
             var relative = Path.GetRelativePath(_workRoot, full);
@@ -241,7 +288,7 @@ public sealed class FileTools
         }
         return IsUnderPath(fullPath, _ownFolder)
                || (_parentFolder is not null && IsUnderPath(fullPath, _parentFolder))
-               || IsUnderPath(fullPath, _workRoot);
+               || IsUnderSharedArea(fullPath);
     }
 
     /// <summary>

@@ -64,6 +64,24 @@ Windows向け従業員型 自律エージェント（開発中）
 - 役割ごとの推論 effort（`AGENT_REASONING_EFFORT` / `_PLANNER` / `_WORKER` / `_VERIFY` / `_FRONT`）はどちらのプロバイダでも効きます
 - Meta を選んで `MODEL_API_KEY` や `META_MODEL_API_MODEL` が無い場合は、起動時の状態表示に設定エラーとして出ます（ダミーランナーで起動）
 
+## 作業対象フォルダの設定（folders.json）
+
+対象フォルダを複数指定し、フォルダごとに読み書き／読み取りのみを決められます。
+exe 隣・カレントディレクトリ・`%AppData%\WindowsAutonomousAgent\` の順に `folders.json` を探し、最初に見つかった1ファイルだけ使います。
+
+```json
+[
+  { "path": "C:\\Users\\namit\\Documents\\work", "mode": "readwrite" },
+  { "path": "C:\\Users\\namit\\Documents\\reference", "mode": "readonly" }
+]
+```
+
+- `mode` は `readwrite`（読み書き）／`readonly`（読み取りのみ）。省略時は `readonly`
+- 相対パスと CLI ツールの作業ディレクトリは主フォルダ（先頭の `readwrite`、無ければ先頭）基準
+- 読み取りのみのフォルダへの書き込みはコードで遮断されます。中間ファイルと成果物は従来どおり枠組み専用フォルダへ置かれます
+- `folders.json` が無い場合は従来どおり `AGENT_WORK_ROOT`（無ければ `%AppData%\WindowsAutonomousAgent\work`）単一フォルダです。`folders.json` がある場合はそちらが正で、`AGENT_WORK_ROOT` と併用しません
+- 不正な JSON・存在しないパス・不正な `mode` は画面ステータスに警告を出し、該当項目を無効化します（全滅なら従来の作業ルートへフォールバック）。指定フォルダは事前に作成しておいてください。変更の反映は再起動後です
+
 ## ビルド
 
 ```powershell

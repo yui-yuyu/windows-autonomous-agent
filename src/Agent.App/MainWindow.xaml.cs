@@ -88,7 +88,8 @@ public partial class MainWindow : System.Windows.Window
         // 窓口の枠組みツール（Phase C）: 状態への作用はブリッジ経由でエンジン／
         // 状態ストアを通す。ランナーへ作用先として設定し、窓口セッションの
         // 関数ツール（MAF）／ダミーのツール相当経路から使えるようにする
-        var frontActions = new FrontDeskActionBridge(_engine, runner);
+        var frontActions = new FrontDeskActionBridge(
+            _engine, runner, _settings.ResolvedWorkFolders.Summary);
         if (runner is MafAgentRunner maf)
         {
             maf.FrontDeskActions = frontActions;
@@ -1733,17 +1734,27 @@ public partial class MainWindow : System.Windows.Window
     private async void UpdateGoalButton_Click(object sender, System.Windows.RoutedEventArgs e)
         => await RespondAsync(SupervisorResponseKind.UpdateGoal);
 
-    /// <summary>ツール台帳の検証結果をステータス付近に小さく表示する。</summary>
+    /// <summary>
+    /// ツール台帳の検証結果と対象フォルダ（folders.json の要約・警告）を
+    /// ステータス付近に小さく表示する。
+    /// </summary>
     private void RefreshToolsStatus()
     {
+        var folders = _settings.ResolvedWorkFolders;
+        var foldersLine = folders.Summary +
+            (folders.Warnings.Count == 0
+                ? string.Empty
+                : "／警告: " + string.Join(" ", folders.Warnings));
         if (_toolSetup.LoadError is not null)
         {
-            ToolsStatusText.Text = $"ツール: {_toolSetup.LoadError}（ツール無しで動作）";
+            ToolsStatusText.Text =
+                $"ツール: {_toolSetup.LoadError}（ツール無しで動作）\n{foldersLine}";
             return;
         }
         if (_toolSetup.ConfigPath is null)
         {
-            ToolsStatusText.Text = "ツール: tools.json が見つかりません（ツール無しで動作）";
+            ToolsStatusText.Text =
+                $"ツール: tools.json が見つかりません（ツール無しで動作）\n{foldersLine}";
             return;
         }
         var parts = _toolSetup.AllStatuses.Select(s => s.Status switch
@@ -1753,7 +1764,7 @@ public partial class MainWindow : System.Windows.Window
             ToolStatus.Error => $"{s.ToolId} エラー（{s.Detail}）",
             _ => $"{s.ToolId} 未検証",
         });
-        ToolsStatusText.Text = "ツール: " + string.Join(" / ", parts);
+        ToolsStatusText.Text = "ツール: " + string.Join(" / ", parts) + $"\n{foldersLine}";
     }
 
     /// <summary>累計トークン消費をステータス付近に小さく表示する。</summary>

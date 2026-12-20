@@ -6,7 +6,7 @@ namespace Agent.Core.Tools;
 
 /// <summary>
 /// FileTools を MAF のツール関数として公開するホスト。
-/// 相対パスは作業ルート（共有領域、読み取りのみ）基準、枠組み専用フォルダは
+/// 相対パスは主フォルダ基準、枠組み専用フォルダと対象フォルダは
 /// 絶対パスで受ける。範囲外へは FileTools 側で遮断される（Issue #39）。
 /// 大きな読み込み結果は文脈を圧迫しないよう上限で切る。
 /// </summary>
@@ -24,9 +24,9 @@ public sealed class FileToolFunctions
         _recorder = recorder;
     }
 
-    [Description("ファイル一覧を返す。共有領域分は相対パス、専用フォルダ分は絶対パス。")]
+    [Description("ファイル一覧を返す。主フォルダ分は相対パス、専用・対象フォルダ分は絶対パス。")]
     public string ListFiles(
-        [Description("対象ディレクトリ（作業ルートからの相対パス、または専用フォルダの絶対パス。既定はルート直下）")] string relativeDirectory = ".",
+        [Description("対象ディレクトリ（主フォルダからの相対パス、または専用・対象フォルダの絶対パス。既定は主フォルダ直下）")] string relativeDirectory = ".",
         [Description("検索パターン（例: *.pdf、*.xlsx）")] string searchPattern = "*")
     {
         string Core()
@@ -45,7 +45,7 @@ public sealed class FileToolFunctions
 
     [Description("テキストファイルを読む。行範囲を指定すると部分読み込みになる。")]
     public async Task<string> ReadTextAsync(
-        [Description("ファイルのパス（共有領域は相対パス、専用フォルダは絶対パス）")] string relativePath,
+        [Description("ファイルのパス（主フォルダは相対パス、専用・対象フォルダは絶対パス）")] string relativePath,
         [Description("読み始めの行番号（1始まり。任意）")] int? startLine = null,
         [Description("読む行数（任意）")] int? lineCount = null)
     {
@@ -66,7 +66,7 @@ public sealed class FileToolFunctions
                 Core, result => result);
     }
 
-    [Description("専用の作業フォルダへテキストファイルを書き出す（フォルダは自動作成、上書き可。共有領域への相対指定は専用フォルダへ振り替えられ、実際の保存先が返る）。")]
+    [Description("テキストファイルを書き出す（フォルダは自動作成、上書き可。専用フォルダと読み書きの対象フォルダへ書ける。読み取りのみの対象フォルダへの絶対パス指定は遮断され、主フォルダが読み取りのみの場合の相対指定は専用フォルダへ振り替えられ、実際の保存先が返る）。")]
     public async Task<string> WriteTextAsync(
         [Description("ファイルのパス（専用フォルダ配下の絶対パス、または相対パス）")] string relativePath,
         [Description("書き込む内容")] string content)

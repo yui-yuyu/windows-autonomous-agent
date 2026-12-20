@@ -1,4 +1,5 @@
 using Agent.Core.Models;
+using Agent.Core.Settings;
 
 namespace Agent.Core.Tools;
 
@@ -137,7 +138,17 @@ public static class FrameworkWorkspace
     /// 読み取りのみ。他の枠組みのフォルダは遮断する。
     /// </summary>
     public static FileTools CreateScopedFileTools(
-        string workRoot, string frameworksRoot, GoalFramework framework)
+        string workRoot, string frameworksRoot, GoalFramework framework) =>
+        CreateScopedFileTools(null, workRoot, frameworksRoot, framework);
+
+    /// <summary>
+    /// 対象フォルダ解決結果（folders.json）を反映したファイルツールを作る。
+    /// folders.json が効いている場合は共有領域がその一覧になり、モードに
+    /// 従って読み書きが決まる。効いていない場合は従来どおり。
+    /// </summary>
+    public static FileTools CreateScopedFileTools(
+        WorkFoldersConfig? workFolders, string workRoot,
+        string frameworksRoot, GoalFramework framework)
     {
         var own = EnsureDirectory(frameworksRoot, workRoot, framework);
         var parent = FolderPathForName(frameworksRoot, framework.ParentWorkFolderName);
@@ -148,19 +159,25 @@ public static class FrameworkWorkspace
             framework.ParentWorkFolderName = parentLeaf;
             MigrateLegacyFolder(workRoot, parentLeaf, parent);
         }
-        return new FileTools(workRoot, frameworksRoot, own, parent);
+        return new FileTools(
+            workRoot, frameworksRoot, own, parent,
+            workFolders is { UseExplicitFolders: true } ? workFolders.Folders : null);
     }
 
     /// <summary>プロンプトへ入れる作業フォルダの説明行（パスは実体の絶対パス）。</summary>
-    public static string PromptLines(string frameworksRoot, GoalFramework framework)
+    public static string PromptLines(
+        string frameworksRoot, GoalFramework framework,
+        WorkFoldersConfig? workFolders = null)
     {
         var own = FolderPath(frameworksRoot, framework);
         var lines = $"- 専用の作業フォルダ: {own}（中間ファイル・成果物は" +
                     "このフォルダ配下に置くこと。記録目的の作業ログ・中間メモは" +
                     "ファイルではなく framework_note_append で枠組みメモへ残すこと。" +
-                    "ファイルツールではこの絶対パスで" +
-                    "指定する。入力文書の共有領域（作業ルート）は読み取りのみで、" +
-                    "相対パスは作業ルート基準）";
+                    "ファイルツールではこの絶対パスで指定する）";
+        if (workFolders is not null)
+        {
+            lines += "\n" + workFolders.PromptLine();
+        }
         var parent = FolderPathForName(frameworksRoot, framework.ParentWorkFolderName);
         if (parent is not null)
         {

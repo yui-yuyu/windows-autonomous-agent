@@ -14,11 +14,15 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
 {
     private readonly GoalCycleEngine _engine;
     private readonly IAgentRunner _runner;
+    private readonly string? _workFoldersSummary;
 
-    public FrontDeskActionBridge(GoalCycleEngine engine, IAgentRunner runner)
+    public FrontDeskActionBridge(
+        GoalCycleEngine engine, IAgentRunner runner,
+        string? workFoldersSummary = null)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
+        _workFoldersSummary = workFoldersSummary;
     }
 
     private AgentState State => _engine.State;
@@ -35,7 +39,7 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
     {
         return Task.FromResult(FrontStatusSnapshot.Build(
             State, _engine.Phase, _engine.RunState, _engine.LoopError, _engine.Now,
-            _engine.FrameworksRoot));
+            _engine.FrameworksRoot, _workFoldersSummary));
     }
 
     public Task<string> ListGoalsAsync(CancellationToken cancellationToken)

@@ -276,13 +276,30 @@ public sealed class AgentSettings
     /// <summary>ファイルツールの作業ルート（直接指定する場合のみ）。</summary>
     public string WorkRoot { get; set; } = string.Empty;
 
+    private WorkFoldersConfig? _workFolders;
+
     /// <summary>
-    /// 実際に使う作業ルート。優先順位は 環境変数／.env の AGENT_WORK_ROOT ＞
-    /// プロパティ WorkRoot ＞ 既定の %AppData%\WindowsAutonomousAgent\work。
-    /// 入力文書の共有領域として読み取りで使う（枠組み専用フォルダは
-    /// ResolvedFrameworksRoot 配下。Issue #39）。
+    /// 作業対象フォルダの解決結果。folders.json（実行ファイルの隣 →
+    /// カレントディレクトリ → %AppData%\WindowsAutonomousAgent\ の順で探索）が
+    /// あればそれが正で、AGENT_WORK_ROOT とは併用しない。無ければ従来の
+    /// 作業ルート単一フォルダ。不正な項目は警告（Warnings）に出して無効化し、
+    /// 全滅なら従来の作業ルートへフォールバックする。初回解決時に読み込んで保持する
+    /// （変更の反映は再起動）。
     /// </summary>
-    public string ResolvedWorkRoot
+    public WorkFoldersConfig ResolvedWorkFolders =>
+        _workFolders ??= WorkFolders.Load(LegacyWorkRoot);
+
+    /// <summary>
+    /// 実際に使う作業ルート（主フォルダ）。folders.json が効いていればその
+    /// 主フォルダ（先頭の読み書き、無ければ先頭）。無ければ優先順位は
+    /// 環境変数／.env の AGENT_WORK_ROOT ＞ プロパティ WorkRoot ＞
+    /// 既定の %AppData%\WindowsAutonomousAgent\work。
+    /// 相対パスの基準と CLI の作業ディレクトリに使う。
+    /// </summary>
+    public string ResolvedWorkRoot => ResolvedWorkFolders.Primary.Path;
+
+    /// <summary>folders.json が無い／無効な場合の従来の作業ルート。</summary>
+    private string LegacyWorkRoot
     {
         get
         {

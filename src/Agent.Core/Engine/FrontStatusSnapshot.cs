@@ -18,7 +18,8 @@ public static class FrontStatusSnapshot
     public static string Build(
         AgentState state, CyclePhase phase,
         EngineRunState? runState = null, string? loopError = null,
-        DateTimeOffset? now = null, string? frameworksRoot = null)
+        DateTimeOffset? now = null, string? frameworksRoot = null,
+        string? workFoldersSummary = null)
     {
         var effectiveNow = now ?? DateTimeOffset.Now;
         // 稼働状態（Issue #31）: ループは常駐しているため、「動いていない理由」は
@@ -39,6 +40,10 @@ public static class FrontStatusSnapshot
             runStateLine,
             $"- 現在のフェーズ: {PhaseDisplayName(phase)}",
         };
+        if (!string.IsNullOrWhiteSpace(workFoldersSummary))
+        {
+            lines.Add($"- {workFoldersSummary}");
+        }
         lines.AddRange(BuildFrameworkListLines(state, frameworksRoot));
         lines.AddRange(BuildScheduleLines(state, effectiveNow));
 

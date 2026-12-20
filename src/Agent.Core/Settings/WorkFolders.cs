@@ -1,0 +1,232 @@
+using System.Text.Json;
+
+namespace Agent.Core.Settings;
+
+/// <summary>作業フォルダのアクセス可否。</summary>
+public enum WorkFolderMode
+{
+    /// <summary>読み取りのみ。書き込みはコードで遮断する。</summary>
+    ReadOnly,
+
+    /// <summary>読み書き可。</summary>
+    ReadWrite,
+}
+
+/// <summary>作業対象フォルダ1件（絶対パス＋モード）。</summary>
+public sealed record WorkFolder(string Path, WorkFolderMode Mode)
+{
+    public bool IsReadWrite => Mode == WorkFolderMode.ReadWrite;
+
+    /// <summary>プロンプト・画面表示用の短い表記。</summary>
+    public string Describe() =>
+        $"{Path}（{(IsReadWrite ? "読み書き" : "読み取りのみ")}）";
+}
+
+/// <summary>
+/// 作業対象フォルダの解決結果。
+/// folders.json があればそれが正（AGENT_WORK_ROOT と併用しない）。
+/// 無ければ従来の作業ルート単一フォルダとして扱う（FromFoldersJson=false。
+/// この場合の共有領域の扱いは従来どおり読み取り＋書き込み振り替え）。
+/// </summary>
+public sealed class WorkFoldersConfig
+{
+    public required IReadOnlyList<WorkFolder> Folders { get; init; }
+
+    /// <summary>folders.json から読んだ場合のそのパス（無ければ null）。</summary>
+    public string? SourcePath { get; init; }
+
+    /// <summary>不正な項目・フォールバック等の警告（起動は止めない）。</summary>
+    public IReadOnlyList<string> Warnings { get; init; } = Array.Empty<string>();
+
+    public bool FromFoldersJson => SourcePath is not null;
+
+    /// <summary>
+    /// folders.json の有効な項目が実際に効いているか。
+    /// 不正・全滅で従来作業ルートへフォールバックした場合は false で、
+    /// 共有領域の扱いも従来どおり（読み取り＋書き込み振り替え）になる。
+    /// </summary>
+    public bool UseExplicitFolders { get; init; }
+
+    /// <summary>
+    /// 主フォルダ（相対パスの基準・CLI の作業ディレクトリ）。
+    /// 先頭の読み書きフォルダ、無ければ先頭。
+    /// </summary>
+    public WorkFolder Primary =>
+        Folders.FirstOrDefault(f => f.IsReadWrite) ?? Folders[0];
+
+    /// <summary>画面ステータス用の要約（どちらが効いているか分かる形）。</summary>
+    public string Summary => UseExplicitFolders
+        ? $"対象フォルダ: folders.json（{SourcePath}）: " +
+          string.Join(" / ", Folders.Select(f => f.Describe()))
+        : FromFoldersJson
+            ? $"対象フォルダ: {Primary.Path}（作業ルート。folders.json は無効のため未使用）"
+            : $"対象フォルダ: {Primary.Path}（作業ルート。folders.json なし）";
+
+    /// <summary>
+    /// プロンプトへ入れる対象フォルダの説明（短く）。
+    /// folders.json が無い場合は従来の作業ルート1行に倒す。
+    /// </summary>
+    public string PromptLine() => UseExplicitFolders
+        ? "- 対象フォルダ（folders.json）: " +
+          string.Join(" / ", Folders.Select(f => f.Describe())) +
+          $"。相対パスは主フォルダ {Primary.Path} 基準。" +
+          "読み取りのみのフォルダへは書き込めない。" +
+          "中間ファイルと成果物は専用の作業フォルダへ置く"
+        : $"- 作業ルート: {Primary.Path}（入力文書の共有領域。読み取りのみ。" +
+          "相対パスは作業ルート基準。中間ファイルと成果物は専用の作業フォルダへ置く）";
+}
+
+/// <summary>
+/// folders.json の読み込み。探索順は .env と同じ
+/// 「実行ファイルの隣 → カレントディレクトリ → %AppData%\WindowsAutonomousAgent\」
+/// で、最初に見つかった1ファイルだけ使う。
+/// 形式: [{ "path": "C:\\...", "mode": "readwrite" }, { "path": "...", "mode": "readonly" }]
+/// mode 省略時は readonly（安全側）。不正な JSON・存在しないパス・不正な mode は
+/// 警告を出して該当項目を無効化し、全滅なら従来の作業ルートへフォールバックする。
+/// </summary>
+public static class WorkFolders
+{
+    public const string FileName = "folders.json";
+
+    /// <summary>
+    /// 対象フォルダを解決する。folders.json が無ければ fallbackWorkRoot
+    /// （AGENT_WORK_ROOT 解決済みの従来作業ルート）を単一フォルダとして返す。
+    /// </summary>
+    public static WorkFoldersConfig Load(string fallbackWorkRoot) =>
+        LoadFrom(CandidatePaths().FirstOrDefault(File.Exists), fallbackWorkRoot);
+
+    internal static IEnumerable<string> CandidatePaths()
+    {
+        yield return Path.Combine(AppContext.BaseDirectory, FileName);
+        yield return Path.Combine(Directory.GetCurrentDirectory(), FileName);
+        yield return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "WindowsAutonomousAgent", FileName);
+    }
+
+    /// <summary>指定パスの folders.json を読む（null なら従来動作）。テスト用の口も兼ねる。</summary>
+    internal static WorkFoldersConfig LoadFrom(string? foldersJsonPath, string fallbackWorkRoot)
+    {
+        var fallback = new WorkFolder(Path.GetFullPath(fallbackWorkRoot), WorkFolderMode.ReadWrite);
+        if (foldersJsonPath is null)
+        {
+            return new WorkFoldersConfig { Folders = new[] { fallback } };
+        }
+
+        var warnings = new List<string>();
+        var folders = new List<WorkFolder>();
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(foldersJsonPath));
+            if (document.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                warnings.Add(
+                    $"folders.json（{foldersJsonPath}）は配列形式ではありません。" +
+                    "従来の作業ルートで動作します。");
+            }
+            else
+            {
+                foreach (var entry in document.RootElement.EnumerateArray())
+                {
+                    var folder = ParseEntry(entry, warnings);
+                    if (folder is not null
+                        && !folders.Any(f => string.Equals(
+                            f.Path, folder.Path, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        folders.Add(folder);
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            warnings.Add(
+                $"folders.json（{foldersJsonPath}）を読めませんでした: {ex.Message}。" +
+                "従来の作業ルートで動作します。");
+        }
+
+        if (folders.Count == 0)
+        {
+            if (warnings.Count == 0)
+            {
+                warnings.Add(
+                    $"folders.json（{foldersJsonPath}）に有効なフォルダがありません。" +
+                    "従来の作業ルートで動作します。");
+            }
+            return new WorkFoldersConfig
+            {
+                Folders = new[] { fallback },
+                SourcePath = foldersJsonPath,
+                Warnings = warnings,
+            };
+        }
+        return new WorkFoldersConfig
+        {
+            Folders = folders,
+            SourcePath = foldersJsonPath,
+            Warnings = warnings,
+            UseExplicitFolders = true,
+        };
+    }
+
+    private static WorkFolder? ParseEntry(JsonElement entry, List<string> warnings)
+    {
+        if (entry.ValueKind != JsonValueKind.Object
+            || !entry.TryGetProperty("path", out var pathElement)
+            || pathElement.ValueKind != JsonValueKind.String
+            || string.IsNullOrWhiteSpace(pathElement.GetString()))
+        {
+            warnings.Add("folders.json の項目に path が無いため無効化しました。");
+            return null;
+        }
+        var rawPath = pathElement.GetString()!.Trim();
+
+        // mode 省略時は readonly（安全側）。不正な値は項目ごと無効化する
+        var mode = WorkFolderMode.ReadOnly;
+        if (entry.TryGetProperty("mode", out var modeElement)
+            && modeElement.ValueKind != JsonValueKind.Null)
+        {
+            var rawMode = modeElement.ValueKind == JsonValueKind.String
+                ? modeElement.GetString()?.Trim().ToLowerInvariant()
+                    .Replace("-", "").Replace("_", "").Replace(" ", "")
+                : null;
+            switch (rawMode)
+            {
+                case "readwrite" or "rw":
+                    mode = WorkFolderMode.ReadWrite;
+                    break;
+                case "readonly" or "ro" or "":
+                    mode = WorkFolderMode.ReadOnly;
+                    break;
+                default:
+                    warnings.Add(
+                        $"folders.json の mode '{modeElement}' を解釈できないため" +
+                        $"項目（{rawPath}）を無効化しました。" +
+                        "\"readwrite\" か \"readonly\" を指定してください。");
+                    return null;
+            }
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(
+                Environment.ExpandEnvironmentVariables(rawPath));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException
+                                   or PathTooLongException)
+        {
+            warnings.Add(
+                $"folders.json の path '{rawPath}' を解釈できないため無効化しました: {ex.Message}");
+            return null;
+        }
+        if (!Directory.Exists(fullPath))
+        {
+            warnings.Add(
+                $"folders.json のフォルダが存在しないため無効化しました: {fullPath}" +
+                "（フォルダを作成してから再起動してください）");
+            return null;
+        }
+        return new WorkFolder(fullPath, mode);
+    }
+}

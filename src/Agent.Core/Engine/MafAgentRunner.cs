@@ -648,7 +648,8 @@ public sealed class MafAgentRunner : IAgentRunner
             {
                 Instructions = PlannerInstructions,
                 Tools = PlannerToolBuilder.Build(FrameworkWorkspace.CreateScopedFileTools(
-                        _settings.ResolvedWorkRoot, _settings.ResolvedFrameworksRoot, framework))
+                        _settings.ResolvedWorkFolders, _settings.ResolvedWorkRoot,
+                        _settings.ResolvedFrameworksRoot, framework))
                     .Concat(KnowledgeToolBuilder.Build(_knowledge, KnowledgeRole.Planner))
                     .Concat(FrameworkNoteToolBuilder.Build(framework, "プランナー"))
                     .ToList(),
@@ -1369,7 +1370,8 @@ public sealed class MafAgentRunner : IAgentRunner
                        + string.Join("\n", framework.ParentContextSummary
                            .Split('\n').Select(l => $"  {l}"));
         }
-        purpose += "\n" + FrameworkWorkspace.PromptLines(_settings.ResolvedFrameworksRoot, framework);
+        purpose += "\n" + FrameworkWorkspace.PromptLines(
+            _settings.ResolvedFrameworksRoot, framework, _settings.ResolvedWorkFolders);
         TimingScope.AddPart("目的", purpose.Length);
         return purpose;
     }
@@ -1399,7 +1401,7 @@ public sealed class MafAgentRunner : IAgentRunner
             - 長期ゴールの説明: {goal.Description}
             {PurposeSection(framework)}
             {FrameworkNotesSection(framework)}
-            - 作業ルート: {_settings.ResolvedWorkRoot}（入力文書の共有領域。読み取りのみ。中間ファイルと成果物は専用の作業フォルダへ置く）
+            {_settings.ResolvedWorkFolders.PromptLine()}
             ステップと完了条件は目的に沿って定め、非ゴールに踏み込むステップは作らないでください。
             """;
         // プランナーの継続セッションで生成する。使えない場合は単発セッションへフォールバックする。
@@ -1576,7 +1578,7 @@ public sealed class MafAgentRunner : IAgentRunner
             - 長期ゴールの説明: {framework.Goal.Description}
             {PurposeSection(framework)}
             - 完了サイクル数: {framework.CycleCount}
-            - 作業ルート: {_settings.ResolvedWorkRoot}（入力文書の共有領域。読み取りのみ。中間ファイルと成果物は専用の作業フォルダへ置く）
+            {_settings.ResolvedWorkFolders.PromptLine()}
             - ロードマップ:
             {roadmapSection}
             - 直近のサイクル:
@@ -2254,7 +2256,7 @@ public sealed class MafAgentRunner : IAgentRunner
             - 期待する成果物: {goal.ExpectedArtifact}
             - 使うスキル: {goal.SkillName ?? "（指定なし）"}
             - 予算ステップ数: {goal.BudgetSteps}
-            - 作業ルート: {_settings.ResolvedWorkRoot}（入力文書の共有領域。読み取りのみで、相対パスは作業ルート基準。中間ファイルと成果物は専用の作業フォルダへ絶対パスで置く）
+            {_settings.ResolvedWorkFolders.PromptLine()}
             {(toolNotes.Count == 0 ? string.Empty : "- ツールに関する注意:\n" + string.Join("\n", toolNotes.Select(n => $"  - {n}")))}
             """, knowledgeSection);
 
@@ -2318,7 +2320,7 @@ public sealed class MafAgentRunner : IAgentRunner
             - 期待する成果物: {goal.ExpectedArtifact}
             - 現在のスキル: {goal.SkillName ?? "（指定なし。ファイル基本ツールのみ）"}（履歴内の旧いスキルの記述よりこちらを優先してください）
             - 予算ステップ数: {goal.BudgetSteps}
-            - 作業ルート: {_settings.ResolvedWorkRoot}（入力文書の共有領域。読み取りのみで、相対パスは作業ルート基準。中間ファイルと成果物は専用の作業フォルダへ絶対パスで置く）
+            {_settings.ResolvedWorkFolders.PromptLine()}
             {(toolNotes.Count == 0 ? string.Empty : "- ツールに関する注意:\n" + string.Join("\n", toolNotes.Select(n => $"  - {n}")))}
             作業が終わったら、結果を所定のJSON形式で返してください。
             """, knowledgeSection);
@@ -2393,7 +2395,8 @@ public sealed class MafAgentRunner : IAgentRunner
         // ツール呼び出しは StepRecorder でトレースし、実行結果に載せて試行記録へ残す。
         var skill = FindSkill(goal.SkillName);
         var fileTools = FrameworkWorkspace.CreateScopedFileTools(
-            workRoot, _settings.ResolvedFrameworksRoot, framework);
+            _settings.ResolvedWorkFolders, workRoot,
+            _settings.ResolvedFrameworksRoot, framework);
         var includedCliToolIds = new List<string>();
         var built = ExecuteToolBuilder.Build(
             skill?.Tools ?? Array.Empty<string>(), fileTools, _toolSetup, toolNotes,
@@ -2416,16 +2419,17 @@ public sealed class MafAgentRunner : IAgentRunner
                 ? """
 
                     このセッションでは提供されたツール（ファイル操作／登録済みCLIツール）を使って実際に作業してください。
-                    ファイルツールの相対パスは作業ルート（共有領域、読み取りのみ）基準で、専用の作業フォルダは
-                    絶対パスで指定します。CLIツールは作業ルートを作業ディレクトリとして実行されるため、CLIへ渡す
-                    相対パスも作業ルート基準で指定してください。抽出結果などの中間成果物は専用の作業フォルダへ
+                    ファイルツールの相対パスは主フォルダ基準で、専用の作業フォルダと対象フォルダは
+                    絶対パスで指定します（読み取りのみのフォルダへは書き込めません）。CLIツールは主フォルダを
+                    作業ディレクトリとして実行されるため、CLIへ渡す相対パスも主フォルダ基準で指定してください。
+                    抽出結果などの中間成果物は専用の作業フォルダへ
                     ファイルに書き出し、文脈には要約と参照だけを残してください。作業が終わったら、最後に結果を所定のJSON形式で返してください。
                     """
                 : """
 
                     このセッションでは提供されたファイル操作ツールを使って実際に作業してください。
-                    ファイルツールの相対パスは作業ルート（共有領域、読み取りのみ）基準で、専用の作業フォルダは
-                    絶対パスで指定します。成果物は専用の作業フォルダへファイルに書き出し、
+                    ファイルツールの相対パスは主フォルダ基準で、専用の作業フォルダと対象フォルダは
+                    絶対パスで指定します（読み取りのみのフォルダへは書き込めません）。成果物は専用の作業フォルダへファイルに書き出し、
                     文脈には要約と参照だけを残してください。作業が終わったら、最後に結果を所定のJSON形式で返してください。
                     """;
         }
@@ -2906,11 +2910,11 @@ public sealed class MafAgentRunner : IAgentRunner
     自分でやろうとせず、下の3分類に従って枠組みへ渡す（定時実行なら
     add_schedule）。「ゴールとして登録して」と明示されなくても作業の
     依頼はゴール登録として扱う。依頼を枠組みにすることがあなたの仕事。
-    - 対象ファイルは作業ルート（workフォルダ）配下にある前提。ワーカーは
+    - 対象ファイルは対象フォルダ（作業ルート／folders.json 指定）配下にある前提。ワーカーは
     ファイルツールとCLI抽出ツール（xleak 等）で Excel・PDF・文書を読める。
     あなたがファイルを読めないことは断る理由にならない。添付や内容の
     貼り付けを求めない（このチャットに添付機能はない）。場所が分からない
-    場合だけ作業ルート内の相対パスを聞く。
+    場合だけ対象フォルダ内のパスを聞く。
     - アクティブな枠組みが無い待機中でも、作業依頼を受けたらその場で登録して
     開始させる。登録簿が空であることは受け付けない理由にならない。
     - ゴールは内部の役割が与えられた手段で達成できる形で書く。

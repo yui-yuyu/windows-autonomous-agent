@@ -598,7 +598,7 @@ public sealed class MafAgentRunner : IAgentRunner
         }
         var usage = ResolveUsage(response.Usage, log);
         RaiseApiCallCompleted(usage);
-        return (response.Text, usage);
+        return (AgentResponseText.ExtractFinalText(response), usage);
     }
 
     /// <summary>
@@ -855,7 +855,7 @@ public sealed class MafAgentRunner : IAgentRunner
                 RaiseCompactionDetected(CompactionRole.Planner, log);
             }
             await SavePlannerSessionAsync(cancellationToken);
-            return (response.Text, usage);
+            return (AgentResponseText.ExtractFinalText(response), usage);
         }
         finally
         {
@@ -1072,7 +1072,7 @@ public sealed class MafAgentRunner : IAgentRunner
             {
                 await SaveFrontSessionAsync(conversation.ConversationKey, cancellationToken);
             }
-            return (response.Text, usage);
+            return (AgentResponseText.ExtractFinalText(response), usage);
         }
         finally
         {
@@ -1869,7 +1869,7 @@ public sealed class MafAgentRunner : IAgentRunner
             steps.Insert(0, CompactionMarker.CreateStep(
                 log.CompactionSummaryUsage?.InputTokens, log.PostCompactionInputTokens));
         }
-        return ParseExecutionResult(response.Text, usage, steps);
+        return ParseExecutionResult(AgentResponseText.ExtractFinalText(response), usage, steps);
     }
 
     /// <summary>
@@ -2989,6 +2989,9 @@ public sealed class MafAgentRunner : IAgentRunner
     影響すること（別の作業が止まる、開始待ちになる等）は伝える。
     - ツールを呼んだら、結果を踏まえて何をしたかを返答文で伝える。
     適用されなかった場合は、相手に分かる言葉で理由を伝える。
+    ツール実行前に「承知しました。まず確認します」のような前置き文は
+    出さない。受け付けは結果を踏まえた最終文で1回だけ伝える
+    （同じ受け付けを前置きと最終文で二重に言わない）。
 
     目的の深掘りの作法（新しいゴールの登録時）:
     ゴールの文面だけでは「何のためにやるか」が抜け落ち成果物が目的から

@@ -278,23 +278,44 @@ public sealed class FileTools
                 $"フォルダが存在しません: {dir}（指定: {directory}）" +
                 "。存在しないフォルダを「ファイル0件」と報告しないこと。");
         }
-        var files = Directory.GetFiles(dir, searchPattern, SearchOption.TopDirectoryOnly)
-            .Where(f => IsReadableFile(f))
-            .Select(f => IsUnderPath(f, _workRoot) && !IsLegacyFrameworksPath(f)
+        string Display(string f) =>
+            IsUnderPath(f, _workRoot) && !IsLegacyFrameworksPath(f)
                 ? Path.GetRelativePath(_workRoot, f)
-                : f)
-            .ToList();
-        var subdirectoryCount = Directory
-            .GetDirectories(dir, "*", SearchOption.TopDirectoryOnly)
-            .Count(d => IsReadableFile(d));
-        return new DirectoryListing(dir, files, subdirectoryCount);
+                : f;
+        var entries = new List<DirectoryEntry>();
+        foreach (var d in Directory.GetDirectories(dir, "*", SearchOption.TopDirectoryOnly)
+                     .Where(IsReadableFile).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+        {
+            entries.Add(new DirectoryEntry(
+                Display(d), IsDirectory: true, SizeBytes: null,
+                Modified: Directory.GetLastWriteTime(d)));
+        }
+        foreach (var f in Directory.GetFiles(dir, searchPattern, SearchOption.TopDirectoryOnly)
+                     .Where(IsReadableFile).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+        {
+            var info = new FileInfo(f);
+            entries.Add(new DirectoryEntry(
+                Display(f), IsDirectory: false, SizeBytes: info.Length,
+                Modified: info.LastWriteTime));
+        }
+        var files = entries.Where(e => !e.IsDirectory).Select(e => e.Path).ToList();
+        return new DirectoryListing(
+            dir, files, entries.Count(e => e.IsDirectory), entries);
     }
 
     /// <summary>ListDirectory の結果。Directory は実際に見た絶対パス。</summary>
     public sealed record DirectoryListing(
         string Directory,
         IReadOnlyList<string> Files,
-        int SubdirectoryCount);
+        int SubdirectoryCount,
+        IReadOnlyList<DirectoryEntry> Entries);
+
+    /// <summary>一覧の1項目。フォルダは SizeBytes が null。</summary>
+    public sealed record DirectoryEntry(
+        string Path,
+        bool IsDirectory,
+        long? SizeBytes,
+        DateTime Modified);
 
     private bool IsReadableFile(string fullPath)
     {

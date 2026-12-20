@@ -318,6 +318,18 @@ public sealed class AgentSettings
         }
     }
 
+    private FrontPersonaConfig? _frontPersona;
+
+    /// <summary>
+    /// 窓口の人格（Issue #51）。persona.md（exe と同じフォルダ →
+    /// %AppData%\WindowsAutonomousAgent\ の順で探索。カレントは見ない）が
+    /// あればそれ、無ければ既定の人格。初回解決時に読み込んで保持する
+    /// （変更の反映は再起動）。役割のルールはコード側にあり、窓口指示文は
+    /// 人格＋ルールの合成で作る。
+    /// </summary>
+    public FrontPersonaConfig ResolvedFrontPersona =>
+        _frontPersona ??= FrontPersona.Load();
+
     /// <summary>枠組み専用フォルダの親フォルダ（直接指定する場合のみ）。</summary>
     public string FrameworksRoot { get; set; } = string.Empty;
 

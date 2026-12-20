@@ -51,6 +51,9 @@
                        Margin="0,0,16,0" Text="稼働状態: 待機中"
                        ToolTip="ループは起動時から常駐し、未完了ゴールがあれば自動で回ります。一時停止・再開は窓口チャットで指示してください" />
             <TextBlock x:Name="StatusText" VerticalAlignment="Center" Text="状態: 起動中…" />
+            <Button x:Name="OpenSettingsButton" Content="設定" Width="80" Margin="16,0,0,0"
+                    Click="OpenSettingsButton_Click"
+                    ToolTip="設定画面を開く（現在の設定・対象フォルダ・窓口の人格。変更の反映は再起動後）" />
         </StackPanel>
 
         <TextBlock Grid.Row="5" x:Name="LiveStatusText" Margin="0,0,0,4"
@@ -238,92 +241,6 @@
                 </Grid>
             </TabItem>
 
-            <TabItem Header="設定">
-                <Grid Margin="4">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-
-                    <Grid Grid.Column="0" Margin="0,0,8,0">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="*" />
-                            <RowDefinition Height="Auto" />
-                        </Grid.RowDefinitions>
-                        <TextBlock Grid.Row="0" Text="現在の設定（読み取り専用。.env 由来の値は表示のみで、キーは伏せ字）"
-                                   FontWeight="Bold" Margin="0,0,0,4" TextWrapping="Wrap" />
-                        <TextBox Grid.Row="1" x:Name="SettingsReportText" IsReadOnly="True"
-                                 TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
-                                 FontFamily="Consolas" FontSize="12"
-                                 Text="読み込み中…" />
-                        <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,8,0,0">
-                            <Button x:Name="SettingsRefreshButton" Content="再読み込み" Width="90" Margin="0,0,8,0"
-                                    Click="SettingsRefreshButton_Click"
-                                    ToolTip="現在の設定表示を組み立て直す（設定ファイルの変更反映は再起動後）" />
-                            <Button x:Name="OpenDotEnvButton" Content=".env を開く" Width="100" Margin="0,0,8,0"
-                                    Click="OpenDotEnvButton_Click"
-                                    ToolTip="実際に読み込まれた .env を既定のエディタで開く。変更の反映は再起動後" />
-                            <Button x:Name="OpenFoldersJsonButton" Content="folders.json を開く" Width="140"
-                                    Click="OpenFoldersJsonButton_Click"
-                                    ToolTip="folders.json を既定のエディタで開く。変更の反映は再起動後" />
-                        </StackPanel>
-                    </Grid>
-
-                    <Grid Grid.Column="1">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="*" />
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                        </Grid.RowDefinitions>
-                        <TextBlock Grid.Row="0" FontWeight="Bold" Margin="0,0,0,4" TextWrapping="Wrap"
-                                   Text="対象フォルダの編集（folders.json。保存しても反映は再起動後）" />
-                        <Grid Grid.Row="1" Margin="0,0,0,8">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBox Grid.Column="0" x:Name="FolderPathBox" Margin="0,0,8,0"
-                                     ToolTip="追加するフォルダのパス。%USERPROFILE% 等の環境変数や ~ を含む書き方もそのまま保存できます" />
-                            <ComboBox Grid.Column="1" x:Name="FolderModeCombo" Width="120" Margin="0,0,8,0"
-                                      SelectedIndex="1"
-                                      ToolTip="読み書き（readwrite）か読み取りのみ（readonly）か">
-                                <ComboBoxItem Content="読み取りのみ" Tag="readonly" />
-                                <ComboBoxItem Content="読み書き" Tag="readwrite" />
-                            </ComboBox>
-                            <Button Grid.Column="2" x:Name="FolderBrowseButton" Content="参照…" Width="70" Margin="0,0,8,0"
-                                    Click="FolderBrowseButton_Click"
-                                    ToolTip="フォルダ選択ダイアログで選ぶ" />
-                            <Button Grid.Column="3" x:Name="FolderAddButton" Content="追加" Width="70"
-                                    Click="FolderAddButton_Click" />
-                        </Grid>
-                        <ListBox Grid.Row="2" x:Name="FolderEditList" Margin="0,0,0,8"
-                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                            <ListBox.ItemTemplate>
-                                <DataTemplate>
-                                    <TextBlock Text="{Binding Display}" TextWrapping="Wrap" Margin="0,2" />
-                                </DataTemplate>
-                            </ListBox.ItemTemplate>
-                        </ListBox>
-                        <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,0,0,8">
-                            <Button x:Name="FolderToggleModeButton" Content="mode 切替" Width="100" Margin="0,0,8,0"
-                                    Click="FolderToggleModeButton_Click"
-                                    ToolTip="選択したフォルダの読み書き／読み取りのみを切り替える" />
-                            <Button x:Name="FolderRemoveButton" Content="削除" Width="80" Margin="0,0,8,0"
-                                    Click="FolderRemoveButton_Click" />
-                            <Button x:Name="FolderSaveButton" Content="folders.json に保存" Width="160"
-                                    Click="FolderSaveButton_Click"
-                                    ToolTip="既存の folders.json があればその場所、無ければ %AppData%\WindowsAutonomousAgent\folders.json に保存。反映は再起動後" />
-                        </StackPanel>
-                        <TextBlock Grid.Row="4" x:Name="FolderEditStatusText" TextWrapping="Wrap"
-                                   FontSize="11" Foreground="Gray" Text="" />
-                    </Grid>
-                </Grid>
-            </TabItem>
         </TabControl>
     </Grid>
 </Window>

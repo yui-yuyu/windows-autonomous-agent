@@ -1,7 +1,7 @@
 namespace Agent.Core.Settings;
 
 /// <summary>
-/// 設定タブに表示する「現在の設定」の組み立て（読み取り専用表示用）。
+/// 設定画面に表示する「現在の設定」の組み立て（読み取り専用表示用）。
 /// .env 由来の値は表示のみで、キー類は伏せ字にする
 /// （設定済みかどうかだけ分かる形。値そのものは出さない）。
 /// </summary>
@@ -81,6 +81,10 @@ public static class SettingsReport
             ? $"folders.json: {folders.SourcePath}" +
               (folders.UseExplicitFolders ? "（有効）" : "（無効のため従来の作業ルートで動作）")
             : "folders.json: （なし。従来の作業ルート単一フォルダで動作）");
+        var persona = settings.ResolvedFrontPersona;
+        lines.Add(persona.IsDefault
+            ? "persona.md: （なし。既定の人格で動作）"
+            : $"persona.md: {persona.SourcePath}（窓口の人格）");
         lines.Add("");
 
         lines.Add("■ 対象フォルダ");

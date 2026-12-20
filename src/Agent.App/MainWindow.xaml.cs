@@ -32,9 +32,8 @@ public partial class MainWindow : System.Windows.Window
     private bool _exitRequested;
     private bool _stateCorrupted;
     private bool _stateRestored;
-    // 設定タブの対象フォルダ編集（folders.json の生項目。保存しても反映は再起動後）
-    private readonly System.Collections.ObjectModel.ObservableCollection<FolderEditItem>
-        _folderEditItems = new();
+    // 設定画面（別ウィンドウ。開いている間は1つだけ）
+    private SettingsWindow? _settingsWindow;
 
     // ライブ更新用: 実行中サイクルの状態と、ツリー上の「実行中」ノードの参照
     private readonly System.Windows.Threading.DispatcherTimer _elapsedTimer;
@@ -191,9 +190,6 @@ public partial class MainWindow : System.Windows.Window
         _trayIcon.ContextMenuStrip = menu;
         _trayIcon.DoubleClick += (_, _) => ShowFromTray();
 
-        // 設定タブ: 対象フォルダ編集の初期値と現在の設定表示
-        InitializeFolderEditor();
-        RefreshSettingsTab();
 
         Loaded += OnLoaded;
     }
@@ -1743,7 +1739,7 @@ public partial class MainWindow : System.Windows.Window
     private async void UpdateGoalButton_Click(object sender, System.Windows.RoutedEventArgs e)
         => await RespondAsync(SupervisorResponseKind.UpdateGoal);
 
-    /// <summary>ツール配置状態の行（設定タブの表示用）。</summary>
+    /// <summary>ツール配置状態の行（設定画面の表示用）。</summary>
     private IReadOnlyList<string> ToolStatusLines()
     {
         if (_toolSetup.LoadError is not null)
@@ -1767,14 +1763,14 @@ public partial class MainWindow : System.Windows.Window
 
     /// <summary>
     /// ツール台帳の検証結果をステータス付近に小さく表示する。
-    /// 対象フォルダや警告の詳細は設定タブで読める形にし、ここは短く保つ。
+    /// 対象フォルダや警告の詳細は設定画面で読める形にし、ここは短く保つ。
     /// </summary>
     private void RefreshToolsStatus()
     {
         var folders = _settings.ResolvedWorkFolders;
         var warningNote = folders.Warnings.Count == 0
             ? string.Empty
-            : $"／フォルダ設定の警告 {folders.Warnings.Count} 件（設定タブ参照）";
+            : $"／フォルダ設定の警告 {folders.Warnings.Count} 件（設定画面参照）";
         if (_toolSetup.LoadError is not null)
         {
             ToolsStatusText.Text =
@@ -1796,7 +1792,7 @@ public partial class MainWindow : System.Windows.Window
             });
             ToolsStatusText.Text = "ツール: " + string.Join(" / ", parts) + warningNote;
         }
-        RefreshSettingsTab();
+        _settingsWindow?.RefreshCurrentSettings();
     }
 
     /// <summary>累計トークン消費をステータス付近に小さく表示する。</summary>
@@ -2294,200 +2290,27 @@ public partial class MainWindow : System.Windows.Window
         await SaveStateAsync();
     }
 
-    // ===== 設定タブ =====
-
-    /// <summary>設定タブの編集行1件（folders.json の生パス＋mode）。</summary>
-    private sealed class FolderEditItem : INotifyPropertyChanged
-    {
-        private WorkFolderMode _mode;
-
-        public FolderEditItem(string path, WorkFolderMode mode)
-        {
-            Path = path;
-            _mode = mode;
-        }
-
-        public string Path { get; }
-
-        public WorkFolderMode Mode
-        {
-            get => _mode;
-            set
-            {
-                _mode = value;
-                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Display)));
-            }
-        }
-
-        public string Display =>
-            $"{Path}（{(Mode == WorkFolderMode.ReadWrite ? "読み書き" : "読み取りのみ")}）";
-
-        public event PropertyChangedEventHandler? PropertyChanged;
-    }
+    // ===== 設定画面 =====
 
     /// <summary>
-    /// 対象フォルダ編集の初期値。folders.json があればその生項目、
-    /// 無ければ現在の作業ルート1件（保存すると folders.json 化される）。
+    /// 設定画面（別ウィンドウ）を開く。既に開いていれば前面に出す。
+    /// カテゴリは現在の設定／対象フォルダ／人格（Issue #52）。
     /// </summary>
-    private void InitializeFolderEditor()
+    private void OpenSettingsButton_Click(object sender, System.Windows.RoutedEventArgs e)
     {
-        FolderEditList.ItemsSource = _folderEditItems;
-        var folders = _settings.ResolvedWorkFolders;
-        if (folders.SourcePath is { } sourcePath)
+        if (_settingsWindow is not null)
         {
-            foreach (var entry in WorkFolders.LoadRawEntries(sourcePath))
-            {
-                _folderEditItems.Add(new FolderEditItem(entry.Path, entry.Mode));
-            }
-            FolderEditStatusText.Text = string.Equals(
-                    sourcePath, WorkFolders.CanonicalPath, StringComparison.OrdinalIgnoreCase)
-                ? $"保存先: {sourcePath}（exe と同じフォルダ）。保存しても反映は再起動後です。"
-                : $"現在読んでいるのは {sourcePath} ですが、保存先は exe と同じフォルダの " +
-                  $"{WorkFolders.CanonicalPath} です（保存後はそちらが優先され、" +
-                  "旧ファイルは読まれなくなります）。反映は再起動後です。";
+            _settingsWindow.Activate();
+            return;
         }
-        else
+        _settingsWindow = new SettingsWindow(
+            _settings, _runnerName, ToolStatusLines,
+            message => StatusText.Text = message)
         {
-            _folderEditItems.Add(new FolderEditItem(
-                folders.Primary.Path, WorkFolderMode.ReadWrite));
-            FolderEditStatusText.Text =
-                "folders.json はまだありません。保存すると " +
-                $"{WorkFolders.DefaultSavePath} に作成され、反映は再起動後です。";
-        }
-    }
-
-    /// <summary>現在の設定表示を組み立て直す（キー類は伏せ字）。</summary>
-    private void RefreshSettingsTab()
-    {
-        SettingsReportText.Text = SettingsReport.Build(
-            _settings, _runnerName, ToolStatusLines());
-    }
-
-    private void SettingsRefreshButton_Click(object sender, System.Windows.RoutedEventArgs e)
-    {
-        RefreshSettingsTab();
-        StatusText.Text = "状態: 設定表示を再読み込みしました（設定ファイルの変更反映は再起動後）";
-    }
-
-    private void FolderBrowseButton_Click(object sender, System.Windows.RoutedEventArgs e)
-    {
-        var dialog = new Microsoft.Win32.OpenFolderDialog
-        {
-            Title = "対象フォルダを選択",
+            Owner = this,
         };
-        if (dialog.ShowDialog(this) == true)
-        {
-            FolderPathBox.Text = dialog.FolderName;
-        }
-    }
-
-    private void FolderAddButton_Click(object sender, System.Windows.RoutedEventArgs e)
-    {
-        var path = FolderPathBox.Text.Trim();
-        if (path.Length == 0)
-        {
-            FolderEditStatusText.Text = "追加するフォルダのパスを入力してください。";
-            return;
-        }
-        var mode = FolderModeCombo.SelectedItem is System.Windows.Controls.ComboBoxItem
-            { Tag: "readwrite" }
-            ? WorkFolderMode.ReadWrite
-            : WorkFolderMode.ReadOnly;
-        _folderEditItems.Add(new FolderEditItem(path, mode));
-        FolderPathBox.Text = string.Empty;
-        FolderEditStatusText.Text =
-            "追加しました。保存するまでは folders.json に反映されません。";
-    }
-
-    private void FolderToggleModeButton_Click(object sender, System.Windows.RoutedEventArgs e)
-    {
-        if (FolderEditList.SelectedItem is FolderEditItem item)
-        {
-            item.Mode = item.Mode == WorkFolderMode.ReadWrite
-                ? WorkFolderMode.ReadOnly
-                : WorkFolderMode.ReadWrite;
-        }
-    }
-
-    private void FolderRemoveButton_Click(object sender, System.Windows.RoutedEventArgs e)
-    {
-        if (FolderEditList.SelectedItem is FolderEditItem item)
-        {
-            _folderEditItems.Remove(item);
-        }
-    }
-
-    /// <summary>
-    /// 対象フォルダ一覧を folders.json へ保存する。保存先は常に exe と
-    /// 同じフォルダ（既存ファイルが %AppData% 側にあってもこちらへ寄せる。
-    /// 探索で exe 側が優先されるため、旧ファイルは残っても読まれない）。
-    /// 存在確認の警告があれば確認を挟み、反映は再起動後である旨を表示する。
-    /// </summary>
-    private void FolderSaveButton_Click(object sender, System.Windows.RoutedEventArgs e)
-    {
-        var entries = _folderEditItems
-            .Select(item => new WorkFolderEntry(item.Path, item.Mode))
-            .ToList();
-        var warnings = WorkFolders.ValidateEntries(entries);
-        if (warnings.Count > 0)
-        {
-            var answer = System.Windows.MessageBox.Show(
-                this,
-                "次の警告があります。このまま保存しますか？\n\n" +
-                string.Join("\n", warnings.Select(warning => $"- {warning}")),
-                "folders.json の保存",
-                System.Windows.MessageBoxButton.YesNo,
-                System.Windows.MessageBoxImage.Warning);
-            if (answer != System.Windows.MessageBoxResult.Yes)
-            {
-                FolderEditStatusText.Text = "保存を取りやめました。";
-                return;
-            }
-        }
-        var savePath = WorkFolders.DefaultSavePath;
-        try
-        {
-            WorkFolders.Save(savePath, entries);
-            FolderEditStatusText.Text =
-                $"保存しました: {savePath}。反映は再起動後です" +
-                (warnings.Count > 0 ? $"（警告 {warnings.Count} 件あり）" : string.Empty);
-            StatusText.Text = "状態: folders.json を保存しました（反映は再起動後）";
-        }
-        catch (Exception ex)
-        {
-            FolderEditStatusText.Text = $"保存に失敗しました: {ex.Message}";
-        }
-    }
-
-    private void OpenDotEnvButton_Click(object sender, System.Windows.RoutedEventArgs e) =>
-        OpenConfigFile(DotEnv.SourcePath, ".env");
-
-    private void OpenFoldersJsonButton_Click(object sender, System.Windows.RoutedEventArgs e) =>
-        OpenConfigFile(
-            _settings.ResolvedWorkFolders.SourcePath ?? WorkFolders.FindExistingPath(),
-            "folders.json");
-
-    /// <summary>設定ファイルを既定のエディタで開く。無ければその旨を表示する。</summary>
-    private void OpenConfigFile(string? path, string displayName)
-    {
-        if (path is null || !System.IO.File.Exists(path))
-        {
-            StatusText.Text =
-                $"状態: {displayName} が見つかりません（探索順は exe と同じフォルダ → %AppData%\\WindowsAutonomousAgent\\）";
-            return;
-        }
-        try
-        {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = path,
-                UseShellExecute = true,
-            });
-        }
-        catch (Exception ex)
-        {
-            StatusText.Text = $"状態: {displayName} を開けませんでした - {ex.Message}";
-        }
+        _settingsWindow.Closed += (_, _) => _settingsWindow = null;
+        _settingsWindow.Show();
     }
 
     /// <summary>

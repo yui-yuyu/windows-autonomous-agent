@@ -1,0 +1,136 @@
+<Window x:Class="Agent.App.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="設定 - Windows Autonomous Agent" Width="860" Height="560"
+        MinWidth="640" MinHeight="420">
+    <Grid Margin="12">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="180" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- 左: 設定カテゴリのツリー。カテゴリは編集できる設定項目次第で増やす -->
+        <TreeView Grid.Column="0" x:Name="CategoryTree" Margin="0,0,12,0"
+                  SelectedItemChanged="CategoryTree_SelectedItemChanged">
+            <TreeViewItem Header="現在の設定" Tag="current" IsSelected="True" />
+            <TreeViewItem Header="対象フォルダ" Tag="folders" />
+            <TreeViewItem Header="人格" Tag="persona" />
+        </TreeView>
+
+        <!-- 右: 選択カテゴリの設定項目 -->
+        <Grid Grid.Column="1">
+            <!-- 現在の設定（読み取り専用） -->
+            <Grid x:Name="CurrentPanel">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <TextBlock Grid.Row="0" Text="現在の設定（読み取り専用。.env 由来の値は表示のみで、キーは伏せ字）"
+                           FontWeight="Bold" Margin="0,0,0,4" TextWrapping="Wrap" />
+                <TextBox Grid.Row="1" x:Name="SettingsReportText" IsReadOnly="True"
+                         TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                         FontFamily="Consolas" FontSize="12"
+                         Text="読み込み中…" />
+                <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,8,0,0">
+                    <Button x:Name="SettingsRefreshButton" Content="再読み込み" Width="90" Margin="0,0,8,0"
+                            Click="SettingsRefreshButton_Click"
+                            ToolTip="現在の設定表示を組み立て直す（設定ファイルの変更反映は再起動後）" />
+                    <Button x:Name="OpenDotEnvButton" Content=".env を開く" Width="100" Margin="0,0,8,0"
+                            Click="OpenDotEnvButton_Click"
+                            ToolTip="実際に読み込まれた .env を既定のエディタで開く。変更の反映は再起動後" />
+                    <Button x:Name="OpenFoldersJsonButton" Content="folders.json を開く" Width="140" Margin="0,0,8,0"
+                            Click="OpenFoldersJsonButton_Click"
+                            ToolTip="folders.json を既定のエディタで開く。変更の反映は再起動後" />
+                    <Button x:Name="OpenPersonaButton" Content="persona.md を開く" Width="140"
+                            Click="OpenPersonaButton_Click"
+                            ToolTip="窓口の人格ファイル persona.md を既定のエディタで開く。変更の反映は再起動後" />
+                </StackPanel>
+            </Grid>
+
+            <!-- 対象フォルダ -->
+            <Grid x:Name="FoldersPanel" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <TextBlock Grid.Row="0" FontWeight="Bold" Margin="0,0,0,4" TextWrapping="Wrap"
+                           Text="対象フォルダの編集（folders.json。保存しても反映は再起動後）" />
+                <Grid Grid.Row="1" Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox Grid.Column="0" x:Name="FolderPathBox" Margin="0,0,8,0"
+                             ToolTip="追加するフォルダのパス。%USERPROFILE% 等の環境変数や ~ を含む書き方もそのまま保存できます" />
+                    <ComboBox Grid.Column="1" x:Name="FolderModeCombo" Width="120" Margin="0,0,8,0"
+                              SelectedIndex="1"
+                              ToolTip="読み書き（readwrite）か読み取りのみ（readonly）か">
+                        <ComboBoxItem Content="読み取りのみ" Tag="readonly" />
+                        <ComboBoxItem Content="読み書き" Tag="readwrite" />
+                    </ComboBox>
+                    <Button Grid.Column="2" x:Name="FolderBrowseButton" Content="参照…" Width="70" Margin="0,0,8,0"
+                            Click="FolderBrowseButton_Click"
+                            ToolTip="フォルダ選択ダイアログで選ぶ" />
+                    <Button Grid.Column="3" x:Name="FolderAddButton" Content="追加" Width="70"
+                            Click="FolderAddButton_Click" />
+                </Grid>
+                <ListBox Grid.Row="2" x:Name="FolderEditList" Margin="0,0,0,8"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <TextBlock Text="{Binding Display}" TextWrapping="Wrap" Margin="0,2" />
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+                <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,0,0,8">
+                    <Button x:Name="FolderToggleModeButton" Content="mode 切替" Width="100" Margin="0,0,8,0"
+                            Click="FolderToggleModeButton_Click"
+                            ToolTip="選択したフォルダの読み書き／読み取りのみを切り替える" />
+                    <Button x:Name="FolderRemoveButton" Content="削除" Width="80" Margin="0,0,8,0"
+                            Click="FolderRemoveButton_Click" />
+                    <Button x:Name="FolderSaveButton" Content="folders.json に保存" Width="160"
+                            Click="FolderSaveButton_Click"
+                            ToolTip="保存先は常に exe と同じフォルダの folders.json。反映は再起動後" />
+                </StackPanel>
+                <TextBlock Grid.Row="4" x:Name="FolderEditStatusText" TextWrapping="Wrap"
+                           FontSize="11" Foreground="Gray" Text="" />
+            </Grid>
+
+            <!-- 人格 -->
+            <Grid x:Name="PersonaPanel" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <TextBlock Grid.Row="0" FontWeight="Bold" Margin="0,0,0,4" TextWrapping="Wrap"
+                           Text="窓口の人格（persona.md。誰として話すか＝性格・口調。保存しても反映は再起動後）" />
+                <TextBlock Grid.Row="1" Margin="0,0,0,8" TextWrapping="Wrap" FontSize="11" Foreground="Gray"
+                           Text="役割のルール（受け付け・目的の深掘り・再開／派生／新規の判断・報告の作法）はコード側にあり、ここでは変わりません。人格と矛盾する場合はルールが優先します。空にして保存すると既定の人格に戻ります。" />
+                <TextBox Grid.Row="2" x:Name="PersonaTextBox" Margin="0,0,0,8"
+                         AcceptsReturn="True" AcceptsTab="True"
+                         TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                         FontSize="12"
+                         ToolTip="窓口の性格・口調を自由に書く。保存先は exe と同じフォルダの persona.md" />
+                <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,0,0,8">
+                    <Button x:Name="PersonaSaveButton" Content="persona.md に保存" Width="160" Margin="0,0,8,0"
+                            Click="PersonaSaveButton_Click"
+                            ToolTip="保存先は常に exe と同じフォルダの persona.md。反映は再起動後" />
+                    <Button x:Name="PersonaResetButton" Content="既定の人格に戻す" Width="150"
+                            Click="PersonaResetButton_Click"
+                            ToolTip="編集欄を既定の人格の文面に戻す（保存するまではファイルに反映されません）" />
+                </StackPanel>
+                <TextBlock Grid.Row="4" x:Name="PersonaStatusText" TextWrapping="Wrap"
+                           FontSize="11" Foreground="Gray" Text="" />
+            </Grid>
+        </Grid>
+    </Grid>
+</Window>

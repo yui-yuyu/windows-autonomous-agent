@@ -89,7 +89,7 @@ public sealed class WorkFoldersConfig
 /// </summary>
 /// <summary>
 /// folders.json の項目1件（未展開の生パス＋モード）。
-/// 設定タブの編集用で、%VAR% や ~ を含むパスをそのまま保持する。
+/// 設定画面の編集用で、%VAR% や ~ を含むパスをそのまま保持する。
 /// </summary>
 public sealed record WorkFolderEntry(string Path, WorkFolderMode Mode)
 {
@@ -106,17 +106,17 @@ public static class WorkFolders
 
     /// <summary>
     /// folders.json の正の置き場所（exe と同じフォルダ）。
-    /// 設定タブからの保存先もここで、既存ファイルが %AppData% 側にあっても
+    /// 設定画面からの保存先もここで、既存ファイルが %AppData% 側にあっても
     /// 保存時にこちらへ寄せる（探索で exe 側が優先されるため矛盾しない。
     /// 旧ファイルは残るが読まれなくなる）。
     /// </summary>
     public static string CanonicalPath => Path.Combine(AppContext.BaseDirectory, FileName);
 
-    /// <summary>設定タブから保存する場合の保存先（exe と同じフォルダ）。</summary>
+    /// <summary>設定画面から保存する場合の保存先（exe と同じフォルダ）。</summary>
     public static string DefaultSavePath => CanonicalPath;
 
     /// <summary>
-    /// folders.json の項目を生パスのまま読む（設定タブの編集用）。
+    /// folders.json の項目を生パスのまま読む（設定画面の編集用）。
     /// 読めない・形式が違う場合は空一覧を返す（警告は Load 側が出す）。
     /// </summary>
     public static IReadOnlyList<WorkFolderEntry> LoadRawEntries(string foldersJsonPath)
@@ -161,7 +161,7 @@ public static class WorkFolders
     }
 
     /// <summary>
-    /// 項目一覧を folders.json 形式で書き出す（設定タブの保存用）。
+    /// 項目一覧を folders.json 形式で書き出す（設定画面の保存用）。
     /// 生パスをそのまま保存し、展開は読み込み側に任せる。
     /// </summary>
     public static void Save(string foldersJsonPath, IReadOnlyList<WorkFolderEntry> entries)

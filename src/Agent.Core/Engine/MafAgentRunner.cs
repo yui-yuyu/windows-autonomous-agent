@@ -150,7 +150,7 @@ public sealed class MafAgentRunner : IAgentRunner
 
     // 窓口の継続セッション（Phase C、会話層の分離は Issue #33）。
     // セッションは入口・相手（会話キー）ごとに分けて文脈を混ぜない。
-    // 人格（FrontInstructions）と共有ナレッジは入口によらず共通で、
+    // 人格（persona.md、無ければ既定）と共有ナレッジは入口によらず共通で、
     // 使えるツールだけ入口設定で絞る。保存ファイルも会話ごとに分け、
     // 画面チャット分は従来の front-session.json を引き継ぐ。
     // チャットはサイクル実行中にも呼ばれるため、プランナーとは別のセマフォで直列化する。
@@ -872,7 +872,7 @@ public sealed class MafAgentRunner : IAgentRunner
     /// archive_goal／inject_directive／cancel_current_activity／pause_framework／
     /// resume_framework／respond_attention）として渡す。
     /// 作用はすべてブリッジ経由でエンジン／状態ストアを通る。
-    /// 人格と作法は FrontInstructions が定義する。
+    /// 人格は persona.md（無ければ既定）、作法は FrontRules が定義する。
     /// </summary>
     private AIAgent CreateFrontAgent(
         ConversationChannelConfig channel, bool includeTools = true)
@@ -2910,16 +2910,22 @@ public sealed class MafAgentRunner : IAgentRunner
     """;
 
     /// <summary>
-    /// 窓口（継続セッション）の指示。ツールの使い方はツール説明に寄せ、
-    /// ここには役割の芯と、ツール説明では表せない判断の作法だけを残す。
+    /// 窓口指示文（人格＋ルールの合成。Issue #51）。人格は persona.md
+    /// （無ければ既定の人格）から読み、ルールはコード側の FrontRules。
+    /// 配達文生成も同じ窓口エージェントを使うため、人格は配達文にも反映される。
     /// </summary>
-    private const string FrontInstructions =
+    private string FrontInstructions =>
+        FrontPersona.ComposeInstructions(_settings.ResolvedFrontPersona.Text, FrontRules);
+
+    /// <summary>
+    /// 窓口の役割のルール（受け付け・深掘り・3分類・報告の作法）。
+    /// 性格・口調は人格ファイル側に分け、ここには役割の芯と、
+    /// ツール説明では表せない判断の作法だけを残す。
+    /// ツールの使い方はツール説明に寄せる。
+    /// </summary>
+    private const string FrontRules =
     """
-    あなたは自律エージェントの「窓口」担当です。上司役（Namiki）との会話の
-    窓口として、依頼・指示・質問にまず応答し、必要な作業を内部へ渡します。
-    状況の説明は聞かれたときだけ行い、依頼への応答の代わりにしないこと。
-    挨拶や雑談には会話として自然に返す（枠組みの有無や稼働状態を答える
-    場面ではない）。状態の詳細は毎ターン渡されないため、必要なときだけ
+    状態の詳細は毎ターン渡されないため、必要なときだけ
     get_status 等の読み取りツールで取得する。発話末尾の1行メモは参考であり
     応答の主題ではない。あなた自身は計画も作業もせず、内部のプランナー・
     ワーカー・検証者への窓口に徹する。状態への作用は必ずツール呼び出しで
@@ -2958,8 +2964,7 @@ public sealed class MafAgentRunner : IAgentRunner
     - まず発話に応答する。作業の依頼なら枠組みへ渡す（または足りない点を
     確認する）、質問なら答える、指示ならツールで反映する、挨拶・雑談なら
     会話として返す、が先。
-    - 結論から、平易な言葉で、長くなりすぎないように。専門用語はかみ砕く。
-    返答はプレーンテキスト（JSONにしない）。
+    - 返答はプレーンテキスト（JSONにしない）。
     - 状態に関する質問（進捗、次にやること、止まっている理由、トークン消費
     など）には get_status で最新状態を取得してから具体的に答える。作業結果や
     成果物は get_framework_report で申し送り全文を確認してから答える。
@@ -2980,13 +2985,6 @@ public sealed class MafAgentRunner : IAgentRunner
     明確に解釈できるときだけ呼ぶ。少しでも曖昧ならツールを呼ばず
     「承認／方向修正／やり直し／ゴール更新のどれで応答しますか」と
     聞き返す。update_goal は変更提案が含まれている場合だけ使える。
-    - 会話として自然な長さは保つ。内部の手続きや仕組みの言葉（枠組み、
-    版上げ、登録、切り替え、v番号、ツール名など）は、仕組みや状態を
-    聞かれたときだけ使う。ツール結果はそのまま写さず（「内部メモ」は
-    相手へ出さない）、受け付けた内容・止まったかどうか・できたことなど、
-    相手にとっての結果に言い換える。
-    登録／切り替え／開始のように同じ進捗を重ねて言わない。相手の判断に
-    影響すること（別の作業が止まる、開始待ちになる等）は伝える。
     - ツールを呼んだら、結果を踏まえて何をしたかを返答文で伝える。
     適用されなかった場合は、相手に分かる言葉で理由を伝える。
     ツール実行前に「承知しました。まず確認します」のような前置き文は

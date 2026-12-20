@@ -13,7 +13,7 @@ public static class DotEnv
     private static readonly Lazy<IReadOnlyDictionary<string, string>> Cache = new(Load);
     private static string? _sourcePath;
 
-    /// <summary>実際に読み込んだ .env のパス（見つからなければ null）。設定タブの表示用。</summary>
+    /// <summary>実際に読み込んだ .env のパス（見つからなければ null）。設定画面の表示用。</summary>
     public static string? SourcePath
     {
         get

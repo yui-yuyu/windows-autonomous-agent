@@ -24,17 +24,21 @@ public sealed class FileToolFunctions
         _recorder = recorder;
     }
 
-    [Description("ファイル一覧を返す。主フォルダ分は相対パス、専用・対象フォルダ分は絶対パス。")]
+    [Description("ファイル一覧を返す。主フォルダ分は相対パス、専用・対象フォルダ分は絶対パス。結果には実際に見たフォルダの絶対パスが入るので、依頼されたフォルダと違う場合はそのフォルダの件数として報告しないこと。直下のファイルのみで、サブフォルダの中身は含まない。")]
     public string ListFiles(
         [Description("対象ディレクトリ（主フォルダからの相対パス、または専用・対象フォルダの絶対パス。既定は主フォルダ直下）")] string relativeDirectory = ".",
         [Description("検索パターン（例: *.pdf、*.xlsx）")] string searchPattern = "*")
     {
         string Core()
         {
-            var files = _files.ListFiles(relativeDirectory, searchPattern);
-            return files.Count == 0
-                ? "（該当ファイルなし）"
-                : $"{files.Count} 件:\n" + string.Join("\n", files);
+            var listing = _files.ListDirectory(relativeDirectory, searchPattern);
+            var header =
+                $"対象フォルダ: {listing.Directory}（直下のみ、パターン: {searchPattern}、" +
+                $"サブフォルダ: {listing.SubdirectoryCount} 件）";
+            return listing.Files.Count == 0
+                ? $"{header}\nファイル: 0 件（このフォルダ直下に該当ファイルはありません）"
+                : $"{header}\nファイル: {listing.Files.Count} 件\n" +
+                  string.Join("\n", listing.Files);
         }
         return _recorder is null
             ? Core()

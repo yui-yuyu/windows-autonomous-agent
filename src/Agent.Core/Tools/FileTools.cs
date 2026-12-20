@@ -261,20 +261,40 @@ public sealed class FileTools
     /// （絶対パス）。共有領域分は作業ルートからの相対パス、自・派生元分は
     /// 絶対パスで返す（成果物の所在が実体と一致するように）。
     /// </summary>
-    public IReadOnlyList<string> ListFiles(string directory = ".", string searchPattern = "*")
+    public IReadOnlyList<string> ListFiles(string directory = ".", string searchPattern = "*") =>
+        ListDirectory(directory, searchPattern).Files;
+
+    /// <summary>
+    /// ファイル一覧と、実際に見たフォルダ（絶対パス）・直下のサブフォルダ数を
+    /// 一緒に返す。存在しないフォルダは空一覧と区別できるよう例外にする。
+    /// 「別のフォルダを見て0件」を依頼先フォルダの0件と誤認させないための形。
+    /// </summary>
+    public DirectoryListing ListDirectory(string directory = ".", string searchPattern = "*")
     {
         var dir = ResolveReadable(directory);
         if (!Directory.Exists(dir))
         {
-            return Array.Empty<string>();
+            throw new DirectoryNotFoundException(
+                $"フォルダが存在しません: {dir}（指定: {directory}）" +
+                "。存在しないフォルダを「ファイル0件」と報告しないこと。");
         }
-        return Directory.GetFiles(dir, searchPattern, SearchOption.TopDirectoryOnly)
+        var files = Directory.GetFiles(dir, searchPattern, SearchOption.TopDirectoryOnly)
             .Where(f => IsReadableFile(f))
             .Select(f => IsUnderPath(f, _workRoot) && !IsLegacyFrameworksPath(f)
                 ? Path.GetRelativePath(_workRoot, f)
                 : f)
             .ToList();
+        var subdirectoryCount = Directory
+            .GetDirectories(dir, "*", SearchOption.TopDirectoryOnly)
+            .Count(d => IsReadableFile(d));
+        return new DirectoryListing(dir, files, subdirectoryCount);
     }
+
+    /// <summary>ListDirectory の結果。Directory は実際に見た絶対パス。</summary>
+    public sealed record DirectoryListing(
+        string Directory,
+        IReadOnlyList<string> Files,
+        int SubdirectoryCount);
 
     private bool IsReadableFile(string fullPath)
     {

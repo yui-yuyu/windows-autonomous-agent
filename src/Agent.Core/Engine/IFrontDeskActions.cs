@@ -31,8 +31,8 @@ public interface IFrontDeskActions
 
     /// <summary>
     /// 新しい長期ゴールの枠組みを登録する。目的は窓口が深掘りで聞き取った内容を
-    /// 構造化して渡す。アクティブな枠組みが無ければ登録した枠組みが動き出し、
-    /// あれば下書きとして積まれる。
+    /// 構造化して渡す。作業中の枠組みが無ければ登録した枠組みが動き出し、
+    /// 作業中があれば下書きとして積まれる。
     /// </summary>
     Task<string> AddGoalAsync(
         string title, string? description, GoalPurpose purpose,

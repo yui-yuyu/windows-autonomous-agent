@@ -2127,8 +2127,9 @@ public sealed class GoalCycleEngine
     // ------------------------------------------------------------------
 
     /// <summary>
-    /// 新しい長期ゴールの枠組みを登録簿へ追加する。アクティブな枠組みが無ければ
-    /// 追加した枠組みをアクティブにして開始し、あれば下書きとして積む
+    /// 新しい長期ゴールの枠組みを登録簿へ追加する。作業中の枠組みが無ければ
+    /// （達成済み・アーカイブ済みだけがアクティブに残っている場合を含む）
+    /// 追加した枠組みをアクティブにして開始し、作業中があれば下書きとして積む
     /// （開始は switch_goal / 画面の切り替えで行う）。目的は窓口の深掘りで
     /// 聞き取った内容を渡す（未指定なら空で登録する）。
     /// </summary>
@@ -2147,7 +2148,7 @@ public sealed class GoalCycleEngine
         // 枠組み専用の作業フォルダを割り当てる（Issue #35。実フォルダは
         // ランナーが初回実行時に作る）
         FrameworkWorkspace.EnsureFolderName(framework);
-        var activate = _state.ActiveFramework is null;
+        var activate = CanActivateNewFramework();
         _state.Frameworks.Add(framework);
         if (activate)
         {
@@ -2252,7 +2253,8 @@ public sealed class GoalCycleEngine
     /// 親枠組みから派生した新しい枠組みを登録する（窓口の derive_goal 用。Issue #35）。
     /// 目的は別だが素材が共通する依頼向けで、親の直近報告要約と成果物の所在を
     /// 文脈へ入れ、親の作業フォルダを読み取り専用で見れるようにする。
-    /// アクティブな枠組みが無ければ派生先が動き出し、あれば下書きとして積まれる。
+    /// 作業中の枠組みが無ければ（達成済み・アーカイブ済みだけが残っている
+    /// 場合を含む）派生先が動き出し、作業中があれば下書きとして積まれる。
     /// </summary>
     public GoalFramework DeriveFramework(
         string parentFrameworkIdOrTitle, string title, string? description,
@@ -2287,7 +2289,7 @@ public sealed class GoalCycleEngine
             })
             .ToList();
         FrameworkWorkspace.EnsureFolderName(framework);
-        var activate = _state.ActiveFramework is null;
+        var activate = CanActivateNewFramework();
         _state.Frameworks.Add(framework);
         if (activate)
         {
@@ -2499,6 +2501,21 @@ public sealed class GoalCycleEngine
         var key = frameworkIdOrTitle.Trim();
         return _state.Frameworks.FirstOrDefault(f => f.Id == key)
                ?? _state.Frameworks.FirstOrDefault(f => f.Goal.Title == key);
+    }
+
+    /// <summary>
+    /// 新規・派生枠組みをそのまま開始してよいか。アクティブな枠組みが無い場合に
+    /// 加え、達成済み・アーカイブ済みだけがアクティブに残っている場合も開始する
+    /// （達成後もアクティブポインタは残るため、null 判定だけだと新規依頼が
+    /// 下書きになって切り替え指示なしに始まらない）。作業中（未完了）の
+    /// 枠組みがある場合は従来どおり下書きとして積む。
+    /// </summary>
+    private bool CanActivateNewFramework()
+    {
+        var active = _state.ActiveFramework;
+        return active is null
+               || active.Status is GoalFrameworkStatus.Achieved or GoalFrameworkStatus.Archived
+               || active.Goal.Status == LongTermGoalStatus.Achieved;
     }
 
     /// <summary>枠組みをアクティブにする（状態と長期ゴール側の状態を揃える）。</summary>

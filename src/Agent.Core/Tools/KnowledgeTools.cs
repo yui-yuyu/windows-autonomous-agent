@@ -130,10 +130,10 @@ public static class KnowledgeToolBuilder
         if (includeRead)
         {
             tools.Add(Create(host, nameof(KnowledgeToolFunctions.ReadKnowledge), "knowledge_read",
-                "共有ナレッジの分類の本文を読む（目次で当たりを付け、必要な分類だけ読む）。"));
+                "共有ナレッジの分類の本文を読む（読み取り専用）。毎ターン渡されるのは目次だけなので、内容が必要なときは分類名を指定して読むこと。"));
         }
         tools.Add(Create(host, nameof(KnowledgeToolFunctions.AppendKnowledge), "knowledge_append",
-            "共有ナレッジの分類へ内容を追記する（環境の事実・教訓・人間関係の情報など）。"));
+            "共有ナレッジの分類（環境／人間関係・上司／共通教訓／手続きの知恵）へ追記する。会話で得た人間関係・上司の情報や環境について分かったことはここへ残すこと。推測は「推測:」と分かる書き方にし、出どころは本文に書かない（更新履歴に自動記録される）。"));
         tools.Add(Create(host, nameof(KnowledgeToolFunctions.UpdateKnowledge), "knowledge_update",
             "共有ナレッジの分類の本文を置き換える（訂正・統合・失効用。変更前後は更新履歴に残る）。"));
         return tools;

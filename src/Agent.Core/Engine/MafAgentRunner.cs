@@ -483,10 +483,11 @@ public sealed class MafAgentRunner : IAgentRunner
         // セッションログ記録を差し込み、最終形のリクエストを残す（Azure 経路と同じ）。
         // Azure 用の追加ヘッダ／クエリ（api-version 等）は Meta へは付けない。
         options.AddPolicy(new SessionLogPolicy(), PipelinePosition.BeforeTransport);
-        if (_transport is not null)
-        {
-            options.Transport = _transport;
-        }
+        // Meta のレスポンス形式差（複合形式の reasoning id 等）を SDK が読む前に
+        // 正規化する HTTP ハンドラを噛ませる。セッションログは正規化後の本文を
+        // 記録する（生の形式差は MetaResponseNormalizingHandler の注記参照）。
+        options.Transport = _transport ?? new HttpClientPipelineTransport(
+            new HttpClient(new MetaResponseNormalizingHandler(new HttpClientHandler())));
         // キーの存在は CreateClient の ModelConfigurationError チェックで保証済み。
         // ApiKeyCredential が Authorization: Bearer を付与する。
         return new OpenAIClient(new ApiKeyCredential(_settings.ResolvedMetaApiKey!), options);
@@ -1118,14 +1119,32 @@ public sealed class MafAgentRunner : IAgentRunner
         {
             InvalidateFrontSession(conversation.ConversationKey);
             DiagnosticLog?.Invoke(
-                $"窓口の継続セッションでエラーのため、この回は単発セッションで応答します: {ex.Message}");
-            var (text, usage) = await RunOnceAsync(
-                "front-chat", "FrontDesk", FrontInstructions,
-                BuildPrompt(KnowledgeSectionFor(
-                    KnowledgeRole.Front, OneShotKnowledgeKey(),
-                    includeIndex: true, indexOnly: true)),
-                cancellationToken, _settings.ResolvedReasoningEffortFront);
-            return ParseFrontReply(text, usage);
+                $"窓口の継続セッションでエラーのため、この回は単発セッションで応答します: " +
+                $"{ex.GetType().Name}: {ex.Message}");
+            try
+            {
+                var (text, usage) = await RunOnceAsync(
+                    "front-chat", "FrontDesk", FrontInstructions,
+                    BuildPrompt(KnowledgeSectionFor(
+                        KnowledgeRole.Front, OneShotKnowledgeKey(),
+                        includeIndex: true, indexOnly: true)),
+                    cancellationToken, _settings.ResolvedReasoningEffortFront);
+                return ParseFrontReply(text, usage);
+            }
+            catch (Exception fallbackEx) when (fallbackEx is not OperationCanceledException)
+            {
+                // 汎用メッセージだけでは切り分けられないため、プロバイダ・モデル・
+                // 例外の種類と発生箇所（スタック先頭）を付けた例外に包んで返す
+                var origin = fallbackEx.StackTrace?
+                    .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                    .FirstOrDefault()?.Trim();
+                throw new InvalidOperationException(
+                    $"窓口応答の取得に失敗しました" +
+                    $"（{_settings.ResolvedModelProvider} / {_settings.ResolvedModelName}）: " +
+                    $"{fallbackEx.GetType().Name}: {fallbackEx.Message}" +
+                    (origin is null ? string.Empty : $" [{origin}]"),
+                    fallbackEx);
+            }
         }
     }
 

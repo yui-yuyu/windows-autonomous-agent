@@ -18,8 +18,11 @@ namespace Agent.Core.Engine;
 /// - tools / instructions のエコーや top_logprobs 等、Azure 応答に無い
 ///   トップレベル項目が含まれる
 /// そのため、SDK が読む前に本文を最小の正規形へ寄せる:
-/// トップレベルは既知項目だけ残し、output 項目の id は種別ごとの接頭辞＋
-/// 安全な文字だけの形へ書き換える。
+/// トップレベルは応答の読み取りに必須の項目だけ残し（created_at 等の
+/// 付随項目も落とす。2026-12-20 実機では正規化後も同じ FormatException が
+/// 再発し、VM 上のモックでは再現しなかったため、候補項目をまとめて外す）、
+/// output 項目は種別ごとに必須項目だけ残し、id は接頭辞＋英数字だけの
+/// 形へ書き換える（ハイフンも除く）。
 /// さらに reasoning 項目の encrypted_content は Base64url 形式
 /// （- と _ を含む）で返るが、SDK は通常の Base64 として読もうとして
 /// FormatException（System.Text.Json.ThrowHelper）になる。そのため
@@ -34,15 +37,25 @@ namespace Agent.Core.Engine;
 public sealed class MetaResponseNormalizingHandler(HttpMessageHandler innerHandler)
     : DelegatingHandler(innerHandler)
 {
-    /// <summary>正規形として残すトップレベル項目。</summary>
+    /// <summary>
+    /// 正規形として残すトップレベル項目。応答の読み取りに必須のものだけに
+    /// 絞る（store / created_at / temperature / service_tier 等の付随項目は
+    /// SDK 側で読まれなくても応答として成立し、形式差の候補を減らせる）。
+    /// </summary>
     private static readonly string[] KeptTopLevelFields =
     [
-        "id", "object", "status", "model", "output", "usage", "store",
-        "created_at", "completed_at", "error", "incomplete_details",
-        "reasoning", "tool_choice", "parallel_tool_calls", "truncation",
-        "temperature", "top_p", "service_tier", "background",
-        "max_output_tokens", "previous_response_id", "metadata", "text",
+        "id", "object", "status", "model", "output", "usage",
+        "error", "incomplete_details",
     ];
+
+    /// <summary>output 項目の種別ごとに残す項目（未知の種別はそのまま残す）。</summary>
+    private static readonly Dictionary<string, string[]> KeptItemFields = new()
+    {
+        ["reasoning"] = ["type", "id", "encrypted_content", "summary", "status"],
+        ["message"] = ["type", "id", "role", "content", "status"],
+        ["function_call"] =
+            ["type", "id", "call_id", "name", "arguments", "status"],
+    };
 
     protected override async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request, CancellationToken cancellationToken)
@@ -101,10 +114,16 @@ public sealed class MetaResponseNormalizingHandler(HttpMessageHandler innerHandl
         }
         if (normalized["output"] is JsonArray output)
         {
-            foreach (var item in output.OfType<JsonObject>())
+            for (var i = 0; i < output.Count; i++)
             {
-                NormalizeItemId(item);
-                ConvertEncryptedContent(item, toStandardBase64: true);
+                if (output[i] is not JsonObject item)
+                {
+                    continue;
+                }
+                var kept = KeepItemFields(item);
+                NormalizeItemId(kept);
+                ConvertEncryptedContent(kept, toStandardBase64: true);
+                output[i] = kept;
             }
         }
         var text = normalized.ToJsonString();
@@ -229,9 +248,51 @@ public sealed class MetaResponseNormalizingHandler(HttpMessageHandler innerHandl
     }
 
     /// <summary>
-    /// output 項目の id を種別ごとの接頭辞＋安全な文字（英数字・_・-）だけの
-    /// 形へ書き換える。複合形式 "rs_&lt;resp&gt;:rs_&lt;uuid&gt;" は後半の
-    /// 項目側 id を採用する。既に正規形の id はそのまま残す。
+    /// output 項目を種別ごとの必須項目だけに絞る。message の content 部品も
+    /// type / text / annotations だけ残す（logprobs 等の付随項目を落とす）。
+    /// 未知の種別はそのまま残す。
+    /// </summary>
+    private static JsonObject KeepItemFields(JsonObject item)
+    {
+        var type = item["type"]?.GetValue<string>();
+        if (type is null || !KeptItemFields.TryGetValue(type, out var fields))
+        {
+            return item;
+        }
+        var kept = new JsonObject();
+        foreach (var field in fields)
+        {
+            if (item[field] is { } value)
+            {
+                kept[field] = value.DeepClone();
+            }
+        }
+        if (kept["content"] is JsonArray content)
+        {
+            for (var i = 0; i < content.Count; i++)
+            {
+                if (content[i] is not JsonObject part)
+                {
+                    continue;
+                }
+                var keptPart = new JsonObject();
+                foreach (var field in new[] { "type", "text", "annotations" })
+                {
+                    if (part[field] is { } value)
+                    {
+                        keptPart[field] = value.DeepClone();
+                    }
+                }
+                content[i] = keptPart;
+            }
+        }
+        return kept;
+    }
+
+    /// <summary>
+    /// output 項目の id を種別ごとの接頭辞＋英数字だけの形へ書き換える
+    /// （UUID 形式のハイフンも除く）。複合形式 "rs_&lt;resp&gt;:rs_&lt;uuid&gt;"
+    /// は後半の項目側 id を採用する。
     /// </summary>
     private static void NormalizeItemId(JsonObject item)
     {
@@ -253,8 +314,7 @@ public sealed class MetaResponseNormalizingHandler(HttpMessageHandler innerHandl
         var core = tail.StartsWith(prefix, StringComparison.Ordinal)
             ? tail[prefix.Length..]
             : tail;
-        var safe = new string(core.Where(c =>
-            char.IsAsciiLetterOrDigit(c) || c is '_' or '-').ToArray());
+        var safe = new string(core.Where(char.IsAsciiLetterOrDigit).ToArray());
         if (safe.Length == 0)
         {
             safe = Guid.NewGuid().ToString("N");

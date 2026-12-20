@@ -1134,15 +1134,24 @@ public sealed class MafAgentRunner : IAgentRunner
             catch (Exception fallbackEx) when (fallbackEx is not OperationCanceledException)
             {
                 // 汎用メッセージだけでは切り分けられないため、プロバイダ・モデル・
-                // 例外の種類と発生箇所（スタック先頭）を付けた例外に包んで返す
-                var origin = fallbackEx.StackTrace?
+                // 例外の種類と発生箇所（内側例外のスタック先頭数フレーム）を
+                // 付けた例外に包んで返す。FormatException のように発生箇所が
+                // メッセージに現れない例外でも一発で特定できるようにする
+                var innermost = fallbackEx;
+                while (innermost.InnerException is { } inner)
+                {
+                    innermost = inner;
+                }
+                var frames = (innermost.StackTrace ?? fallbackEx.StackTrace ?? string.Empty)
                     .Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                    .FirstOrDefault()?.Trim();
+                    .Select(line => line.Trim())
+                    .Take(8);
                 throw new InvalidOperationException(
                     $"窓口応答の取得に失敗しました" +
                     $"（{_settings.ResolvedModelProvider} / {_settings.ResolvedModelName}）: " +
                     $"{fallbackEx.GetType().Name}: {fallbackEx.Message}" +
-                    (origin is null ? string.Empty : $" [{origin}]"),
+                    $" [最内: {innermost.GetType().Name}: {innermost.Message}]" +
+                    $" [{string.Join(" <- ", frames)}]",
                     fallbackEx);
             }
         }

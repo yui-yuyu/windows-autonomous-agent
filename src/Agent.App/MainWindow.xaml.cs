@@ -176,7 +176,8 @@ public partial class MainWindow : System.Windows.Window
         // （Tick 側で表示対象が無い場合は何もしない）
         _elapsedTimer.Start();
 
-        // トレイ常駐の土台: 閉じる=トレイ格納、終了はトレイメニューからのみ
+        // トレイ常駐の土台: 最小化=トレイ格納、閉じる=確認ダイアログを経て
+        // 完全終了（Window_Closing）。トレイメニューからの終了も維持する
         _trayIcon = new System.Windows.Forms.NotifyIcon
         {
             Icon = System.Drawing.SystemIcons.Application,
@@ -185,7 +186,8 @@ public partial class MainWindow : System.Windows.Window
         };
         var menu = new System.Windows.Forms.ContextMenuStrip();
         menu.Items.Add("開く", null, (_, _) => ShowFromTray());
-        menu.Items.Add("終了", null, (_, _) => ExitFromTray());
+        menu.Items.Add("終了", null, (_, _) => ExitApp());
+        StateChanged += Window_StateChanged;
         _trayIcon.ContextMenuStrip = menu;
         _trayIcon.DoubleClick += (_, _) => ShowFromTray();
 
@@ -2485,18 +2487,47 @@ public partial class MainWindow : System.Windows.Window
         }
     }
 
-    private void Window_Closing(object? sender, CancelEventArgs e)
+    /// <summary>
+    /// 最小化ボタンでトレイに格納する（ウィンドウを隠し、エンジンは継続）。
+    /// 復帰はトレイアイコンのダブルクリック／メニューの「開く」から。
+    /// </summary>
+    private void Window_StateChanged(object? sender, EventArgs e)
     {
-        if (_exitRequested)
+        if (_exitRequested || WindowState != System.Windows.WindowState.Minimized)
         {
             return;
         }
-        // 閉じても終了せずトレイに格納し、エンジンは継続する
-        e.Cancel = true;
         Hide();
         _trayIcon.ShowBalloonTip(3000, "Windows Autonomous Agent",
             "トレイに格納しました。処理は継続しています。",
             System.Windows.Forms.ToolTipIcon.Info);
+    }
+
+    /// <summary>
+    /// 閉じるボタンは確認ダイアログを経て完全終了する。キャンセルしたら
+    /// 何もしない。作業中でも終了でき、状態は保存されて再起動後に再開できる。
+    /// </summary>
+    private void Window_Closing(object? sender, CancelEventArgs e)
+    {
+        // 終了処理の最中は、保存とループ停止が終わるまでウィンドウを残す
+        e.Cancel = true;
+        if (_exitRequested)
+        {
+            return;
+        }
+        var workInProgress = ExitConfirmation.IsWorkInProgress(
+            _engine.RunState, _liveCycleActive, _chatSending);
+        var result = System.Windows.MessageBox.Show(
+            this,
+            ExitConfirmation.BuildMessage(workInProgress, ActiveFw?.Goal.Title),
+            "終了の確認",
+            System.Windows.MessageBoxButton.YesNo,
+            System.Windows.MessageBoxImage.Question,
+            System.Windows.MessageBoxResult.No);
+        if (result == System.Windows.MessageBoxResult.Yes)
+        {
+            ExitApp();
+        }
     }
 
     private void ShowFromTray()
@@ -2506,10 +2537,17 @@ public partial class MainWindow : System.Windows.Window
         Activate();
     }
 
-    private async void ExitFromTray()
+    /// <summary>
+    /// 完全終了（閉じるボタンの確認後と、トレイメニューの「終了」から）。
+    /// 常駐ループを協調的に止め、状態を保存してから終了する。
+    /// </summary>
+    private async void ExitApp()
     {
+        if (_exitRequested)
+        {
+            return;
+        }
         _exitRequested = true;
-        // 常駐ループを協調的に止めてから、状態を保存して終了する
         await _engine.StopLoopAsync();
         await SaveStateAsync();
         _trayIcon.Visible = false;

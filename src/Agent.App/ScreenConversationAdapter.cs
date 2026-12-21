@@ -30,7 +30,8 @@ public sealed class ScreenConversationAdapter : IConversationAdapter
 
     public Task PostAsync(
         string participantId, string text,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? dedupKey = null)
     {
         _onPosted(participantId, text);
         return Task.CompletedTask;

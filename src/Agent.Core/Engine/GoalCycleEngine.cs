@@ -450,6 +450,7 @@ public sealed class GoalCycleEngine
                 return;
             }
             _loopError = null;
+            ReconcileScheduleInbox();
             _loopCts?.Dispose();
             _loopCts = new CancellationTokenSource();
             var token = _loopCts.Token;
@@ -457,6 +458,58 @@ public sealed class GoalCycleEngine
             _scheduleCheckTask = Task.Run(() => RunScheduleCheckAsync(token));
         }
         SetRunState(ComputeRunState());
+    }
+
+    /// <summary>
+    /// 定時実行キュー・実行中回と受信箱の記録を照合する（Issue #41）。
+    /// 旧 state.json の実行待ちには受信イベントを補い、対応する実行待ちも
+    /// 実行中の回も無い未処理・処理中イベントは失敗として記録する。
+    /// 実行そのものは従来どおり実行キューが駆動する。
+    /// </summary>
+    private void ReconcileScheduleInbox()
+    {
+        lock (_scheduleLock)
+        {
+            MailboxState.EnsureLists(_state);
+            foreach (var queued in _state.ScheduleQueue)
+            {
+                var schedule = _state.FindSchedule(queued.ScheduleId);
+                var framework = _state.FindFramework(queued.FrameworkId);
+                if (schedule is not null && framework is not null)
+                {
+                    MailboxState.EnqueueScheduleFired(
+                        _state, schedule, framework,
+                        queued.ScheduledFor, queued.EnqueuedAt);
+                }
+            }
+            foreach (var item in _state.InboxEvents.Where(e =>
+                         e.Kind == InboxEventKind.ScheduleFired
+                         && e.Status is InboxEventStatus.Pending
+                             or InboxEventStatus.Processing).ToList())
+            {
+                var queued = _state.ScheduleQueue.Any(q =>
+                    q.ScheduleId == item.ScheduleId
+                    && q.ScheduledFor == item.ScheduledFor);
+                var framework = _state.FindFramework(item.FrameworkId);
+                var running = framework is not null
+                              && framework.ScheduleId == item.ScheduleId
+                              && framework.CurrentScheduleRunScheduledFor
+                                  == item.ScheduledFor;
+                if (!queued && !running)
+                {
+                    item.Status = InboxEventStatus.Failed;
+                    item.LastError =
+                        "再起動時に実行待ちも実行中の回も確認できないため、実行しません。";
+                    item.CompletedAt = DateTimeOffset.Now;
+                    item.NextAttemptAt = null;
+                }
+                else if (running && item.Status == InboxEventStatus.Pending)
+                {
+                    item.Status = InboxEventStatus.Processing;
+                }
+            }
+            MailboxState.Prune(_state);
+        }
     }
 
     /// <summary>
@@ -1468,6 +1521,11 @@ public sealed class GoalCycleEngine
                 // 定時実行: 今回分が達成したら次回待ちへ戻る。次回発火までは
                 // 待機して LLM を呼ばず、発火で新しい実行回が始まる（Issue #32）
                 Fw.LastScheduleRunCompletedAt = DateTimeOffset.Now;
+                if (Fw.CurrentScheduleRunScheduledFor is { } scheduledFor)
+                {
+                    MailboxState.MarkScheduleCompleted(
+                        _state, Fw.ScheduleId, scheduledFor);
+                }
                 Fw.CurrentScheduleRunNumber = null;
                 Fw.CurrentScheduleRunScheduledFor = null;
                 var schedule = _state.FindSchedule(Fw.ScheduleId);
@@ -2472,6 +2530,8 @@ public sealed class GoalCycleEngine
             schedule.Enabled = false;
             schedule.CancelledAt ??= _clock();
             _state.ScheduleQueue.RemoveAll(q => q.ScheduleId == scheduleId);
+            MailboxState.MarkScheduleFailed(
+                _state, scheduleId, null, "枠組みのアーカイブにより実行しません。");
             target.CurrentScheduleRunNumber = null;
             target.CurrentScheduleRunScheduledFor = null;
         }
@@ -2619,7 +2679,15 @@ public sealed class GoalCycleEngine
                        ?? throw new InvalidOperationException(
                            $"スケジュールが見つかりません: {scheduleIdOrFrameworkIdOrTitle}");
         var framework = _state.FindFramework(schedule.FrameworkId);
+        var queued = _state.ScheduleQueue
+            .Where(q => q.ScheduleId == schedule.Id).ToList();
         var removed = _state.ScheduleQueue.RemoveAll(q => q.ScheduleId == schedule.Id);
+        foreach (var item in queued)
+        {
+            MailboxState.MarkScheduleFailed(
+                _state, schedule.Id, item.ScheduledFor,
+                "スケジュール取消により実行しません。");
+        }
         schedule.Enabled = false;
         schedule.CancelledAt = _clock();
         RecordIntervention(framework, SupervisorInterventionKind.ScheduleCancelled,
@@ -2672,12 +2740,44 @@ public sealed class GoalCycleEngine
                 if (framework is null || framework.Status == GoalFrameworkStatus.Archived)
                 {
                     schedule.Enabled = false;
+                    if (framework is not null)
+                    {
+                        MailboxState.EnqueueScheduleFired(
+                            _state, schedule, framework, due.Value, now);
+                        MailboxState.MarkScheduleFailed(
+                            _state, schedule.Id, due.Value,
+                            "枠組みがアーカイブ済みのため実行しません。");
+                    }
+                    else
+                    {
+                        MailboxState.EnqueueInbox(_state, new InboxEvent
+                        {
+                            Kind = InboxEventKind.ScheduleFired,
+                            Text = $"定時実行の発火（予定 {due.Value:yyyy/MM/dd HH:mm}）",
+                            ReferenceId = schedule.Id,
+                            FrameworkId = schedule.FrameworkId,
+                            ScheduleId = schedule.Id,
+                            ScheduledFor = due.Value,
+                            ReceivedAt = now,
+                            Status = InboxEventStatus.Failed,
+                            LastError = "枠組みが無いため実行しません。",
+                            CompletedAt = now,
+                            DedupKey = MailboxState.ScheduleDedupKey(
+                                schedule.Id, due.Value),
+                        });
+                    }
                     Log?.Invoke($"定時実行『{framework?.Goal.Title ?? schedule.FrameworkId}』は" +
                                 "枠組みが無い／アーカイブ済みのため、スケジュールを無効化しました。");
                     continue;
                 }
                 if (_state.ScheduleQueue.Any(q => q.ScheduleId == schedule.Id))
                 {
+                    var aggregated = MailboxState.EnqueueScheduleFired(
+                        _state, schedule, framework, due.Value, now);
+                    aggregated.Status = InboxEventStatus.Completed;
+                    aggregated.CompletedAt = now;
+                    aggregated.LastError = "既存の実行待ちへ集約しました。";
+                    MailboxState.Prune(_state);
                     Log?.Invoke($"定時実行『{framework.Goal.Title}』が発火しましたが、" +
                                 "実行待ちが既にあるため1件に集約しました。");
                     continue;
@@ -2689,6 +2789,8 @@ public sealed class GoalCycleEngine
                     ScheduledFor = due.Value,
                     EnqueuedAt = now,
                 });
+                MailboxState.EnqueueScheduleFired(
+                    _state, schedule, framework, due.Value, now);
                 Log?.Invoke($"定時実行『{framework.Goal.Title}』が発火し、実行キューへ入りました" +
                             $"（予定 {due:yyyy/MM/dd HH:mm}／キュー {_state.ScheduleQueue.Count} 件）。");
             }
@@ -2718,6 +2820,9 @@ public sealed class GoalCycleEngine
                     || framework.Status == GoalFrameworkStatus.Archived
                     || (!schedule.Enabled && schedule.CancelledAt is not null))
                 {
+                    MailboxState.MarkScheduleFailed(
+                        _state, item.ScheduleId, item.ScheduledFor,
+                        "スケジュール取消／枠組み不在のため実行しません。");
                     Log?.Invoke($"実行キューの定時実行（予定 {item.ScheduledFor:yyyy/MM/dd HH:mm}）は" +
                                 "スケジュール取消／枠組み不在のため実行しません。");
                     SafeInvoke(() => ScheduleChanged?.Invoke());
@@ -2752,6 +2857,8 @@ public sealed class GoalCycleEngine
             previous.UpdatedAt = DateTimeOffset.Now;
         }
 
+        MailboxState.MarkScheduleStarted(
+            _state, schedule.Id, item.ScheduledFor);
         framework.ScheduleRunCount++;
         framework.CurrentScheduleRunNumber = framework.ScheduleRunCount;
         framework.CurrentScheduleRunScheduledFor = item.ScheduledFor;

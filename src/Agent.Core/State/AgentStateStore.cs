@@ -22,6 +22,7 @@ public sealed class AgentStateStore
     };
 
     private readonly string _filePath;
+    private readonly SemaphoreSlim _saveLock = new(1, 1);
 
     public AgentStateStore(string filePath)
     {
@@ -130,14 +131,34 @@ public sealed class AgentStateStore
 
     public async Task SaveAsync(AgentState state, CancellationToken cancellationToken = default)
     {
-        var dir = Path.GetDirectoryName(_filePath);
-        if (!string.IsNullOrEmpty(dir))
+        // 受信箱・送信箱の遷移保存と画面・サイクル保存が重なっても
+        // 同じファイルを同時に書かない（Issue #41）
+        await _saveLock.WaitAsync(cancellationToken);
+        try
         {
-            Directory.CreateDirectory(dir);
+            var dir = Path.GetDirectoryName(_filePath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            MailboxState.EnsureLists(state);
+            MailboxState.Prune(state);
+            state.LastUpdatedAt = DateTimeOffset.Now;
+            // 一時ファイルへ書いてから置き換え、保存途中の終了で
+            // state.json 本体が壊れないようにする
+            var tempPath = _filePath + ".tmp";
+            await using (var stream = File.Create(tempPath))
+            {
+                await JsonSerializer.SerializeAsync(
+                    stream, state, JsonOptions, cancellationToken);
+                await stream.FlushAsync(cancellationToken);
+            }
+            File.Move(tempPath, _filePath, overwrite: true);
         }
-        state.LastUpdatedAt = DateTimeOffset.Now;
-        await using var stream = File.Create(_filePath);
-        await JsonSerializer.SerializeAsync(stream, state, JsonOptions, cancellationToken);
+        finally
+        {
+            _saveLock.Release();
+        }
     }
 
     /// <summary>

@@ -103,7 +103,10 @@ public partial class MainWindow : System.Windows.Window
         // 会話層（Phase C、汎用化は Issue #33）: 入口アダプタと作業層の仲介役。
         // 画面チャットは入口の1実装（デバッグ・観測用）として登録し、
         // 完了・確認待ち・エラー時の報告は依頼を受けた入口へ配達される
-        _frontDesk = new FrontDeskService(runner, _engine, frontActions);
+        // 受信箱・送信箱の状態遷移ごとに保存し、処理途中で落ちても
+        // 未処理・未配達を再起動後に再開できるようにする（Issue #41）
+        _frontDesk = new FrontDeskService(
+            runner, _engine, frontActions, persistAsync: SaveStateAsync);
         _frontDesk.RegisterAdapter(new ScreenConversationAdapter(
             (_, _) => Dispatcher.BeginInvoke(RefreshChatList)));
         _frontDesk.ReportDelivered += delivered => Dispatcher.BeginInvoke(async () =>
@@ -225,6 +228,10 @@ public partial class MainWindow : System.Windows.Window
             loadError = ex.Message;
         }
         RefreshFromState();
+        // 永続受信箱・送信箱の未処理・未配達を再開する（Issue #41）。
+        // 画面表示を止めないため待たずに回し、返答・報告は
+        // アダプタ投稿と ReportDelivered 経由で画面へ反映される
+        _ = _frontDesk.ResumePendingAsync();
         if (loadError is not null)
         {
             StatusText.Text = $"状態: 状態ファイルの読み込みに失敗しました（新規状態で起動） - {loadError}";
@@ -254,6 +261,10 @@ public partial class MainWindow : System.Windows.Window
         target.Schedules.AddRange(source.Schedules);
         target.ScheduleQueue.Clear();
         target.ScheduleQueue.AddRange(source.ScheduleQueue);
+        target.InboxEvents.Clear();
+        target.InboxEvents.AddRange(source.InboxEvents ?? new());
+        target.OutboxMessages.Clear();
+        target.OutboxMessages.AddRange(source.OutboxMessages ?? new());
         target.LastUpdatedAt = source.LastUpdatedAt;
     }
 

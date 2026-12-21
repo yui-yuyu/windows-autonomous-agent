@@ -66,6 +66,20 @@ public sealed class AgentState
     /// </summary>
     public List<ScheduledRunQueueItem> ScheduleQueue { get; set; } = new();
 
+    /// <summary>
+    /// 永続化された共通受信箱（Issue #41）。画面・外部アダプタ・報告配達・
+    /// 定時実行発火などの起動要因をまずここへ記録し、単一ワーカーで処理する。
+    /// 旧 state.json では空として読む。終端状態は保持上限で整理する。
+    /// </summary>
+    public List<InboxEvent> InboxEvents { get; set; } = new();
+
+    /// <summary>
+    /// 永続化された共通送信箱（Issue #41）。窓口返答と完了・確認待ち・
+    /// エラー報告はここを経由して入口へ配達し、未配達は再起動後に再送する。
+    /// 旧 state.json では空として読む。終端状態は保持上限で整理する。
+    /// </summary>
+    public List<OutboxMessage> OutboxMessages { get; set; } = new();
+
     /// <summary>枠組みに紐づくスケジュール（無ければ null）。</summary>
     public GoalSchedule? FindScheduleForFramework(string frameworkId) =>
         Schedules.FirstOrDefault(s => s.FrameworkId == frameworkId);

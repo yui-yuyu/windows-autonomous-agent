@@ -5,7 +5,12 @@ namespace Agent.Core.Engine;
 /// <summary>入口アダプタが拾った新着メッセージ1件（Issue #33）。</summary>
 /// <param name="ParticipantId">発信者・会話相手の Id（入口内での識別子）。</param>
 /// <param name="Text">本文。</param>
-public sealed record InboundConversationMessage(string ParticipantId, string Text);
+/// <param name="ExternalId">
+/// 入口側のメッセージ Id（Issue #41）。ポーリングで同じ新着を再取得しても
+/// 受信箱の重複防止キーとして効くため、外部アダプタは可能な限り渡す。
+/// </param>
+public sealed record InboundConversationMessage(
+    string ParticipantId, string Text, string? ExternalId = null);
 
 /// <summary>
 /// 会話の入口アダプタ（Issue #33）。会話層と外部インタフェースの境界で、
@@ -21,7 +26,7 @@ public interface IConversationAdapter
 
     /// <summary>
     /// 新着メッセージを拾う。画面チャットのようにプッシュ型の入口は
-    /// 空を返してよい（入力は画面から会話層へ直接渡る）。
+    /// 空を返してよい（入力は会話層が受信箱へ入れる）。
     /// 定期ポーリング型（CLIアダプタ）はここで外部を読みに行く。
     /// </summary>
     Task<IReadOnlyList<InboundConversationMessage>> PollAsync(
@@ -30,11 +35,13 @@ public interface IConversationAdapter
     /// <summary>
     /// 会話相手へ文を投稿する。窓口の返答と、完了・確認待ち・エラー時の
     /// 報告配達の両方に使う。配達方法の違い（画面表示／CLI投稿／メール送信）は
-    /// アダプタが吸収する。
+    /// アダプタが吸収する。送信箱の再送は at-least-once のため、外部アダプタは
+    /// dedupKey が同じ投稿を二重に送らないよう使える（Issue #41）。
     /// </summary>
     Task PostAsync(
         string participantId, string text,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        string? dedupKey = null);
 }
 
 /// <summary>

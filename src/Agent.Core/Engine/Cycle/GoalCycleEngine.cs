@@ -42,7 +42,7 @@ public enum EngineRunState
 
 /// <summary>
 /// ゴールサイクル: 現状把握 → 短期ゴール生成 → 実行 → 方向確認 → 振り返り・状態更新 → 継続判定。
-/// 内側の実行だけを IAgentRunner（将来はMAF）に委ねる。
+/// 内側の実行だけを役割別ランナー（プランナー／ワーカー／検証者／整理役）に委ねる。
 /// 検証者は方向確認専任（Issue #30）: ワーカーが短期ゴールを終えたら、目的・範囲から
 /// 外れた作業をしていないかを粗い2値で確認する。合否の物差しとしての検証基準と
 /// 検証不合格→改善リトライのループは廃止し、完了の判断はワーカーの自己確認と
@@ -64,7 +64,11 @@ public enum EngineRunState
 /// </summary>
 public sealed class GoalCycleEngine
 {
-    private readonly IAgentRunner _runner;
+    private readonly IPlannerRunner _planner;
+    private readonly IWorkerRunner _worker;
+    private readonly IVerifierRunner _verifier;
+    private readonly ICuratorRunner _curator;
+    private readonly IRunnerEvents _runnerEvents;
     private readonly AgentState _state;
     private readonly int _maxFeasibilityRounds;
     private readonly int _stagnationCycleLimit;
@@ -115,11 +119,17 @@ public sealed class GoalCycleEngine
     private string? _loopError;
 
     public GoalCycleEngine(
-        IAgentRunner runner, AgentState state, int maxFeasibilityRounds = 2,
+        IPlannerRunner planner, IWorkerRunner worker, IVerifierRunner verifier,
+        ICuratorRunner curator, IRunnerEvents runnerEvents,
+        AgentState state, int maxFeasibilityRounds = 2,
         Func<DateTimeOffset>? clock = null, int stagnationCycleLimit = 5,
         string? frameworksRoot = null)
     {
-        _runner = runner ?? throw new ArgumentNullException(nameof(runner));
+        _planner = planner ?? throw new ArgumentNullException(nameof(planner));
+        _worker = worker ?? throw new ArgumentNullException(nameof(worker));
+        _verifier = verifier ?? throw new ArgumentNullException(nameof(verifier));
+        _curator = curator ?? throw new ArgumentNullException(nameof(curator));
+        _runnerEvents = runnerEvents ?? throw new ArgumentNullException(nameof(runnerEvents));
         _state = state ?? throw new ArgumentNullException(nameof(state));
         _maxFeasibilityRounds = Math.Max(0, maxFeasibilityRounds);
         _stagnationCycleLimit = Math.Max(0, stagnationCycleLimit);
@@ -135,10 +145,10 @@ public sealed class GoalCycleEngine
 
         // ランナーからの途中経過（ステップ記録・API 呼び出し完了）を、
         // サイクルの文脈を付けて画面向けイベントへ中継する
-        _runner.StepRecorded += step => SafeInvoke(() =>
+        _runnerEvents.StepRecorded += step => SafeInvoke(() =>
             StepRecorded?.Invoke(new StepRecordedInfo(
                 _activeCycleNumber, Math.Max(1, _activeAttemptNumber), _activeGoalTitle, step)));
-        _runner.ApiCallCompleted += usage =>
+        _runnerEvents.ApiCallCompleted += usage =>
         {
             if (_activeCycleNumber <= 0)
             {
@@ -147,7 +157,7 @@ public sealed class GoalCycleEngine
             _liveUsage = _liveUsage.Add(usage).Normalized();
             EmitTokenProgress();
         };
-        _runner.ApiCallMeasured += timing =>
+        _runnerEvents.ApiCallMeasured += timing =>
         {
             if (_activeCycleNumber > 0
                 && timing.Role is "プランナー" or "ワーカー" or "検証者")
@@ -158,8 +168,8 @@ public sealed class GoalCycleEngine
                 }
             }
         };
-        _runner.CompactionDetected += OnRunnerCompactionDetected;
-        _runner.KnowledgeDistributed += OnRunnerKnowledgeDistributed;
+        _runnerEvents.CompactionDetected += OnRunnerCompactionDetected;
+        _runnerEvents.KnowledgeDistributed += OnRunnerKnowledgeDistributed;
     }
 
     /// <summary>
@@ -190,7 +200,7 @@ public sealed class GoalCycleEngine
     public async Task<KnowledgeCurationResult> CurateKnowledgeAsync(
         CancellationToken cancellationToken = default)
     {
-        var result = await _runner.CurateKnowledgeAsync(cancellationToken);
+        var result = await _curator.CurateKnowledgeAsync(cancellationToken);
         _state.AddUsage(result.Usage);
         Log?.Invoke($"ナレッジ整理が完了しました: {TruncateText(result.Summary, 200)}");
         return result;
@@ -717,7 +727,7 @@ public sealed class GoalCycleEngine
                 // 中止時はワーカーセッションをメモリ上だけ無効化し、次回は最後に
                 // 保存できた状態から復元する（中断ターンの履歴を引き継がない。
                 // Issue #29。保存ファイルは消さない）
-                await _runner.InvalidateWorkerSessionAsync(
+                await _worker.InvalidateWorkerSessionAsync(
                     _cycleFramework.Id, CancellationToken.None);
             }
             return report;
@@ -822,7 +832,7 @@ public sealed class GoalCycleEngine
             // 2. 短期ゴール生成（候補→優先順位付け、落選はバックログへ）
             SetPhase(CyclePhase.Proposing);
             var proposingTiming = BeginPhaseTiming();
-            proposalsResult = await _runner.ProposeShortTermGoalsAsync(Fw, cancellationToken);
+            proposalsResult = await _planner.ProposeShortTermGoalsAsync(Fw, cancellationToken);
             var proposals = proposalsResult.Proposals;
             if (proposals.Count == 0)
             {
@@ -921,7 +931,7 @@ public sealed class GoalCycleEngine
         {
             SetPhase(CyclePhase.Executing, 1);
             var executingTiming = BeginPhaseTiming();
-            execution = await _runner.ExecuteAsync(
+            execution = await _worker.ExecuteAsync(
                 Fw, goal, feasibilityDirective, cancellationToken);
             feasibilityDirective = null;
             var declarations = FilterFeasibilityDeclarations(execution.GoalInfeasibility);
@@ -972,7 +982,7 @@ public sealed class GoalCycleEngine
             }
 
             var judgingTiming = BeginPhaseTiming();
-            var judgment = await _runner.JudgeGoalFeasibilityAsync(
+            var judgment = await _planner.JudgeGoalFeasibilityAsync(
                 Fw, goal, declarations, cancellationToken);
             attemptsUsage = attemptsUsage.Add(judgment.Usage);
             _activeAttemptsUsage = attemptsUsage;
@@ -1059,7 +1069,7 @@ public sealed class GoalCycleEngine
         {
             SetPhase(CyclePhase.DirectionChecking, 1);
             var directionTiming = BeginPhaseTiming();
-            direction = await _runner.CheckDirectionAsync(Fw, goal, execution, cancellationToken);
+            direction = await _verifier.CheckDirectionAsync(Fw, goal, execution, cancellationToken);
             RecordPhase(phases, CyclePhaseKind.DirectionCheck, "方向確認", "検証者", 1,
                 directionTiming, direction.Usage, BuildDirectionPhaseSummary(direction));
             Log?.Invoke($"[cycle {cycleNumber}] 方向確認: " +
@@ -1221,7 +1231,7 @@ public sealed class GoalCycleEngine
                 var evaluationFailed = false;
                 try
                 {
-                    evaluation = await _runner.EvaluateRoadmapAsync(Fw, report, cancellationToken);
+                    evaluation = await _planner.EvaluateRoadmapAsync(Fw, report, cancellationToken);
                     cycleUsage = cycleUsage.Add(evaluation.Usage).Normalized();
                     ApplyRoadmapEvaluation(roadmap, evaluation, report, cycleNumber);
                 }
@@ -1322,7 +1332,7 @@ public sealed class GoalCycleEngine
         var feedFailed = false;
         try
         {
-            feedUsage = await _runner.ReportCycleResultAsync(Fw, report, cancellationToken);
+            feedUsage = await _planner.ReportCycleResultAsync(Fw, report, cancellationToken);
             if (feedUsage.TotalTokens > 0 || feedUsage.InputTokens > 0 || feedUsage.OutputTokens > 0)
             {
                 cycleUsage = cycleUsage.Add(feedUsage).Normalized();
@@ -1401,7 +1411,7 @@ public sealed class GoalCycleEngine
         var timing = BeginPhaseTiming();
         try
         {
-            var created = await _runner.CreateRoadmapAsync(Fw, cancellationToken);
+            var created = await _planner.CreateRoadmapAsync(Fw, cancellationToken);
             // 生成結果の紐づけはエンジン側でも保証する（ランナーの返し間違いに引きずられない）
             created.Roadmap.GoalId = goal.Id;
             created.Roadmap.GoalVersion = goal.Version;
@@ -2548,7 +2558,7 @@ public sealed class GoalCycleEngine
         // アーカイブした枠組みのワーカー文脈は破棄する（Issue #29）。
         // 切り替えの場合は枠組み単位の保存ファイルに残し、戻ってきたときに
         // その枠組みの文脈から再開する（別枠組みへは混ざらない）
-        await _runner.DiscardWorkerSessionAsync(target.Id, null, cancellationToken);
+        await _worker.DiscardWorkerSessionAsync(target.Id, null, cancellationToken);
         FrameworkChanged?.Invoke();
         return target;
     }

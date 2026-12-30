@@ -73,7 +73,7 @@ public sealed class FrontDeskService
     /// <summary>同じ会話の連続メッセージを1ターンへ束ねる上限。</summary>
     public const int MaxConversationBatchSize = 10;
 
-    private readonly IAgentRunner _runner;
+    private readonly IFrontDeskRunner _runner;
     private readonly GoalCycleEngine _engine;
     private readonly FrontDeskActionBridge? _bridge;
     private readonly Func<Task>? _persistAsync;
@@ -93,7 +93,7 @@ public sealed class FrontDeskService
     private bool _mailboxStarted;
 
     public FrontDeskService(
-        IAgentRunner runner, GoalCycleEngine engine,
+        IFrontDeskRunner runner, GoalCycleEngine engine,
         FrontDeskActionBridge? bridge = null,
         Func<Task>? persistAsync = null)
     {

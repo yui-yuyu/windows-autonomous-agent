@@ -87,8 +87,12 @@ public partial class MainWindow : System.Windows.Window
             : _settings.ModelConfigurationError is { } configurationError
                 ? $"ダミー（設定エラー: {configurationError}）"
                 : "ダミー";
+        // 利用側へは役割別インターフェースだけを渡す（Issue #53）。
+        // 実装は複合ファサード1つなので、同じ実体を役割ごとに渡す
         _engine = new GoalCycleEngine(
-            runner, _state, _settings.ResolvedMaxFeasibilityRounds,
+            planner: runner, worker: runner, verifier: runner,
+            curator: runner, runnerEvents: runner,
+            _state, _settings.ResolvedMaxFeasibilityRounds,
             stagnationCycleLimit: _settings.ResolvedStagnationCycleLimit,
             frameworksRoot: _settings.ResolvedFrameworksRoot);
         // 窓口の枠組みツール（Phase C）: 状態への作用はブリッジ経由でエンジン／

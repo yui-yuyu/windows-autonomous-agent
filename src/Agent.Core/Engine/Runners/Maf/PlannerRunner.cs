@@ -14,33 +14,23 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// <summary>
 /// プランナー（ロードマップ生成・短期ゴール提案・評価・報告受領・
 /// 実現可能性判断）の MAF 実装。インスタンスは枠組みごとに作られ、
-/// 生成時に frameworkId とセッション保存ファイルのパスが固定される
+/// 生成時に GoalFramework 実体とセッション保存ファイルのパスが固定される
 /// （Issue #53 続き）。共有基盤（クライアント、イベント、ナレッジ配布）は
 /// MafAgentRuntime を全インスタンスで共有する。
 /// </summary>
 internal sealed class PlannerRunner : IPlannerRunner
 {
     private readonly MafAgentRuntime _runtime;
+    private readonly GoalFramework _framework;
     private readonly string _sessionFilePath;
 
-    public string FrameworkId { get; }
+    public string FrameworkId => _framework.Id;
 
-    internal PlannerRunner(MafAgentRuntime runtime, string frameworkId)
+    internal PlannerRunner(MafAgentRuntime runtime, GoalFramework framework)
     {
         _runtime = runtime;
-        FrameworkId = frameworkId;
-        _sessionFilePath = runtime.Settings.PlannerSessionFilePathFor(frameworkId);
-    }
-
-    /// <summary>別枠組みの仕事を渡されたら、文脈を混ぜる前に止める。</summary>
-    private void EnsureFramework(GoalFramework framework)
-    {
-        if (framework.Id != FrameworkId)
-        {
-            throw new ArgumentException(
-                $"枠組み {FrameworkId} のプランナーに別枠組み {framework.Id} の仕事が渡されました。",
-                nameof(framework));
-        }
+        _framework = framework;
+        _sessionFilePath = runtime.Settings.PlannerSessionFilePathFor(framework.Id);
     }
 
     // プランナーの継続セッション（Phase A）。エンジンの呼び出しは逐次だが、
@@ -59,7 +49,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     /// （file_list / file_read）＋CompactionProvider（要約圧縮）付き。
     /// 指示は生成・提案・評価・報告受領を1つに統合した PlannerPrompts.PlannerInstructions を使う。
     /// </summary>
-    private AIAgent CreatePlannerAgent(GoalFramework framework)
+    private AIAgent CreatePlannerAgent()
     {
         var chatClient = _runtime.CreateStoreDisabledChatClient();
         var options = new ChatClientAgentOptions
@@ -70,9 +60,9 @@ internal sealed class PlannerRunner : IPlannerRunner
                 Instructions = PlannerPrompts.PlannerInstructions,
                 Tools = PlannerToolBuilder.Build(FrameworkWorkspace.CreateScopedFileTools(
                         _runtime.Settings.ResolvedWorkFolders, _runtime.Settings.ResolvedWorkRoot,
-                        _runtime.Settings.ResolvedFrameworksRoot, framework))
+                        _runtime.Settings.ResolvedFrameworksRoot, _framework))
                     .Concat(KnowledgeToolBuilder.Build(_runtime.Knowledge, KnowledgeRole.Planner))
-                    .Concat(FrameworkNoteToolBuilder.Build(framework, "プランナー"))
+                    .Concat(FrameworkNoteToolBuilder.Build(_framework, "プランナー"))
                     .ToList(),
                 RawRepresentationFactory = MafAgentRuntime.CreateReasoningFactory(
                     _runtime.Settings.ResolvedReasoningEffortPlanner),
@@ -92,9 +82,9 @@ internal sealed class PlannerRunner : IPlannerRunner
     /// 場合は新規セッションを作る。
     /// </summary>
     private async Task<AgentSession> EnsurePlannerSessionAsync(
-        GoalFramework framework, CancellationToken cancellationToken)
+        CancellationToken cancellationToken)
     {
-        var goalVersion = framework.Goal.Version;
+        var goalVersion = _framework.Goal.Version;
         if (_plannerSession is not null && _plannerAgent is not null)
         {
             // 再開・版上げ（Issue #35）でも同じ枠組みの文脈を引き継ぐ
@@ -102,10 +92,10 @@ internal sealed class PlannerRunner : IPlannerRunner
             return _plannerSession;
         }
         // 初回／無効化後は、この枠組みの文脈を用意し直す
-        _plannerAgent = CreatePlannerAgent(framework);
+        _plannerAgent = CreatePlannerAgent();
         _plannerGoalVersion = goalVersion;
         _plannerSession = await TryRestorePlannerSessionAsync(
-                              framework.Goal.Id, goalVersion, cancellationToken)
+                              _framework.Goal.Id, goalVersion, cancellationToken)
                           ?? await _plannerAgent.CreateSessionAsync(cancellationToken);
         return _plannerSession;
     }
@@ -219,12 +209,12 @@ internal sealed class PlannerRunner : IPlannerRunner
     /// 単発セッション（フォールバック）と区別できるようにする。
     /// </summary>
     private async Task<(string Text, TokenUsage Usage)> RunPlannerAsync(
-        string operationKind, string prompt, GoalFramework framework, CancellationToken cancellationToken)
+        string operationKind, string prompt, CancellationToken cancellationToken)
     {
         await _plannerLock.WaitAsync(cancellationToken);
         try
         {
-            var session = await EnsurePlannerSessionAsync(framework, cancellationToken);
+            var session = await EnsurePlannerSessionAsync(cancellationToken);
             using var log = SessionLog.Begin(
                 _runtime.Settings.LogDirectory, $"planner-{operationKind}", "Planner",
                 _runtime.Settings.ResolvedModelName);
@@ -259,8 +249,8 @@ internal sealed class PlannerRunner : IPlannerRunner
     }
 
     /// <summary>プランナーの継続セッションに対応する配布キー（枠組み＋ゴールの版）。</summary>
-    private string PlannerKnowledgeKey(GoalFramework framework) =>
-        $"planner:{FrameworkId}:{framework.Goal.Version}";
+    private string PlannerKnowledgeKey() =>
+        $"planner:{FrameworkId}:{_framework.Goal.Version}";
 
     /// <summary>この枠組みの配布済み指紋だけを破棄する接頭辞。</summary>
     private string KnowledgeKeyPrefix => $"planner:{FrameworkId}:";
@@ -324,17 +314,16 @@ internal sealed class PlannerRunner : IPlannerRunner
     }
 
     public async Task<RoadmapCreationResult> CreateRoadmapAsync(
-        GoalFramework framework, CancellationToken cancellationToken)
+        CancellationToken cancellationToken)
     {
-        EnsureFramework(framework);
         using var timingScope = TimingScope.Begin("プランナー", "ロードマップ生成");
-        var goal = framework.Goal;
+        var goal = _framework.Goal;
         var body = $"""
             次の長期ゴールを、達成までのロードマップに分解してください。
             - 長期ゴール: 『{goal.Title}』（v{goal.Version}）
             - 長期ゴールの説明: {goal.Description}
-            {MafPromptSections.PurposeSection(_runtime.Settings, framework)}
-            {MafPromptSections.FrameworkNotesSection(framework)}
+            {MafPromptSections.PurposeSection(_runtime.Settings, _framework)}
+            {MafPromptSections.FrameworkNotesSection(_framework)}
             {_runtime.Settings.ResolvedWorkFolders.PromptLine()}
             ステップと完了条件は目的に沿って定め、非ゴールに踏み込むステップは作らないでください。
             """;
@@ -347,8 +336,8 @@ internal sealed class PlannerRunner : IPlannerRunner
             (text, usage) = await RunPlannerAsync(
                 "roadmap",
                 "【依頼種別: ロードマップ生成】\n" + MafAgentRuntime.WithKnowledge(body,
-                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey(framework))),
-                framework, cancellationToken);
+                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey())),
+                cancellationToken);
             dto = MafJson.Parse<RoadmapDto>(text);
             if (dto is null)
             {
@@ -401,18 +390,17 @@ internal sealed class PlannerRunner : IPlannerRunner
     }
 
     public async Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
-        GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
+        CycleReport report, CancellationToken cancellationToken)
     {
-        EnsureFramework(framework);
         using var timingScope = TimingScope.Begin("プランナー", "ロードマップ評価");
-        var roadmap = framework.Roadmap
+        var roadmap = _framework.Roadmap
             ?? throw new InvalidOperationException("ロードマップが無いため評価できません。");
-        var goal = framework.Goal;
+        var goal = _framework.Goal;
         var body = $"""
             ロードマップの進捗を評価してください。
             - 長期ゴール: 『{goal.Title}』（v{goal.Version}）
-            {MafPromptSections.PurposeSection(_runtime.Settings, framework)}
-            {MafPromptSections.FrameworkNotesSection(framework)}
+            {MafPromptSections.PurposeSection(_runtime.Settings, _framework)}
+            {MafPromptSections.FrameworkNotesSection(_framework)}
             - 長期ゴールの完了条件:
             {(goal.CompletionCriteria.Count == 0 ? "（未設定）" : string.Join("\n", goal.CompletionCriteria.Select(c => $"  - {c}")))}
             - ロードマップ（ステップと現在の状態）:
@@ -435,8 +423,8 @@ internal sealed class PlannerRunner : IPlannerRunner
             (text, usage) = await RunPlannerAsync(
                 "roadmap-eval",
                 "【依頼種別: ロードマップ評価】\n" + MafAgentRuntime.WithKnowledge(body,
-                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey(framework))),
-                framework, cancellationToken);
+                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey())),
+                cancellationToken);
             dto = MafJson.Parse<RoadmapEvaluationDto>(text);
             if (dto is null)
             {
@@ -477,11 +465,10 @@ internal sealed class PlannerRunner : IPlannerRunner
     }
 
     public async Task<ProposalsResult> ProposeShortTermGoalsAsync(
-        GoalFramework framework, CancellationToken cancellationToken)
+        CancellationToken cancellationToken)
     {
-        EnsureFramework(framework);
         using var timingScope = TimingScope.Begin("プランナー", "提案");
-        var backlog = framework.Backlog
+        var backlog = _framework.Backlog
             .Where(i => i.Status == BacklogItemStatus.Pending)
             .OrderBy(i => i.Priority)
             .Select(i => $"- {i.Title}")
@@ -492,28 +479,28 @@ internal sealed class PlannerRunner : IPlannerRunner
         // 道具では実現できないゴールを立てさせないための前提情報。
         var skillCatalog = BuildWorkerToolCatalog(skills);
         // ロードマップがある場合は、その現在地を渡して候補を現在のステップへ寄せる
-        var roadmap = framework.Roadmap;
+        var roadmap = _framework.Roadmap;
         var roadmapSection = roadmap is null
             ? "（ロードマップなし）"
             : string.Join("\n", roadmap.Steps.OrderBy(s => s.Order).Select(s =>
                 $"- ステップ{s.Order} [{s.Status}]『{s.Title}』（id: {s.Id}／完了条件: {string.Join(" / ", s.CompletionCriteria)}）")) +
               $"\n現在のステップはステップ{roadmap.CurrentStep?.Order}『{roadmap.CurrentStep?.Title}』です。";
-        var lastReport = framework.Reports.OrderBy(r => r.CycleNumber).LastOrDefault();
+        var lastReport = _framework.Reports.OrderBy(r => r.CycleNumber).LastOrDefault();
         var lastCycleSection = lastReport is null
             ? "（まだサイクルなし）"
             : $"サイクル #{lastReport.CycleNumber}: 短期ゴール『{lastReport.ShortTermGoalTitle}』" +
               $"（結果: {lastReport.Outcome}／方向確認: {DirectionText.Label(lastReport.DirectionCheck)}）";
         // 上司役の指示（窓口チャット経由で状態に記録されたもの）は提案の判断材料にする
-        var supervisorInstructionsSection = framework.SupervisorInstructions.Count == 0
+        var supervisorInstructionsSection = _framework.SupervisorInstructions.Count == 0
             ? "（なし）"
-            : string.Join("\n", framework.SupervisorInstructions.TakeLast(5).Select(i =>
+            : string.Join("\n", _framework.SupervisorInstructions.TakeLast(5).Select(i =>
                 $"- {i.Text}（{i.RecordedAt:yyyy/MM/dd HH:mm}）"));
         var body = $"""
             現在の状態:
-            - 長期ゴール: 『{framework.Goal.Title}』（v{framework.Goal.Version}）
-            - 長期ゴールの説明: {framework.Goal.Description}
-            {MafPromptSections.PurposeSection(_runtime.Settings, framework)}
-            - 完了サイクル数: {framework.CycleCount}
+            - 長期ゴール: 『{_framework.Goal.Title}』（v{_framework.Goal.Version}）
+            - 長期ゴールの説明: {_framework.Goal.Description}
+            {MafPromptSections.PurposeSection(_runtime.Settings, _framework)}
+            - 完了サイクル数: {_framework.CycleCount}
             {_runtime.Settings.ResolvedWorkFolders.PromptLine()}
             - ロードマップ:
             {roadmapSection}
@@ -522,8 +509,8 @@ internal sealed class PlannerRunner : IPlannerRunner
             - バックログ（未着手）:
             {(backlog.Count == 0 ? "（なし）" : string.Join("\n", backlog))}
             - 教訓メモ:
-            {(framework.Lessons.Count == 0 ? "（なし）" : string.Join("\n", framework.Lessons.Select(l => $"- {l}")))}
-            {MafPromptSections.FrameworkNotesSection(framework)}
+            {(_framework.Lessons.Count == 0 ? "（なし）" : string.Join("\n", _framework.Lessons.Select(l => $"- {l}")))}
+            {MafPromptSections.FrameworkNotesSection(_framework)}
             - 上司役からの指示（直近。提案ではこれを優先すること）:
             {supervisorInstructionsSection}
             - ワーカーに渡る道具（スキルとツール。ゴールはこの道具で実現できる形で立てること）:
@@ -540,8 +527,8 @@ internal sealed class PlannerRunner : IPlannerRunner
             var (plannerText, plannerUsage) = await RunPlannerAsync(
                 "propose",
                 "【依頼種別: 短期ゴール提案】\n" + MafAgentRuntime.WithKnowledge(body,
-                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey(framework))),
-                framework, cancellationToken);
+                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey())),
+                cancellationToken);
             if (TryParseProposals(plannerText, plannerUsage) is { } parsed)
             {
                 return parsed;
@@ -617,9 +604,8 @@ internal sealed class PlannerRunner : IPlannerRunner
     }
 
     public async Task<TokenUsage> ReportCycleResultAsync(
-        GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
+        CycleReport report, CancellationToken cancellationToken)
     {
-        EnsureFramework(framework);
         using var timingScope = TimingScope.Begin("プランナー", "結果報告");
         // サイクル結果をプランナーへ「報告」として投入し、文脈に蓄積させる。
         // 次の提案・評価はこの報告と、必要に応じて file_read で確認した成果物を踏まえて行われる。
@@ -643,7 +629,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             """;
         try
         {
-            var (_, usage) = await RunPlannerAsync("report", prompt, framework, cancellationToken);
+            var (_, usage) = await RunPlannerAsync("report", prompt, cancellationToken);
             return usage;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -656,9 +642,8 @@ internal sealed class PlannerRunner : IPlannerRunner
     }
 
     public async Task<TokenUsage> ReportSupervisorInstructionAsync(
-        GoalFramework framework, SupervisorInstruction instruction, CancellationToken cancellationToken)
+        SupervisorInstruction instruction, CancellationToken cancellationToken)
     {
-        EnsureFramework(framework);
         using var timingScope = TimingScope.Begin("プランナー", "上司指示の投入");
         // 上司役の指示をプランナーへ投入し、以後の提案・評価の文脈に蓄積させる
         // （サイクル結果報告と同じ流儀）。指示の正本は状態ストア側にあり、
@@ -673,7 +658,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         try
         {
             var (_, usage) = await RunPlannerAsync(
-                "supervisor-instruction", prompt, framework, cancellationToken);
+                "supervisor-instruction", prompt, cancellationToken);
             return usage;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -693,11 +678,10 @@ internal sealed class PlannerRunner : IPlannerRunner
     /// 安全側（申告を退ける）に倒す。
     /// </summary>
     public async Task<GoalFeasibilityJudgment> JudgeGoalFeasibilityAsync(
-        GoalFramework framework, ShortTermGoal goal,
+        ShortTermGoal goal,
         IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken)
     {
-        EnsureFramework(framework);
         using var timingScope = TimingScope.Begin("プランナー", "実現可能性判断");
         var skills = SkillLoader.Scan(_runtime.Settings.ResolvedSkillsRoot);
         var body = $"""
@@ -708,8 +692,8 @@ internal sealed class PlannerRunner : IPlannerRunner
               完了条件は緩めず、道具で実現できる期待成果物（と必要なら狙い）へ修正する
             - change_skill: 別のスキル（使えるCLIツール）に替えれば実現できる場合
             - reject: 作業の工夫で実現できる、または申告の根拠が弱い場合。そのまま実行させる
-            - 長期ゴール: 『{framework.Goal.Title}』
-            {MafPromptSections.PurposeSection(_runtime.Settings, framework)}
+            - 長期ゴール: 『{_framework.Goal.Title}』
+            {MafPromptSections.PurposeSection(_runtime.Settings, _framework)}
             - 短期ゴール: {goal.Title}（狙い: {goal.Rationale}／期待する成果物: {goal.ExpectedArtifact}）
             - 現在のスキル: {goal.SkillName ?? "（指定なし。ファイル基本ツールのみ）"}
             - 実行担当の申告:
@@ -723,8 +707,8 @@ internal sealed class PlannerRunner : IPlannerRunner
             var (plannerText, plannerUsage) = await RunPlannerAsync(
                 "feasibility",
                 "【依頼種別: ゴールの実現可能性判断】\n" + MafAgentRuntime.WithKnowledge(body,
-                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey(framework))),
-                framework, cancellationToken);
+                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey())),
+                cancellationToken);
             if (TryParseFeasibilityJudgment(plannerText, plannerUsage) is { } parsed)
             {
                 return parsed;

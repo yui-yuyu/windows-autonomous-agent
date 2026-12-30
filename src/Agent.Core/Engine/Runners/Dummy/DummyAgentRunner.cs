@@ -56,8 +56,8 @@ public sealed class DummyAgentRunner : IAgentRunner
         // ダミーはセッション保存ファイルを持たないため、アーカイブ時の
         // ファイル削除コールバックは不要（インスタンスを外すだけ）
         _frameworkRunners = new FrameworkRunnerRegistry<DummyPlannerRunner, DummyWorkerRunner>(
-            frameworkId => new DummyPlannerRunner(_runtime, frameworkId),
-            frameworkId => new DummyWorkerRunner(_runtime, frameworkId));
+            framework => new DummyPlannerRunner(_runtime, framework),
+            framework => new DummyWorkerRunner(_runtime, framework));
         _frontDesk = new DummyFrontDeskRunner(_runtime);
         _verifier = new DummyVerifierRunner(_runtime);
         _curator = new DummyCuratorRunner(_runtime);

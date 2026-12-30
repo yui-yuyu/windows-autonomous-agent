@@ -839,7 +839,7 @@ public sealed class GoalCycleEngine
             // 2. 短期ゴール生成（候補→優先順位付け、落選はバックログへ）
             SetPhase(CyclePhase.Proposing);
             var proposingTiming = BeginPhaseTiming();
-            proposalsResult = await Planner.ProposeShortTermGoalsAsync(Fw, cancellationToken);
+            proposalsResult = await Planner.ProposeShortTermGoalsAsync(cancellationToken);
             var proposals = proposalsResult.Proposals;
             if (proposals.Count == 0)
             {
@@ -939,7 +939,7 @@ public sealed class GoalCycleEngine
             SetPhase(CyclePhase.Executing, 1);
             var executingTiming = BeginPhaseTiming();
             execution = await Worker.ExecuteAsync(
-                Fw, goal, feasibilityDirective, cancellationToken);
+                goal, feasibilityDirective, cancellationToken);
             feasibilityDirective = null;
             var declarations = FilterFeasibilityDeclarations(execution.GoalInfeasibility);
             if (declarations.Count == 0)
@@ -990,7 +990,7 @@ public sealed class GoalCycleEngine
 
             var judgingTiming = BeginPhaseTiming();
             var judgment = await Planner.JudgeGoalFeasibilityAsync(
-                Fw, goal, declarations, cancellationToken);
+                goal, declarations, cancellationToken);
             attemptsUsage = attemptsUsage.Add(judgment.Usage);
             _activeAttemptsUsage = attemptsUsage;
 
@@ -1238,7 +1238,7 @@ public sealed class GoalCycleEngine
                 var evaluationFailed = false;
                 try
                 {
-                    evaluation = await Planner.EvaluateRoadmapAsync(Fw, report, cancellationToken);
+                    evaluation = await Planner.EvaluateRoadmapAsync(report, cancellationToken);
                     cycleUsage = cycleUsage.Add(evaluation.Usage).Normalized();
                     ApplyRoadmapEvaluation(roadmap, evaluation, report, cycleNumber);
                 }
@@ -1339,7 +1339,7 @@ public sealed class GoalCycleEngine
         var feedFailed = false;
         try
         {
-            feedUsage = await Planner.ReportCycleResultAsync(Fw, report, cancellationToken);
+            feedUsage = await Planner.ReportCycleResultAsync(report, cancellationToken);
             if (feedUsage.TotalTokens > 0 || feedUsage.InputTokens > 0 || feedUsage.OutputTokens > 0)
             {
                 cycleUsage = cycleUsage.Add(feedUsage).Normalized();
@@ -1418,7 +1418,7 @@ public sealed class GoalCycleEngine
         var timing = BeginPhaseTiming();
         try
         {
-            var created = await Planner.CreateRoadmapAsync(Fw, cancellationToken);
+            var created = await Planner.CreateRoadmapAsync(cancellationToken);
             // 生成結果の紐づけはエンジン側でも保証する（ランナーの返し間違いに引きずられない）
             created.Roadmap.GoalId = goal.Id;
             created.Roadmap.GoalVersion = goal.Version;

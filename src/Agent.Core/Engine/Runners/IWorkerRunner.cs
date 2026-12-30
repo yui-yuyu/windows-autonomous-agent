@@ -22,8 +22,10 @@ public sealed record ExecutionResult(
 
 /// <summary>
 /// ワーカーの境界（Issue #53）。短期ゴールの実行と継続セッション管理を担う。
-/// インスタンスは枠組みごとに作られ、生成時に frameworkId が固定される
-/// （取得は IFrameworkRunnerRegistry.WorkerFor）。セッション破棄・無効化は
+/// インスタンスは枠組みごとに作られ、生成時に GoalFramework 実体を受け取って
+/// 保持する（取得は IFrameworkRunnerRegistry.WorkerFor）。枠組みは状態側で
+/// in-place に書き換わるため、保持した参照から常に最新が見える。
+/// セッション破棄・無効化は
 /// 対象を引数で受け取らず、自分のセッションに対して行う。
 /// </summary>
 public interface IWorkerRunner
@@ -41,7 +43,7 @@ public interface IWorkerRunner
     /// 作業文脈を引き継いで再開してよい（読み直しや再抽出の繰り返しを避けるため）。
     /// </summary>
     Task<ExecutionResult> ExecuteAsync(
-        GoalFramework framework, ShortTermGoal goal, string? feasibilityDirective,
+        ShortTermGoal goal, string? feasibilityDirective,
         CancellationToken cancellationToken);
 
     /// <summary>

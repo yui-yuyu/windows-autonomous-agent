@@ -5,39 +5,29 @@ namespace Agent.Core.Engine.Runners.Dummy;
 
 /// <summary>
 /// プランナーのダミー実装（決定的な再現ルールは DummyAgentRunner 参照）。
-/// 本物と同じく枠組みごとのインスタンスで、生成時に frameworkId が固定される。
+/// 本物と同じく枠組みごとのインスタンスで、生成時に GoalFramework 実体が固定される。
 /// </summary>
 internal sealed class DummyPlannerRunner : IPlannerRunner
 {
     private readonly DummyAgentRuntime _runtime;
+    private readonly GoalFramework _framework;
 
-    public string FrameworkId { get; }
+    public string FrameworkId => _framework.Id;
 
-    internal DummyPlannerRunner(DummyAgentRuntime runtime, string frameworkId)
+    internal DummyPlannerRunner(DummyAgentRuntime runtime, GoalFramework framework)
     {
         _runtime = runtime;
-        FrameworkId = frameworkId;
-    }
-
-    private void EnsureFramework(GoalFramework framework)
-    {
-        if (framework.Id != FrameworkId)
-        {
-            throw new ArgumentException(
-                $"枠組み {FrameworkId} のプランナーに別枠組み {framework.Id} の仕事が渡されました。",
-                nameof(framework));
-        }
+        _framework = framework;
     }
 
     public Task<RoadmapCreationResult> CreateRoadmapAsync(
-        GoalFramework framework, CancellationToken cancellationToken)
+        CancellationToken cancellationToken)
     {
-        EnsureFramework(framework);
-        _runtime.Measure("プランナー", "ロードマップ生成", framework,
+        _runtime.Measure("プランナー", "ロードマップ生成", _framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Planner));
-        var goal = framework.Goal;
+        var goal = _framework.Goal;
         // 成果物ファイルが不要な目的では、完了条件にファイル作成を必須にしない（Issue #48）
-        var artifactNeeded = framework.Purpose.ArtifactFileNeeded;
+        var artifactNeeded = _framework.Purpose.ArtifactFileNeeded;
         var roadmap = new Roadmap
         {
             GoalId = goal.Id,
@@ -86,12 +76,11 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     }
 
     public Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
-        GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
+        CycleReport report, CancellationToken cancellationToken)
     {
-        EnsureFramework(framework);
-        _runtime.Measure("プランナー", "ロードマップ評価", framework,
+        _runtime.Measure("プランナー", "ロードマップ評価", _framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Planner));
-        var roadmap = framework.Roadmap;
+        var roadmap = _framework.Roadmap;
         if (roadmap is null)
         {
             return Task.FromResult(new RoadmapEvaluationResult(
@@ -103,11 +92,11 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
         // 他のステップは据え置き。
         var evaluations = new List<RoadmapStepEvaluation>();
         var linkedGoal = report.ShortTermGoalId is not null
-            ? framework.ShortTermGoals.FirstOrDefault(g => g.Id == report.ShortTermGoalId)
+            ? _framework.ShortTermGoals.FirstOrDefault(g => g.Id == report.ShortTermGoalId)
             : null;
         var onTrack = report.DirectionCheck?.OnTrack ?? report.Outcome == ShortTermGoalStatus.Completed;
         // 停滞マーカー（Issue #37）: ステップを完了にせず、進捗が止まった状態を再現する
-        var stagnant = framework.Goal.Title.Contains("（停滞）");
+        var stagnant = _framework.Goal.Title.Contains("（停滞）");
         if (linkedGoal?.RoadmapStepId is { } stepId
             && roadmap.Steps.FirstOrDefault(s => s.Id == stepId) is { } step)
         {
@@ -134,7 +123,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
             .Where(e => !string.IsNullOrWhiteSpace(e)).ToList();
         var handoverLines = new List<string>
         {
-            $"（ダミー申し送り）長期ゴール『{framework.Goal.Title}』について、" +
+            $"（ダミー申し送り）長期ゴール『{_framework.Goal.Title}』について、" +
             $"短期ゴール『{report.ShortTermGoalTitle}』の結果を報告します。",
             $"分かったこと・できたこと: {report.CompletedSummary}",
         };
@@ -151,29 +140,28 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     }
 
     public Task<ProposalsResult> ProposeShortTermGoalsAsync(
-        GoalFramework framework, CancellationToken cancellationToken)
+        CancellationToken cancellationToken)
     {
-        EnsureFramework(framework);
-        _runtime.Measure("プランナー", "提案", framework,
+        _runtime.Measure("プランナー", "提案", _framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Planner));
-        var goalTitle = framework.Goal.Title;
+        var goalTitle = _framework.Goal.Title;
         // ロードマップがある場合は、候補をステップへ位置順に紐づける
         // （エンジン側で完了済みステップへのリンクは現在のステップへ倒される）。
-        var steps = framework.Roadmap?.Steps.OrderBy(s => s.Order).ToList();
+        var steps = _framework.Roadmap?.Steps.OrderBy(s => s.Order).ToList();
         string? StepIdAt(int index) => steps is not null && index < steps.Count ? steps[index].Id : null;
         IReadOnlyList<ShortTermGoalProposal> proposals = new[]
         {
             new ShortTermGoalProposal(
                 Title: $"現状棚卸し: {goalTitle}",
                 Rationale: "長期ゴールの現在地を把握し、次の作業の前提を固める",
-                ExpectedArtifact: framework.Purpose.ArtifactFileNeeded
+                ExpectedArtifact: _framework.Purpose.ArtifactFileNeeded
                     ? "現状メモ（Markdown）" : "現状の要点（報告に含める）",
                 BudgetSteps: 10,
                 RoadmapStepId: StepIdAt(0)),
             new ShortTermGoalProposal(
                 Title: "対象フォルダの文書抽出と要約レポート作成",
                 Rationale: "最初のスキル doc-summary の実地確認",
-                ExpectedArtifact: framework.Purpose.ArtifactFileNeeded
+                ExpectedArtifact: _framework.Purpose.ArtifactFileNeeded
                     ? "要約レポート（Markdown）" : "要約結果（報告に含める）",
                 BudgetSteps: 20,
                 SkillName: "doc-summary",
@@ -182,11 +170,11 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
         // ダミーは API を呼ばないためトークン消費は 0
         // 決定的ルール: 3の倍数のサイクルでは長期ゴール変更提案を出し、確認型報告（確認待ち）を再現する。
         // それ以外のサイクルは通常報告として止まらず流れる。
-        var nextCycle = framework.CycleCount + 1;
+        var nextCycle = _framework.CycleCount + 1;
         // 停滞マーカー（Issue #37）では変更提案の確認待ちを挟まず、停滞検知まで回し続ける
         if (nextCycle % 3 == 0 && !goalTitle.Contains("（停滞）"))
         {
-            var currentTitle = framework.Goal.Title;
+            var currentTitle = _framework.Goal.Title;
             return Task.FromResult(new ProposalsResult(
                 proposals,
                 TokenUsage.Zero,
@@ -200,10 +188,9 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     }
 
     public Task<TokenUsage> ReportCycleResultAsync(
-        GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
+        CycleReport report, CancellationToken cancellationToken)
     {
-        EnsureFramework(framework);
-        _runtime.Measure("プランナー", "結果報告", framework);
+        _runtime.Measure("プランナー", "結果報告", _framework);
         // ダミーは継続文脈を持たないため、報告の投入は行わない（決定的な再現を保つ）
         return Task.FromResult(TokenUsage.Zero);
     }
@@ -215,12 +202,11 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     /// 申告が繰り返され、エンジンの往復上限で確認待ちになる。
     /// </summary>
     public Task<GoalFeasibilityJudgment> JudgeGoalFeasibilityAsync(
-        GoalFramework framework, ShortTermGoal goal,
+        ShortTermGoal goal,
         IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken)
     {
-        EnsureFramework(framework);
-        _runtime.Measure("プランナー", "実現可能性判断", framework,
+        _runtime.Measure("プランナー", "実現可能性判断", _framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Planner));
         var markerText = goal.Title + "／" + goal.ExpectedArtifact;
         if (markerText.Contains("（申告を退ける）")
@@ -234,7 +220,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
         }
         var revisedArtifact = markerText.Contains("（往復上限）")
             ? goal.ExpectedArtifact + "（再申告）"
-            : framework.Purpose.ArtifactFileNeeded
+            : _framework.Purpose.ArtifactFileNeeded
                 ? "成果物（Markdown）。ファイル基本ツールで作成・確認できる形にする"
                 : "結果の報告テキスト。ファイル基本ツールで確認できる形にする";
         return Task.FromResult(new GoalFeasibilityJudgment(
@@ -246,10 +232,9 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     }
 
     public Task<TokenUsage> ReportSupervisorInstructionAsync(
-        GoalFramework framework, SupervisorInstruction instruction, CancellationToken cancellationToken)
+        SupervisorInstruction instruction, CancellationToken cancellationToken)
     {
-        EnsureFramework(framework);
-        _runtime.Measure("プランナー", "上司指示の投入", framework,
+        _runtime.Measure("プランナー", "上司指示の投入", _framework,
             otherChars: instruction.Text.Length);
         // ダミーは継続文脈を持たないため、プランナーへの投入は行わない（状態には記録済み）
         return Task.FromResult(TokenUsage.Zero);

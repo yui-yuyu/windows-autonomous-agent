@@ -228,7 +228,7 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         try
         {
             await _frameworkRunners.PlannerFor(framework)
-                .ReportSupervisorInstructionAsync(framework, instruction, cancellationToken);
+                .ReportSupervisorInstructionAsync(instruction, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

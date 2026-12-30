@@ -128,8 +128,9 @@ public sealed record RoadmapEvaluationResult(
 /// プランナーの境界（Issue #53）。ロードマップ生成・短期ゴール提案・
 /// ロードマップ評価・サイクル結果と上司指示の受領・実現可能性判断を担う。
 /// 状態を書き換えるのはエンジン側で、プランナーは構造化結果を返すだけ。
-/// インスタンスは枠組みごとに作られ、生成時に frameworkId が固定される
-/// （取得は IFrameworkRunnerRegistry.PlannerFor）。
+/// インスタンスは枠組みごとに作られ、生成時に GoalFramework 実体を受け取って
+/// 保持する（取得は IFrameworkRunnerRegistry.PlannerFor）。枠組みは状態側で
+/// in-place に書き換わるため、保持した参照から常に最新が見える。
 /// </summary>
 public interface IPlannerRunner
 {
@@ -140,19 +141,17 @@ public interface IPlannerRunner
     /// 長期ゴールをステップ列へ分解したロードマップと、長期ゴールの完了条件を作る。
     /// 長期ゴールが有効でロードマップが無い（または陳腐化した）場合にエンジンが呼ぶ。
     /// </summary>
-    Task<RoadmapCreationResult> CreateRoadmapAsync(
-        GoalFramework framework, CancellationToken cancellationToken);
+    Task<RoadmapCreationResult> CreateRoadmapAsync(CancellationToken cancellationToken);
 
     /// <summary>
     /// 直近のサイクル報告と証拠から、ロードマップのステップ状態と長期ゴールの
     /// 達成可否を評価する。サイクルの振り返り（Updating）でエンジンが呼ぶ。
     /// </summary>
     Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
-        GoalFramework framework, CycleReport report, CancellationToken cancellationToken);
+        CycleReport report, CancellationToken cancellationToken);
 
     /// <summary>枠組みの現状（長期ゴール・目的・ロードマップ・進捗）から短期ゴール候補を複数提案する。</summary>
-    Task<ProposalsResult> ProposeShortTermGoalsAsync(
-        GoalFramework framework, CancellationToken cancellationToken);
+    Task<ProposalsResult> ProposeShortTermGoalsAsync(CancellationToken cancellationToken);
 
     /// <summary>
     /// 1サイクルの結果（短期ゴールの完了内容・証拠・方向確認の結果・ステップ評価の要約）を
@@ -162,7 +161,7 @@ public interface IPlannerRunner
     /// 何もせず TokenUsage.Zero を返してよい。戻り値は消費トークン量。
     /// </summary>
     Task<TokenUsage> ReportCycleResultAsync(
-        GoalFramework framework, CycleReport report, CancellationToken cancellationToken);
+        CycleReport report, CancellationToken cancellationToken);
 
     /// <summary>
     /// ワーカーの実現可能性の申告（与えられたツールではゴール自体を実現できない）
@@ -174,7 +173,7 @@ public interface IPlannerRunner
     /// 緩めるものではない。既定実装は申告を退ける（安全側）。
     /// </summary>
     Task<GoalFeasibilityJudgment> JudgeGoalFeasibilityAsync(
-        GoalFramework framework, ShortTermGoal goal,
+        ShortTermGoal goal,
         IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken)
         => Task.FromResult(new GoalFeasibilityJudgment(
@@ -189,5 +188,5 @@ public interface IPlannerRunner
     /// 何もせず TokenUsage.Zero を返してよい。戻り値は消費トークン量。
     /// </summary>
     Task<TokenUsage> ReportSupervisorInstructionAsync(
-        GoalFramework framework, SupervisorInstruction instruction, CancellationToken cancellationToken);
+        SupervisorInstruction instruction, CancellationToken cancellationToken);
 }

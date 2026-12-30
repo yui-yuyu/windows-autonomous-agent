@@ -39,8 +39,8 @@ public sealed class MafAgentRunner : IAgentRunner
     {
         _runtime = new MafAgentRuntime(settings, transport, toolSetup, knowledgeStore);
         _frameworkRunners = new FrameworkRunnerRegistry<PlannerRunner, WorkerRunner>(
-            frameworkId => new PlannerRunner(_runtime, frameworkId),
-            frameworkId => new WorkerRunner(_runtime, frameworkId),
+            framework => new PlannerRunner(_runtime, framework),
+            framework => new WorkerRunner(_runtime, framework),
             // インスタンスが無い枠組みのアーカイブでは、ランナーを作らず
             // ワーカーセッションの保存ファイルだけを消す
             (frameworkId, _) =>

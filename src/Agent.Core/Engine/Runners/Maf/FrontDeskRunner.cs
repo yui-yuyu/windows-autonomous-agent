@@ -70,7 +70,9 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
     /// ため、状態は get_status ツールで必要なときだけ引く形にした。
     /// 状態への作用は窓口セッションの関数ツール経由で行われるため、
     /// ここで返すのは返答文だけになる。
-    /// 継続セッションが使えない場合は単発セッションへフォールバックして止めない。
+    /// 継続セッションでエラーが出たら、ツール無しの単発セッションで
+    /// 無理に続けず（作業依頼を受けたふりをして何もしない応答になるため）、
+    /// セッションを無効化して診断情報付き例外で上へ返す（Issue #53 続き）。
     /// </summary>
     public async Task<FrontDeskReply> ChatWithFrontDeskAsync(
         AgentState state, string userMessage, CyclePhase currentPhase,
@@ -103,41 +105,28 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         {
             _sessions.Invalidate(conversation.ConversationKey);
             _runtime.Observer.OnDiagnosticLog(
-                $"窓口の継続セッションでエラーのため、この回は単発セッションで応答します: " +
+                $"窓口の継続セッションでエラーのため、応答を止めます: " +
                 $"{ex.GetType().Name}: {ex.Message}");
-            try
+            // 汎用メッセージだけでは切り分けられないため、プロバイダ・モデル・
+            // 例外の種類と発生箇所（内側例外のスタック先頭数フレーム）を
+            // 付けた例外に包んで返す。FormatException のように発生箇所が
+            // メッセージに現れない例外でも一発で特定できるようにする
+            var innermost = ex;
+            while (innermost.InnerException is { } inner)
             {
-                var (text, usage) = await _runtime.RunOnceAsync(
-                    "front-chat", "FrontDesk", FrontDeskPrompts.ComposeInstructions(_runtime.Settings.ResolvedFrontPersona.Text),
-                    BuildPrompt(_runtime.KnowledgeSectionFor(
-                        KnowledgeRole.Front, MafAgentRuntime.OneShotKnowledgeKey(),
-                        includeIndex: true, indexOnly: true)),
-                    cancellationToken, _runtime.Settings.ResolvedReasoningEffortFront);
-                return ParseFrontReply(text, usage);
+                innermost = inner;
             }
-            catch (Exception fallbackEx) when (fallbackEx is not OperationCanceledException)
-            {
-                // 汎用メッセージだけでは切り分けられないため、プロバイダ・モデル・
-                // 例外の種類と発生箇所（内側例外のスタック先頭数フレーム）を
-                // 付けた例外に包んで返す。FormatException のように発生箇所が
-                // メッセージに現れない例外でも一発で特定できるようにする
-                var innermost = fallbackEx;
-                while (innermost.InnerException is { } inner)
-                {
-                    innermost = inner;
-                }
-                var frames = (innermost.StackTrace ?? fallbackEx.StackTrace ?? string.Empty)
-                    .Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                    .Select(line => line.Trim())
-                    .Take(8);
-                throw new InvalidOperationException(
-                    $"窓口応答の取得に失敗しました" +
-                    $"（{_runtime.Settings.ResolvedModelProvider} / {_runtime.Settings.ResolvedModelName}）: " +
-                    $"{fallbackEx.GetType().Name}: {fallbackEx.Message}" +
-                    $" [最内: {innermost.GetType().Name}: {innermost.Message}]" +
-                    $" [{string.Join(" <- ", frames)}]",
-                    fallbackEx);
-            }
+            var frames = (innermost.StackTrace ?? ex.StackTrace ?? string.Empty)
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(line => line.Trim())
+                .Take(8);
+            throw new InvalidOperationException(
+                $"窓口応答の取得に失敗しました" +
+                $"（{_runtime.Settings.ResolvedModelProvider} / {_runtime.Settings.ResolvedModelName}）: " +
+                $"{ex.GetType().Name}: {ex.Message}" +
+                $" [最内: {innermost.GetType().Name}: {innermost.Message}]" +
+                $" [{string.Join(" <- ", frames)}]",
+                ex);
         }
     }
 

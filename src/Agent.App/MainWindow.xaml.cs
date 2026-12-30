@@ -81,7 +81,7 @@ public partial class MainWindow : System.Windows.Window
             : new DummyAgentRunner(observer, _knowledge);
         if (runner is MafAgentRunner)
         {
-            // 継続セッションの診断（復元失敗・単発フォールバック等）を画面にも出す
+            // 継続セッションの診断（復元失敗・エラー時の無効化等）を画面にも出す
             observer.DiagnosticLog += message => Dispatcher.Invoke(
                 () => StatusText.Text = $"状態: {message}");
         }

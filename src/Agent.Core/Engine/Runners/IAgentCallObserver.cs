@@ -16,7 +16,7 @@ namespace Agent.Core.Engine.Runners;
 /// </summary>
 public interface IAgentCallObserver
 {
-    /// <summary>継続セッションの診断通知（復元失敗、フォールバック等）。</summary>
+    /// <summary>継続セッションの診断通知（復元失敗、エラー時の無効化等）。</summary>
     void OnDiagnosticLog(string message);
 
     /// <summary>Execute 中にツール呼び出しが1件記録された。</summary>
@@ -77,7 +77,7 @@ public sealed class RunnerEventHub : IAgentCallObserver, IRunnerEvents
         _timingLogDirectory = timingLogDirectory;
     }
 
-    /// <summary>継続セッションの診断通知（復元失敗、フォールバック等）。</summary>
+    /// <summary>継続セッションの診断通知（復元失敗、エラー時の無効化等）。</summary>
     public event Action<string>? DiagnosticLog;
 
     public event Action<AttemptStep>? StepRecorded;

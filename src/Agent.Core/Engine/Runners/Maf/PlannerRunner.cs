@@ -37,7 +37,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     /// <summary>
     /// プランナーの継続セッションで1ターン実行し、応答テキストとトークン使用量を返す。
     /// 実行後はセッションを保存する。セッションログの種別は planner-＜操作種別＞ とし、
-    /// 単発セッション（フォールバック）と区別できるようにする。
+    /// 応答解釈失敗時の単発再試行と区別できるようにする。
     /// </summary>
     private async Task<(string Text, TokenUsage Usage)> RunPlannerAsync(
         string operationKind, string prompt, CancellationToken cancellationToken)
@@ -126,10 +126,12 @@ internal sealed class PlannerRunner : IPlannerRunner
             {_runtime.Settings.ResolvedWorkFolders.PromptLine()}
             ステップと完了条件は目的に沿って定め、非ゴールに踏み込むステップは作らないでください。
             """;
-        // プランナーの継続セッションで生成する。使えない場合は単発セッションへフォールバックする。
+        // プランナーの継続セッションで生成する。エラーが出たら単発で無理に
+        // 続けず、無効化して例外を上へ返す（Issue #53 続き）。応答を解釈
+        // できない場合だけ、セッションのエラーではないため単発で再試行する。
         string text;
         TokenUsage usage;
-        RoadmapDto? dto = null;
+        RoadmapDto? dto;
         try
         {
             (text, usage) = await RunPlannerAsync(
@@ -146,10 +148,8 @@ internal sealed class PlannerRunner : IPlannerRunner
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _session.Invalidate();
-            _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、ロードマップ生成は単発セッションで実行します: {ex.Message}");
-            dto = null;
-            text = string.Empty;
-            usage = TokenUsage.Zero;
+            _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、ロードマップ生成を止めます: {ex.Message}");
+            throw;
         }
         if (dto is null)
         {
@@ -213,10 +213,11 @@ internal sealed class PlannerRunner : IPlannerRunner
               - 証拠（成果物の所在）:
             {(report.VerificationEvidence.Count == 0 ? "（証拠なし）" : string.Join("\n", report.VerificationEvidence.Select(e => $"    - {e}")))}
             """;
-        // プランナーの継続セッションで評価する。使えない場合は単発セッションへフォールバックする。
+        // プランナーの継続セッションで評価する。エラー時の扱いは
+        // ロードマップ生成と同じ（無効化して止める。解釈失敗だけ単発再試行）。
         string text;
         TokenUsage usage;
-        RoadmapEvaluationDto? dto = null;
+        RoadmapEvaluationDto? dto;
         try
         {
             (text, usage) = await RunPlannerAsync(
@@ -233,10 +234,8 @@ internal sealed class PlannerRunner : IPlannerRunner
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _session.Invalidate();
-            _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、ロードマップ評価は単発セッションで実行します: {ex.Message}");
-            dto = null;
-            text = string.Empty;
-            usage = TokenUsage.Zero;
+            _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、ロードマップ評価を止めます: {ex.Message}");
+            throw;
         }
         if (dto is null)
         {
@@ -320,7 +319,8 @@ internal sealed class PlannerRunner : IPlannerRunner
             実物を確認）。ロードマップの見直しが必要な場合は roadmapRevision に
             改訂案を含めてください（不要なら null）。
             """;
-        // プランナーの継続セッションで提案する。使えない場合は単発セッションへフォールバックする。
+        // プランナーの継続セッションで提案する。エラー時の扱いは
+        // ロードマップ生成と同じ（無効化して止める。解釈失敗だけ単発再試行）。
         try
         {
             var (plannerText, plannerUsage) = await RunPlannerAsync(
@@ -337,7 +337,8 @@ internal sealed class PlannerRunner : IPlannerRunner
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _session.Invalidate();
-            _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、短期ゴール提案は単発セッションで実行します: {ex.Message}");
+            _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、短期ゴール提案を止めます: {ex.Message}");
+            throw;
         }
         var (text, usage) = await _runtime.RunOnceAsync(
             "propose", "Proposer", PlannerPrompts.ProposeInstructions,
@@ -471,9 +472,10 @@ internal sealed class PlannerRunner : IPlannerRunner
 
     /// <summary>
     /// ワーカーの実現可能性の申告について、プランナーが判断する
-    /// （Issue #27、#30 で再定義）。提案と同じプランナー継続セッションで判断し
-    /// （ゴールを立てた文脈と道具の一覧を踏まえられる）、使えない場合は
-    /// 単発セッションへフォールバックする。応答を解釈できない場合は
+    /// （Issue #27、#30 で再定義）。提案と同じプランナー継続セッションで判断する
+    /// （ゴールを立てた文脈と道具の一覧を踏まえられる）。エラーが出たら
+    /// 単発で無理に続けず、無効化して例外を上へ返す（Issue #53 続き）。
+    /// 応答を解釈できない場合だけ単発で再試行し、それでも解釈できなければ
     /// 安全側（申告を退ける）に倒す。
     /// </summary>
     public async Task<GoalFeasibilityJudgment> JudgeGoalFeasibilityAsync(
@@ -518,7 +520,8 @@ internal sealed class PlannerRunner : IPlannerRunner
         {
             _session.Invalidate();
             _runtime.Observer.OnDiagnosticLog(
-                $"プランナーの継続セッションでエラーのため、実現可能性の判断は単発セッションで実行します: {ex.Message}");
+                $"プランナーの継続セッションでエラーのため、実現可能性の判断を止めます: {ex.Message}");
+            throw;
         }
         var (text, usage) = await _runtime.RunOnceAsync(
             "feasibility", "Planner", PlannerPrompts.FeasibilityInstructions,

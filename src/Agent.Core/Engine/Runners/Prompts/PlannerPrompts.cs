@@ -1,4 +1,4 @@
-/// <summary>プランナーの指示文（継続セッション用と単発フォールバック用）。</summary>
+/// <summary>プランナーの指示文（継続セッション用と応答解釈失敗時の単発再試行用）。</summary>
 namespace Agent.Core.Engine.Runners.Prompts;
 
 internal static class PlannerPrompts
@@ -158,7 +158,7 @@ internal static class PlannerPrompts
     事実関係を保って簡潔にまとめてください。
     """;
 
-    // 単発フォールバック用の指示。規則の本体は継続プランナーと共通部品を共有し、
+    // 応答解釈失敗時の単発再試行用の指示。規則の本体は継続プランナーと共通部品を共有し、
     // ここでは役割の宣言と応答形式だけを持つ（Issue #45）。
     internal const string ProposeInstructions =
     """
@@ -189,7 +189,7 @@ internal static class PlannerPrompts
     完了・達成と判定する。
     """;
 
-    /// <summary>実現可能性判断の単発フォールバック用指示。規則は継続プランナーと共有。</summary>
+    /// <summary>実現可能性判断の応答解釈失敗時の単発再試行用指示。規則は継続プランナーと共有。</summary>
     internal const string FeasibilityInstructions =
     """
     あなたは自律エージェントのプランナー（計画担当）です。短期ゴールの実行

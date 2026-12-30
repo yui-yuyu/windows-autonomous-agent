@@ -12,7 +12,7 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// <summary>
 /// ワーカー用エージェントの生成（Issue #53 続き）。指示文とツール一式の
 /// 組み立ては役割側の仕事としてここに置き、継続セッション側
-/// （WorkerSession）と単発フォールバック（WorkerRunner）の両方から使う。
+/// （WorkerSession）から使う。
 /// インスタンスは枠組みごとに、組み立て側（レジストリのファクトリ）が
 /// セッションと一緒に作る。
 /// </summary>
@@ -39,8 +39,7 @@ internal sealed class WorkerAgentFactory
 
     /// <summary>
     /// ワーカー用エージェントを作る。store=false 構成＋CompactionProvider
-    /// （要約圧縮）付き。指示とツールは単発実行（ExecuteOneShotAsync）と共通の
-    /// 組み立て（BuildPartsAsync）を使う。
+    /// （要約圧縮）付き。
     /// </summary>
     internal async Task<(AIAgent Agent, IReadOnlyList<string> ToolNotes)> CreateAsync(
         ShortTermGoal goal, StepRecorder stepRecorder,
@@ -69,20 +68,11 @@ internal sealed class WorkerAgentFactory
     }
 
     /// <summary>
-    /// 保存ファイルからワーカーセッションを復元し、セッション内で最後に実行した
-    /// 短期ゴールの Id と一緒に返す。ファイルが無い、紐づけ（枠組み＋長期ゴールの
-    /// 版）が違う、壊れている場合は null を返し、呼び出し側が新規セッションで
-    /// 続行する（落とさない）。
-    /// 旧形式（短期ゴール Id 紐づけ、goalVersion 無し）は、枠組みが一致し、かつ
-    /// 保存された短期ゴールが現在のゴールと一致する場合だけ引き継ぐ（版を確認
-    /// できないため、別ゴールの旧文脈は引き継がない。Issue #29）。
-
-    /// <summary>
-    /// ワーカーの指示とツール一式を組み立てる（単発実行と継続セッションで共通）。
+    /// ワーカーの指示とツール一式を組み立てる。
     /// 構成はゴールから決定的に決まる（スキル名はゴールに付き、ツール台帳は
     /// 起動時に確定）ため、継続セッションではゴールごとに1回だけ組み立てる。
     /// </summary>
-    internal async Task<(string Instructions, IList<AITool>? Tools, IReadOnlyList<string> ToolNotes)>
+    private async Task<(string Instructions, IList<AITool>? Tools, IReadOnlyList<string> ToolNotes)>
         BuildPartsAsync(
             ShortTermGoal goal, StepRecorder stepRecorder,
             CancellationToken cancellationToken)

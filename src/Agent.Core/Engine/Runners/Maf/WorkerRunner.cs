@@ -3,8 +3,6 @@ using Agent.Core.Engine.Runners.Prompts;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
-using Agent.Core.Tools;
-using Microsoft.Agents.AI;
 
 namespace Agent.Core.Engine.Runners.Maf;
 
@@ -23,18 +21,16 @@ internal sealed class WorkerRunner : IWorkerRunner
     private readonly MafAgentRuntime _runtime;
     private readonly GoalFramework _framework;
     private readonly WorkerSession _session;
-    private readonly WorkerAgentFactory _agentFactory;
 
     public string FrameworkId => _framework.Id;
 
     internal WorkerRunner(
         MafAgentRuntime runtime, GoalFramework framework,
-        WorkerSession session, WorkerAgentFactory agentFactory)
+        WorkerSession session)
     {
         _runtime = runtime;
         _framework = framework;
         _session = session;
-        _agentFactory = agentFactory;
     }
 
     /// <summary>
@@ -43,8 +39,10 @@ internal sealed class WorkerRunner : IWorkerRunner
     /// 引き継いで再開する（Issue #29）。feasibilityDirective はゴールの実現可能性の
     /// 申告への判断（却下理由・修正後のゴールなど）を添える指示で、プロンプトへ
     /// そのまま載せる（Issue #27、#30 で再定義）。
-    /// 継続セッションが実行時エラーで使えない場合は、その回だけ従来の単発
-    /// セッション（ExecuteOneShotAsync）へフォールバックして止めない。
+    /// 継続セッションでエラーが出たら、単発セッションで無理に続けず、
+    /// セッションを無効化して例外を上へ返す（エンジンのエラー停止・報告に
+    /// 委ねる。副作用のある実行を最初からやり直すと二重書き込みになるため。
+    /// Issue #53 続き）。
     /// </summary>
     public async Task<ExecutionResult> ExecuteAsync(
         ShortTermGoal goal, string? feasibilityDirective,
@@ -61,9 +59,8 @@ internal sealed class WorkerRunner : IWorkerRunner
         {
             lease.Invalidate();
             _runtime.Observer.OnDiagnosticLog(
-                $"ワーカーの継続セッションでエラーのため、この回は単発セッションで実行します: {ex.Message}");
-            return await ExecuteOneShotAsync(
-                goal, feasibilityDirective, cancellationToken);
+                $"ワーカーの継続セッションでエラーのため、実行を止めます: {ex.Message}");
+            throw;
         }
     }
 
@@ -73,7 +70,7 @@ internal sealed class WorkerRunner : IWorkerRunner
     /// 継続メッセージ、次のゴールなら文脈引き継ぎを前提に新しいゴールを提示する
     /// メッセージで再開する。実行後はセッションを保存する。セッションログの
     /// 種別は execute（初回）／execute-continue（同一ゴール継続）／
-    /// execute-next-goal（次ゴール）とし、単発セッションと区別できるようにする。
+    /// execute-next-goal（次ゴール）とする。
     /// </summary>
     private async Task<ExecutionResult> ExecuteWithSessionAsync(
         WorkerSession.Lease lease,
@@ -244,29 +241,6 @@ internal sealed class WorkerRunner : IWorkerRunner
         return new ExecutionResult(
             dto.Succeeded, dto.Summary, dto.Evidence, usage, steps,
             declarations is { Count: > 0 } ? declarations : null);
-    }
-
-
-    /// <summary>
-    /// 従来の単発実行。継続セッションが使えない場合のフォールバックとして残す。
-    /// 毎回新しいセッションで、フルプロンプトから実行する。
-    /// </summary>
-    private async Task<ExecutionResult> ExecuteOneShotAsync(
-        ShortTermGoal goal, string? feasibilityDirective,
-        CancellationToken cancellationToken)
-    {
-        var stepRecorder = new StepRecorder();
-        // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
-        stepRecorder.StepRecorded = _runtime.Observer.OnStepRecorded;
-        var (instructions, tools, toolNotes) = await _agentFactory.BuildPartsAsync(
-            goal, stepRecorder, cancellationToken);
-        var prompt = BuildWorkerFullPrompt(goal, toolNotes,
-            _runtime.KnowledgeSectionFor(KnowledgeRole.Worker, MafAgentRuntime.OneShotKnowledgeKey()),
-            feasibilityDirective);
-        var (text, usage) = await _runtime.RunOnceAsync(
-            "execute", "Executor", instructions, prompt, cancellationToken,
-            _runtime.Settings.ResolvedReasoningEffortWorker, tools);
-        return ParseExecutionResult(text, usage, stepRecorder.Steps);
     }
 
     private sealed class ExecutionDto

@@ -6,18 +6,24 @@ namespace Agent.Core.Engine.Runners.Dummy;
 /// <summary>
 /// プランナーのダミー実装（決定的な再現ルールは DummyAgentRunner 参照）。
 /// 本物と同じく枠組みごとのインスタンスで、生成時に GoalFramework 実体が固定される。
+/// セッション管理は所有者である組み立て側（レジストリ）が作った
+/// DummyPlannerSession と組で保持される（ダミーは継続文脈を持たない）。
 /// </summary>
 internal sealed class DummyPlannerRunner : IPlannerRunner
 {
     private readonly DummyAgentRuntime _runtime;
     private readonly GoalFramework _framework;
+    private readonly DummyPlannerSession _session;
 
-    public string FrameworkId => _framework.Id;
+    public string FrameworkId => _session.FrameworkId;
 
-    internal DummyPlannerRunner(DummyAgentRuntime runtime, GoalFramework framework)
+    internal DummyPlannerRunner(
+        DummyAgentRuntime runtime, GoalFramework framework,
+        DummyPlannerSession session)
     {
         _runtime = runtime;
         _framework = framework;
+        _session = session;
     }
 
     public Task<RoadmapCreationResult> CreateRoadmapAsync(

@@ -1,210 +1,31 @@
-using System.Text.Json;
-using System.Text.Json.Nodes;
 using Agent.Core.Engine.Cycle;
 using Agent.Core.Engine.FrontDesk;
+using Agent.Core.Engine.Runners.Maf.Sessions;
 using Agent.Core.Engine.Runners.Prompts;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
-using Agent.Core.Tools;
 using Microsoft.Agents.AI;
-using Microsoft.Extensions.AI;
 
 namespace Agent.Core.Engine.Runners.Maf;
 
-/// <summary>窓口（会話と報告配達文生成）の MAF 実装。</summary>
+/// <summary>
+/// 窓口（会話と報告配達文生成）の MAF 実装。継続セッションの管理
+/// （会話ごとの保存・復元・無効化、エージェント生成）は所有者である
+/// 組み立て側（MafAgentRunner）が作った FrontDeskSessions が担い、
+/// ここへ注入される（Issue #53 続き）。Runner は実行のたびに
+/// セッション集まりのリースを借りて「用意して」と頼み、プロンプト
+/// 組み立て・応答解釈だけを行う。
+/// </summary>
 internal sealed class FrontDeskRunner : IFrontDeskRunner
 {
     private readonly MafAgentRuntime _runtime;
+    private readonly FrontDeskSessions _sessions;
 
-    internal FrontDeskRunner(MafAgentRuntime runtime) => _runtime = runtime;
-
-    // 窓口の継続セッション（Phase C、会話層の分離は Issue #33）。
-    // セッションは入口・相手（会話キー）ごとに分けて文脈を混ぜない。
-    // 人格（persona.md、無ければ既定）と共有ナレッジは入口によらず共通で、
-    // 使えるツールだけ入口設定で絞る。保存ファイルも会話ごとに分け、
-    // 画面チャット分は従来の front-session.json を引き継ぐ。
-    // チャットはサイクル実行中にも呼ばれるため、プランナーとは別のセマフォで直列化する。
-    private readonly SemaphoreSlim _frontLock = new(1, 1);
-    private readonly Dictionary<string, (AIAgent Agent, AgentSession Session)> _frontSessions = new();
-
-    /// <summary>
-    /// 窓口セッション保存形式の版。指示文やプロンプト構成を大きく変えたら
-    /// 上げ、古い履歴（状況報告モードに寄った文脈等）を引き継がないようにする。
-    /// </summary>
-    // 版3: 状態スナップショットの常時差し込みを廃止（Issue #43 追加修正）。
-    // 版2までの履歴にはスナップショット全文が積み上がっており、そのまま
-    // 引き継ぐと状況説明モードが残るため、新規セッションで始める
-    private const int FrontSessionVersion = 3;
-
-    /// <summary>
-    /// 窓口の関数ツールの作用先（枠組みへのブリッジ）。アプリ側がエンジン生成後に
-    /// 設定する。設定されている場合だけ窓口セッションへツール一式を渡す。
-    /// 未設定の場合は会話のみ（作用系ツールなし）で動作する。
-    /// </summary>
-    public IFrontDeskActions? FrontDeskActions { get; set; }
-
-    // ===== 窓口の継続セッション（Phase C / Issue #13） =====
-
-    /// <summary>
-    /// 窓口用エージェントを作る。store=false 構成＋CompactionProvider（要約圧縮）付き。
-    /// 状態に作用する操作は、FrontDeskActions が設定されている場合に限り、
-    /// 枠組みへの関数ツール（get_status／add_goal／list_goals／switch_goal／
-    /// archive_goal／inject_directive／cancel_current_activity／pause_framework／
-    /// resume_framework／respond_attention）として渡す。
-    /// 作用はすべてブリッジ経由でエンジン／状態ストアを通る。
-    /// 人格は persona.md（無ければ既定）、作法は FrontRules が定義する。
-    /// </summary>
-    private AIAgent CreateFrontAgent(
-        ConversationChannelConfig channel, bool includeTools = true)
+    internal FrontDeskRunner(MafAgentRuntime runtime, FrontDeskSessions sessions)
     {
-        var chatClient = _runtime.CreateStoreDisabledChatClient();
-        var options = new ChatClientAgentOptions
-        {
-            Name = "FrontDesk",
-            ChatOptions = new ChatOptions
-            {
-                Instructions = FrontDeskPrompts.ComposeInstructions(_runtime.Settings.ResolvedFrontPersona.Text),
-                // 入口ごとに使えるツールを絞る（Issue #33 の安全面）
-                // 配達文生成（Issue #38）ではツールを持たせない。報告を書く
-                // ターンで状態への作用が起きないようにするため
-                Tools = !includeTools
-                    ? new List<AITool>()
-                    : (FrontDeskActions is null
-                            ? new List<AITool>()
-                            : FrontDeskToolBuilder.Build(
-                                FrontDeskActions,
-                                toolName => _runtime.Observer.OnFrontDeskToolCalled(
-                                    new FrontDeskToolCallInfo(toolName)), channel))
-                        .Concat(KnowledgeToolBuilder.Build(
-                                _runtime.Knowledge, KnowledgeRole.Front,
-                                onToolCalled: toolName => _runtime.Observer.OnFrontDeskToolCalled(
-                                    new FrontDeskToolCallInfo(toolName)),
-                                // 本文は毎ターン配布せず目次だけ渡すため、
-                                // 必要な分類は knowledge_read で引けるようにする
-                                includeRead: true)
-                            .Where(t => t is AIFunction function
-                                        && channel.IsToolAllowed(function.Name)))
-                        .ToList(),
-                RawRepresentationFactory = MafAgentRuntime.CreateReasoningFactory(
-                    _runtime.Settings.ResolvedReasoningEffortFront),
-            },
-            ChatHistoryProvider = new InMemoryChatHistoryProvider(),
-            AIContextProviders = new AIContextProvider[]
-            {
-                _runtime.CreateCompactionProvider(chatClient, FrontDeskPrompts.FrontSummarizationPrompt),
-            },
-        };
-        return chatClient.AsAIAgent(options);
-    }
-
-    /// <summary>
-    /// 窓口セッションを用意する。窓口は枠組み横断で1つのため、ゴールには紐づけず、
-    /// メモリ上にあればそれを使い、無ければ保存ファイルから復元する。
-    /// 枠組みを切り替えても会話は消えない。
-    /// </summary>
-    private async Task<(AIAgent Agent, AgentSession Session)> EnsureFrontSessionAsync(
-        ConversationContext conversation, CancellationToken cancellationToken)
-    {
-        if (_frontSessions.TryGetValue(conversation.ConversationKey, out var existing))
-        {
-            return existing;
-        }
-        var agent = CreateFrontAgent(conversation.Channel);
-        var session = await TryRestoreFrontSessionAsync(
-                          agent, conversation.ConversationKey, cancellationToken)
-                      ?? await agent.CreateSessionAsync(cancellationToken);
-        var entry = (agent, session);
-        _frontSessions[conversation.ConversationKey] = entry;
-        return entry;
-    }
-
-    /// <summary>
-    /// 保存ファイルから窓口セッションを復元する。ファイルが無い、紐づけが違う、
-    /// 壊れている場合は null を返し、呼び出し側が新規セッションで続行する（落とさない）。
-    /// 会話の正本は状態ストアの会話履歴にあるため、復元できなくても業務は継続できる。
-    /// </summary>
-    private async Task<AgentSession?> TryRestoreFrontSessionAsync(
-        AIAgent agent, string conversationKey, CancellationToken cancellationToken)
-    {
-        var path = _runtime.Settings.FrontSessionFilePathFor(conversationKey);
-        try
-        {
-            if (!File.Exists(path))
-            {
-                return null;
-            }
-            var text = await File.ReadAllTextAsync(path, cancellationToken);
-            var wrapper = JsonNode.Parse(text) as JsonObject;
-            // セッション形式の版が違う場合は引き継がない。配達ターン等で
-            // 状況報告モードに寄った履歴を切り離すため（Issue #43）。
-            // 会話履歴の表示は状態ストア側に残る
-            if (wrapper?["version"]?.GetValue<int>() != FrontSessionVersion)
-            {
-                return null;
-            }
-            if (wrapper?["session"] is not JsonNode sessionNode)
-            {
-                return null;
-            }
-            var sessionJson = JsonDocument.Parse(sessionNode.ToJsonString()).RootElement;
-            return await agent.DeserializeSessionAsync(
-                sessionJson, null, cancellationToken);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _runtime.Observer.OnDiagnosticLog(
-                $"窓口セッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// 窓口セッションをシリアライズしてファイルへ保存する（ゴールへの紐づけ付き）。
-    /// 保存に失敗しても処理は止めず、診断として通知する（文脈はプロセス内では継続する）。
-    /// </summary>
-    private async Task SaveFrontSessionAsync(
-        string conversationKey, CancellationToken cancellationToken)
-    {
-        if (!_frontSessions.TryGetValue(conversationKey, out var entry))
-        {
-            return;
-        }
-        try
-        {
-            var sessionJson = await entry.Agent.SerializeSessionAsync(
-                entry.Session, null, cancellationToken);
-            var wrapper = new JsonObject
-            {
-                ["version"] = FrontSessionVersion,
-                ["savedAt"] = DateTimeOffset.Now.ToString("o"),
-                ["session"] = JsonFormatting.ToFreshNode(sessionJson),
-            };
-            var path = _runtime.Settings.FrontSessionFilePathFor(conversationKey);
-            var dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
-            await File.WriteAllTextAsync(
-                path,
-                wrapper.ToJsonString(JsonFormatting.ReadableOptions), cancellationToken);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _runtime.Observer.OnDiagnosticLog(
-                $"窓口セッションの保存に失敗しました（文脈はこのプロセス内でのみ継続します）: {ex.Message}");
-        }
-    }
-
-    /// <summary>
-    /// 継続セッションを無効化する。保存ファイルは最後に成功した状態のまま残るため、
-    /// 次回はそこから復元して再開できる。
-    /// </summary>
-    private void InvalidateFrontSession(string conversationKey)
-    {
-        _runtime.ForgetKnowledgeDistribution($"front:{conversationKey}");
-        _frontSessions.Remove(conversationKey);
+        _runtime = runtime;
+        _sessions = sessions;
     }
 
     /// <summary>
@@ -217,36 +38,29 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         AIAgent? agentOverride = null, string logKind = "front-chat",
         bool ephemeralSession = false)
     {
-        await _frontLock.WaitAsync(cancellationToken);
-        try
+        using var lease = await _sessions.AcquireAsync(cancellationToken);
+        // 配達文生成（Issue #38）は使い捨てセッションで回す。報告文を書く
+        // 往復を通常会話のセッション履歴に残すと、窓口が状況報告モードに
+        // 寄って依頼に応答しなくなるため（Issue #43）。依頼時の会話文脈は
+        // プロンプト内の直近履歴で渡し、配達文自体は状態側の会話履歴へ
+        // 追加されるため、報告済みであることはそちらで担保される
+        var (sessionAgent, session) = ephemeralSession
+            ? (agentOverride!, await agentOverride!.CreateSessionAsync(cancellationToken))
+            : await lease.EnsureAsync(conversation, cancellationToken);
+        var agent = agentOverride ?? sessionAgent;
+        var run = await _runtime.Executor.RunObservedAsync(
+            agent, session, prompt, logKind, "FrontDesk",
+            FrontDeskPrompts.FrontCompactionMarker,
+            // 使い捨てセッションでは圧縮検出を通知しない（従来どおり）
+            ephemeralSession ? null : CompactionRole.FrontDesk,
+            includeScopeTotal: true, cancellationToken,
+            onCompactionDetected: _ => _runtime.ForgetKnowledgeDistribution(
+                $"front:{conversation.ConversationKey}"));
+        if (!ephemeralSession)
         {
-            // 配達文生成（Issue #38）は使い捨てセッションで回す。報告文を書く
-            // 往復を通常会話のセッション履歴に残すと、窓口が状況報告モードに
-            // 寄って依頼に応答しなくなるため（Issue #43）。依頼時の会話文脈は
-            // プロンプト内の直近履歴で渡し、配達文自体は状態側の会話履歴へ
-            // 追加されるため、報告済みであることはそちらで担保される
-            var (sessionAgent, session) = ephemeralSession
-                ? (agentOverride!, await agentOverride!.CreateSessionAsync(cancellationToken))
-                : await EnsureFrontSessionAsync(conversation, cancellationToken);
-            var agent = agentOverride ?? sessionAgent;
-            var run = await _runtime.Executor.RunObservedAsync(
-                agent, session, prompt, logKind, "FrontDesk",
-                FrontDeskPrompts.FrontCompactionMarker,
-                // 使い捨てセッションでは圧縮検出を通知しない（従来どおり）
-                ephemeralSession ? null : CompactionRole.FrontDesk,
-                includeScopeTotal: true, cancellationToken,
-                onCompactionDetected: _ => _runtime.ForgetKnowledgeDistribution(
-                    $"front:{conversation.ConversationKey}"));
-            if (!ephemeralSession)
-            {
-                await SaveFrontSessionAsync(conversation.ConversationKey, cancellationToken);
-            }
-            return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
+            await lease.SaveAsync(conversation.ConversationKey, cancellationToken);
         }
-        finally
-        {
-            _frontLock.Release();
-        }
+        return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
     }
 
     /// <summary>
@@ -287,7 +101,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            InvalidateFrontSession(conversation.ConversationKey);
+            _sessions.Invalidate(conversation.ConversationKey);
             _runtime.Observer.OnDiagnosticLog(
                 $"窓口の継続セッションでエラーのため、この回は単発セッションで応答します: " +
                 $"{ex.GetType().Name}: {ex.Message}");
@@ -378,7 +192,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
             """;
         try
         {
-            var agent = CreateFrontAgent(request.Conversation.Channel, includeTools: false);
+            var agent = _sessions.CreateAgent(request.Conversation.Channel, includeTools: false);
             var (text, usage) = await RunFrontAsync(
                 prompt, request.Conversation, cancellationToken,
                 agentOverride: agent, logKind: "front-report",

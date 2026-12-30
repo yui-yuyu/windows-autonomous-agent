@@ -6,7 +6,7 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// <summary>
 /// ワーカーセッション保存ファイルの削除（Issue #53 続き）。
 /// 枠組みのアーカイブ時に、その枠組みのワーカーインスタンスが
-/// 作られていればインスタンスの DiscardSessionAsync が、作られていなければ
+/// 作られていれば WorkerSession.DiscardAsync が、作られていなければ
 /// レジストリ経由でここが呼ばれる。どちらも同じ削除規則を使うため、
 /// ファイルの所在と照合はここに集約する。
 /// </summary>

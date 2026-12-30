@@ -1,77 +1,40 @@
-using System.Text.Json;
-using System.Text.Json.Nodes;
+using Agent.Core.Engine.Runners.Maf.Sessions;
 using Agent.Core.Engine.Runners.Prompts;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
-using Agent.Core.Skills;
 using Agent.Core.Tools;
 using Microsoft.Agents.AI;
-using Microsoft.Extensions.AI;
 
 namespace Agent.Core.Engine.Runners.Maf;
 
 /// <summary>
 /// ワーカー（短期ゴールの実行）の MAF 実装。インスタンスは枠組みごとに
-/// 作られ、生成時に GoalFramework 実体とセッション保存ファイルのパスが固定される
-/// （Issue #53 続き）。共有基盤（クライアント、イベント、ナレッジ配布）は
-/// MafAgentRuntime を全インスタンスで共有する。
+/// 作られ、生成時に GoalFramework 実体が固定される（Issue #53 続き）。
+/// 継続セッションの管理（保存・復元・作り直し・破棄）は所有者である
+/// 組み立て側（レジストリ）が作った WorkerSession が担い、ここへ注入
+/// される。Runner は実行のたびにセッションのリースを借りて「用意して」
+/// と頼み、プロンプト組み立て・実行・結果解釈だけを行う。
+/// 共有基盤（クライアント、計測、ナレッジ配布）は MafAgentRuntime を
+/// 全インスタンスで共有する。
 /// </summary>
 internal sealed class WorkerRunner : IWorkerRunner
 {
     private readonly MafAgentRuntime _runtime;
     private readonly GoalFramework _framework;
-    private readonly string _sessionFilePath;
+    private readonly WorkerSession _session;
+    private readonly WorkerAgentFactory _agentFactory;
 
     public string FrameworkId => _framework.Id;
 
-    internal WorkerRunner(MafAgentRuntime runtime, GoalFramework framework)
+    internal WorkerRunner(
+        MafAgentRuntime runtime, GoalFramework framework,
+        WorkerSession session, WorkerAgentFactory agentFactory)
     {
         _runtime = runtime;
         _framework = framework;
-        _sessionFilePath = runtime.Settings.WorkerSessionFilePathFor(framework.Id);
-    }
-
-    // ワーカーの継続セッション（Issue #29）。この枠組み＋長期ゴールの版に
-    // 紐づけ、短期ゴールをまたいで文脈を維持する（同じゴールの再試行も、
-    // 次のゴールも同じセッションで続ける）。保存ファイルは枠組みごとに
-    // 分かれているため、別枠組みの文脈は混ざらない。作り直すのは長期
-    // ゴールの版上げ・枠組みアーカイブ・実行中止（メモリのみ無効化）のとき。
-    // エージェント（指示＋ツール）はスキル構成ごとに作り、スキルが変わる場合は
-    // 履歴を保持したまま作り直す。StepRecorder は試行ごとにリセットして使う
-    // （ツールはレコーダへの参照を保持するため、エージェント再作成でも同じ
-    // レコーダを渡す）。
-    private readonly SemaphoreSlim _workerLock = new(1, 1);
-    private AIAgent? _workerAgent;
-    private AgentSession? _workerSession;
-    private int _workerGoalVersion;
-    // セッション内で最後に実行した短期ゴールの Id（同一ゴールの再試行か、
-    // 次のゴールへの移行かをプロンプトの形で区別するために保持する）
-    private string? _workerGoalId;
-    // 現在のエージェント構成のスキル名（スキル変更の検知用）
-    private string? _workerSkillName;
-    private StepRecorder? _workerRecorder;
-    private IReadOnlyList<string> _workerToolNotes = Array.Empty<string>();
-
-    /// <summary>
-    /// ワーカーの継続セッションに対応する配布キー（枠組み＋長期ゴールの版）。
-    /// 文脈は短期ゴールをまたいで維持されるため、ゴール単位では分けない
-    /// （変更の無いナレッジをゴールごとに全文配り直さない。Issue #29）。
-    /// </summary>
-    private string WorkerKnowledgeKey() =>
-        $"worker:{FrameworkId}:{_framework.Goal.Version}";
-
-    /// <summary>この枠組みの配布済み指紋だけを破棄する接頭辞。</summary>
-    private string KnowledgeKeyPrefix => $"worker:{FrameworkId}:";
-
-    private SkillMetadata? FindSkill(string? skillName)
-    {
-        if (string.IsNullOrWhiteSpace(skillName))
-        {
-            return null;
-        }
-        return SkillLoader.Scan(_runtime.Settings.ResolvedSkillsRoot)
-            .FirstOrDefault(s => s.Name.Equals(skillName, StringComparison.OrdinalIgnoreCase));
+        _session = session;
+        _agentFactory = agentFactory;
     }
 
     /// <summary>
@@ -88,35 +51,20 @@ internal sealed class WorkerRunner : IWorkerRunner
         CancellationToken cancellationToken)
     {
         using var timingScope = TimingScope.Begin("ワーカー", "実行");
-        await _workerLock.WaitAsync(cancellationToken);
+        using var lease = await _session.AcquireAsync(cancellationToken);
         try
         {
-            return await ExecuteWithWorkerSessionAsync(
-                goal, feasibilityDirective, cancellationToken);
+            return await ExecuteWithSessionAsync(
+                lease, goal, feasibilityDirective, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            InvalidateWorkerSession();
+            lease.Invalidate();
             _runtime.Observer.OnDiagnosticLog(
                 $"ワーカーの継続セッションでエラーのため、この回は単発セッションで実行します: {ex.Message}");
             return await ExecuteOneShotAsync(
                 goal, feasibilityDirective, cancellationToken);
         }
-        finally
-        {
-            _workerLock.Release();
-        }
-    }
-
-    /// <summary>ワーカーセッションの用意結果（プロンプトの形の区別用）。</summary>
-    private enum WorkerSessionKind
-    {
-        /// <summary>新規セッション（初回ターンのフルプロンプト）。</summary>
-        New,
-        /// <summary>同じ短期ゴールの継続（やり直し・申告への判断後）。</summary>
-        SameGoal,
-        /// <summary>前ゴールまでの文脈を引き継いだ次の短期ゴール（Issue #29）。</summary>
-        NextGoal,
     }
 
     /// <summary>
@@ -127,29 +75,30 @@ internal sealed class WorkerRunner : IWorkerRunner
     /// 種別は execute（初回）／execute-continue（同一ゴール継続）／
     /// execute-next-goal（次ゴール）とし、単発セッションと区別できるようにする。
     /// </summary>
-    private async Task<ExecutionResult> ExecuteWithWorkerSessionAsync(
+    private async Task<ExecutionResult> ExecuteWithSessionAsync(
+        WorkerSession.Lease lease,
         ShortTermGoal goal, string? feasibilityDirective,
         CancellationToken cancellationToken)
     {
-        var kind = await EnsureWorkerSessionAsync(goal, cancellationToken);
-        var recorder = _workerRecorder!;
+        var kind = await lease.EnsureAsync(goal, cancellationToken);
+        var recorder = lease.Recorder;
         recorder.BeginNewAttempt();
         var knowledgeSection = _runtime.KnowledgeSectionFor(
-            KnowledgeRole.Worker, WorkerKnowledgeKey());
+            KnowledgeRole.Worker, _session.KnowledgeKey);
         var prompt = kind switch
         {
             WorkerSessionKind.New => BuildWorkerFullPrompt(
-                goal, _workerToolNotes, knowledgeSection, feasibilityDirective),
+                goal, lease.ToolNotes, knowledgeSection, feasibilityDirective),
             WorkerSessionKind.SameGoal => BuildWorkerContinuationPrompt(
                 goal, knowledgeSection, feasibilityDirective),
             _ => BuildWorkerNextGoalPrompt(
-                goal, _workerToolNotes, knowledgeSection, feasibilityDirective),
+                goal, lease.ToolNotes, knowledgeSection, feasibilityDirective),
         };
         ObservedAgentRun run;
         try
         {
             run = await _runtime.Executor.RunObservedAsync(
-                _workerAgent!, _workerSession!, prompt,
+                lease.Agent, lease.Session, prompt,
                 kind switch
                 {
                     WorkerSessionKind.New => "execute",
@@ -160,17 +109,16 @@ internal sealed class WorkerRunner : IWorkerRunner
                 WorkerPrompts.WorkerCompactionMarker, CompactionRole.Worker,
                 includeScopeTotal: true, cancellationToken,
                 // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
-                onCompactionDetected: _ =>
-                    _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix));
+                onCompactionDetected: _ => _session.ForgetKnowledgeDistribution());
         }
         catch (OperationCanceledException)
         {
             // 中断されたターンは履歴が中途半端になりうるため、メモリ上のセッションを
             // 破棄して、次回は最後に保存できた状態から復元し直す（ファイルは残す）
-            InvalidateWorkerSession();
+            lease.Invalidate();
             throw;
         }
-        await SaveWorkerSessionAsync(cancellationToken);
+        await lease.SaveAsync(cancellationToken);
         var steps = recorder.Steps.ToList();
         if (run.CompactionDetected)
         {
@@ -182,314 +130,6 @@ internal sealed class WorkerRunner : IWorkerRunner
             AgentResponseText.ExtractFinalText(run.Response), run.Usage, steps);
     }
 
-    /// <summary>
-    /// この枠組みのワーカーセッションを用意し、その種別
-    /// （新規／同一ゴール継続／次ゴール）を返す（Issue #29）。メモリ上に
-    /// セッションがあればそれを使い、無ければエージェントを作って保存
-    /// ファイルから復元し、復元できない場合は新規セッションを作る。
-    /// スキル（ツール構成）が前回と変わる場合は、履歴を保持したままエージェント
-    /// （指示＋ツール）だけを作り直す。
-    /// </summary>
-    private async Task<WorkerSessionKind> EnsureWorkerSessionAsync(
-        ShortTermGoal goal, CancellationToken cancellationToken)
-    {
-        if (_workerSession is not null && _workerAgent is not null)
-        {
-            // 再開・版上げ（Issue #35）でも同じ枠組みの文脈を引き継ぐ。
-            // 版が変わった場合は指示を更新するため履歴保持で作り直す
-            var versionChanged = _workerGoalVersion != _framework.Goal.Version;
-            _workerGoalVersion = _framework.Goal.Version;
-            var kind = _workerGoalId == goal.Id && !versionChanged
-                ? WorkerSessionKind.SameGoal
-                : WorkerSessionKind.NextGoal;
-            if ((versionChanged
-                 || !string.Equals(_workerSkillName, goal.SkillName, StringComparison.Ordinal))
-                && !await RebuildWorkerAgentKeepingHistoryAsync(goal, cancellationToken))
-            {
-                // 履歴の引き継ぎに失敗した場合は新規セッションで続行する
-                kind = WorkerSessionKind.New;
-            }
-            _workerGoalId = goal.Id;
-            return kind;
-        }
-        // 初回／無効化後: エージェントを作り、保存ファイルから復元を試みる
-        // （枠組み単位のファイルのため、この枠組みの保存分から再開し、
-        // 別枠組みの文脈は混ざらない）
-        var recorder = new StepRecorder();
-        // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
-        recorder.StepRecorded = _runtime.Observer.OnStepRecorded;
-        var (agent, toolNotes) = await CreateWorkerAgentAsync(goal, recorder, cancellationToken);
-        _workerAgent = agent;
-        _workerRecorder = recorder;
-        _workerToolNotes = toolNotes;
-        _workerGoalVersion = _framework.Goal.Version;
-        _workerSkillName = goal.SkillName;
-        var restored = await TryRestoreWorkerSessionAsync(goal, cancellationToken);
-        if (restored is null)
-        {
-            _workerSession = await agent.CreateSessionAsync(cancellationToken);
-            _workerGoalId = goal.Id;
-            // 新規文脈には共有ナレッジを全文配り直す
-            _runtime.ForgetKnowledgeDistribution(WorkerKnowledgeKey());
-            return WorkerSessionKind.New;
-        }
-        _workerSession = restored.Value.Session;
-        var restoredKind = restored.Value.LastGoalId == goal.Id
-            ? WorkerSessionKind.SameGoal
-            : WorkerSessionKind.NextGoal;
-        _workerGoalId = goal.Id;
-        return restoredKind;
-    }
-
-    /// <summary>
-    /// スキル（ツール構成）の変更に合わせて、履歴を保持したままワーカーの
-    /// エージェント（指示＋ツール）を作り直す（Issue #29）。セッションは
-    /// シリアライズ→新エージェントでデシリアライズして引き継ぐ（再起動時の
-    /// 復元と同じ経路）。失敗した場合は新規セッションに切り替えて false を返す。
-    /// </summary>
-    private async Task<bool> RebuildWorkerAgentKeepingHistoryAsync(
-        ShortTermGoal goal, CancellationToken cancellationToken)
-    {
-        try
-        {
-            var sessionJson = await _workerAgent!.SerializeSessionAsync(
-                _workerSession!, null, cancellationToken);
-            var (agent, toolNotes) = await CreateWorkerAgentAsync(
-                goal, _workerRecorder!, cancellationToken);
-            var session = await agent.DeserializeSessionAsync(
-                sessionJson, null, cancellationToken);
-            _workerAgent = agent;
-            _workerSession = session;
-            _workerToolNotes = toolNotes;
-            _workerSkillName = goal.SkillName;
-            return true;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _runtime.Observer.OnDiagnosticLog(
-                $"スキル変更時にワーカー文脈を引き継げなかったため、新規セッションで続行します: {ex.Message}");
-            var recorder = new StepRecorder();
-            recorder.StepRecorded = _runtime.Observer.OnStepRecorded;
-            var (agent, toolNotes) = await CreateWorkerAgentAsync(
-                goal, recorder, cancellationToken);
-            _workerAgent = agent;
-            _workerRecorder = recorder;
-            _workerToolNotes = toolNotes;
-            _workerSkillName = goal.SkillName;
-            _workerSession = await agent.CreateSessionAsync(cancellationToken);
-            _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix);
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// ワーカー用エージェントを作る。store=false 構成＋CompactionProvider
-    /// （要約圧縮）付き。指示とツールは単発実行（ExecuteOneShotAsync）と共通の
-    /// 組み立て（BuildWorkerAgentPartsAsync）を使う。
-    /// </summary>
-    private async Task<(AIAgent Agent, IReadOnlyList<string> ToolNotes)> CreateWorkerAgentAsync(
-        ShortTermGoal goal, StepRecorder stepRecorder,
-        CancellationToken cancellationToken)
-    {
-        var (instructions, tools, toolNotes) = await BuildWorkerAgentPartsAsync(
-            goal, stepRecorder, cancellationToken);
-        var chatClient = _runtime.CreateStoreDisabledChatClient();
-        var options = new ChatClientAgentOptions
-        {
-            Name = "Executor",
-            ChatOptions = new ChatOptions
-            {
-                Instructions = instructions,
-                Tools = tools,
-                RawRepresentationFactory = MafAgentRuntime.CreateReasoningFactory(
-                    _runtime.Settings.ResolvedReasoningEffortWorker),
-            },
-            ChatHistoryProvider = new InMemoryChatHistoryProvider(),
-            AIContextProviders = new AIContextProvider[]
-            {
-                _runtime.CreateCompactionProvider(chatClient, WorkerPrompts.WorkerSummarizationPrompt),
-            },
-        };
-        return (chatClient.AsAIAgent(options), toolNotes);
-    }
-
-    /// <summary>
-    /// 保存ファイルからワーカーセッションを復元し、セッション内で最後に実行した
-    /// 短期ゴールの Id と一緒に返す。ファイルが無い、紐づけ（枠組み＋長期ゴールの
-    /// 版）が違う、壊れている場合は null を返し、呼び出し側が新規セッションで
-    /// 続行する（落とさない）。
-    /// 旧形式（短期ゴール Id 紐づけ、goalVersion 無し）は、枠組みが一致し、かつ
-    /// 保存された短期ゴールが現在のゴールと一致する場合だけ引き継ぐ（版を確認
-    /// できないため、別ゴールの旧文脈は引き継がない。Issue #29）。
-    /// </summary>
-    private async Task<(AgentSession Session, string? LastGoalId)?> TryRestoreWorkerSessionAsync(
-        ShortTermGoal goal, CancellationToken cancellationToken)
-    {
-        // 枠組み単位のファイルを優先し、無ければ旧形式の単一ファイルを見る
-        // （単一ゴール時代のセッションを、移行先の枠組みへ引き継ぐため）
-        foreach (var path in new[]
-                 {
-                     _sessionFilePath,
-                     _runtime.Settings.WorkerSessionFilePath,
-                 })
-        {
-            try
-            {
-                if (!File.Exists(path))
-                {
-                    continue;
-                }
-                var text = await File.ReadAllTextAsync(path, cancellationToken);
-                var wrapper = JsonNode.Parse(text) as JsonObject;
-                var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
-                var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
-                var frameworkMatches = savedFrameworkId is null
-                                       || savedFrameworkId == FrameworkId;
-                if (!frameworkMatches)
-                {
-                    // 別の枠組みの文脈は引き継がない
-                    continue;
-                }
-                if (wrapper?["goalVersion"] is JsonNode versionNode)
-                {
-                    if (versionNode.GetValue<int>() > _framework.Goal.Version)
-                    {
-                        // 保存分より古い版への巻き戻しは引き継がない。
-                        // 版上げ（再開）では同じ枠組みの文脈を引き継ぐ（Issue #35）
-                        continue;
-                    }
-                }
-                else if (savedGoalId != goal.Id)
-                {
-                    // 旧形式で別ゴールの文脈は、版を確認できないため引き継がない
-                    continue;
-                }
-                if (wrapper?["session"] is not JsonNode sessionNode)
-                {
-                    continue;
-                }
-                var sessionJson = JsonDocument.Parse(sessionNode.ToJsonString()).RootElement;
-                var session = await _workerAgent!.DeserializeSessionAsync(
-                    sessionJson, null, cancellationToken);
-                return (session, savedGoalId);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _runtime.Observer.OnDiagnosticLog(
-                    $"ワーカーセッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
-                return null;
-            }
-        }
-        return null;
-    }
-
-    /// <summary>
-    /// ワーカーセッションをシリアライズしてファイルへ保存する（枠組み＋長期
-    /// ゴールの版への紐づけ付き。goalId は最後に実行した短期ゴールの記録）。
-    /// 保存に失敗しても処理は止めず、診断として通知する
-    /// （文脈はプロセス内では継続する）。
-    /// </summary>
-    private async Task SaveWorkerSessionAsync(CancellationToken cancellationToken)
-    {
-        if (_workerAgent is null || _workerSession is null)
-        {
-            return;
-        }
-        try
-        {
-            var sessionJson = await _workerAgent.SerializeSessionAsync(
-                _workerSession, null, cancellationToken);
-            var path = _sessionFilePath;
-            var wrapper = new JsonObject
-            {
-                ["frameworkId"] = FrameworkId,
-                ["goalVersion"] = _workerGoalVersion,
-                ["goalId"] = _workerGoalId ?? string.Empty,
-                ["skillName"] = _workerSkillName,
-                ["savedAt"] = DateTimeOffset.Now.ToString("o"),
-                ["session"] = JsonFormatting.ToFreshNode(sessionJson),
-            };
-            var dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
-            await File.WriteAllTextAsync(
-                path,
-                wrapper.ToJsonString(JsonFormatting.ReadableOptions), cancellationToken);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _runtime.Observer.OnDiagnosticLog(
-                $"ワーカーセッションの保存に失敗しました（文脈はこのプロセス内でのみ継続します）: {ex.Message}");
-        }
-    }
-
-    /// <summary>
-    /// 継続セッションをメモリ上だけ無効化する。保存ファイルは最後に成功した
-    /// 状態のまま残るため、次回はそこから復元して再開できる。
-    /// </summary>
-    private void InvalidateWorkerSession()
-    {
-        _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix);
-        _workerAgent = null;
-        _workerSession = null;
-        _workerGoalVersion = 0;
-        _workerGoalId = null;
-        _workerSkillName = null;
-        _workerRecorder = null;
-        _workerToolNotes = Array.Empty<string>();
-    }
-
-    /// <summary>
-    /// 実行の中止時に、この枠組みのワーカーセッションをメモリ上だけ無効化する
-    /// （Issue #29）。保存ファイルは消さず、次回は最後に保存できた状態から
-    /// 復元する。
-    /// </summary>
-    public async Task InvalidateSessionAsync(
-        CancellationToken cancellationToken = default)
-    {
-        await _workerLock.WaitAsync(cancellationToken);
-        try
-        {
-            InvalidateWorkerSession();
-        }
-        finally
-        {
-            _workerLock.Release();
-        }
-    }
-
-    /// <summary>
-    /// この枠組みのワーカーセッションを破棄する（メモリと保存ファイルの
-    /// 両方）。文脈は短期ゴールをまたいで維持されるため、ゴール完了や
-    /// 確認応答では呼ばれず、枠組みのアーカイブ時にレジストリ経由で
-    /// 呼ばれる（Issue #29）。実行中ならロックで待ち、終わってから破棄する。
-    /// </summary>
-    public async Task DiscardSessionAsync(
-        CancellationToken cancellationToken = default)
-    {
-        await _workerLock.WaitAsync(cancellationToken);
-        try
-        {
-            var ownedInMemory = _workerSession is not null;
-            InvalidateWorkerSession();
-            WorkerSessionFiles.Delete(
-                _runtime.Settings, FrameworkId, ownedInMemory,
-                _runtime.Observer.OnDiagnosticLog);
-        }
-        finally
-        {
-            _workerLock.Release();
-        }
-    }
-
-    /// <summary>
-    /// ワーカーの初回ターン用フルプロンプト。ゴールの内容・ツールの注意書きを
-    /// すべて含む（継続ターンでは履歴側に残っているため送らない）。
-    /// 完了の判断はワーカーの自己確認で行い、検証者は方向確認だけを行う
-    /// （Issue #30）ため、合否の物差しとしての検証基準は提示しない。
-    /// </summary>
     private string BuildWorkerFullPrompt(
         ShortTermGoal goal, IReadOnlyList<string> toolNotes,
         string knowledgeSection, string? feasibilityDirective = null) =>
@@ -606,6 +246,7 @@ internal sealed class WorkerRunner : IWorkerRunner
             declarations is { Count: > 0 } ? declarations : null);
     }
 
+
     /// <summary>
     /// 従来の単発実行。継続セッションが使えない場合のフォールバックとして残す。
     /// 毎回新しいセッションで、フルプロンプトから実行する。
@@ -617,7 +258,7 @@ internal sealed class WorkerRunner : IWorkerRunner
         var stepRecorder = new StepRecorder();
         // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
         stepRecorder.StepRecorded = _runtime.Observer.OnStepRecorded;
-        var (instructions, tools, toolNotes) = await BuildWorkerAgentPartsAsync(
+        var (instructions, tools, toolNotes) = await _agentFactory.BuildPartsAsync(
             goal, stepRecorder, cancellationToken);
         var prompt = BuildWorkerFullPrompt(goal, toolNotes,
             _runtime.KnowledgeSectionFor(KnowledgeRole.Worker, MafAgentRuntime.OneShotKnowledgeKey()),
@@ -626,105 +267,6 @@ internal sealed class WorkerRunner : IWorkerRunner
             "execute", "Executor", instructions, prompt, cancellationToken,
             _runtime.Settings.ResolvedReasoningEffortWorker, tools);
         return ParseExecutionResult(text, usage, stepRecorder.Steps);
-    }
-
-    /// <summary>
-    /// ワーカーの指示とツール一式を組み立てる（単発実行と継続セッションで共通）。
-    /// 構成はゴールから決定的に決まる（スキル名はゴールに付き、ツール台帳は
-    /// 起動時に確定）ため、継続セッションではゴールごとに1回だけ組み立てる。
-    /// </summary>
-    private async Task<(string Instructions, IList<AITool>? Tools, IReadOnlyList<string> ToolNotes)>
-        BuildWorkerAgentPartsAsync(
-            ShortTermGoal goal, StepRecorder stepRecorder,
-            CancellationToken cancellationToken)
-    {
-        var workRoot = _runtime.Settings.ResolvedWorkRoot;
-        var instructions = WorkerPrompts.ExecuteInstructions;
-        IList<AITool>? tools = null;
-        var toolNotes = new List<string>();
-
-        // ファイル基本ツールは常備装備として、スキル有無にかかわらず常に渡す。
-        // CLI ツールはスキルが宣言したものだけを渡す（検証NGは渡さず注意書きを残す）。
-        // ツール呼び出しは StepRecorder でトレースし、実行結果に載せて試行記録へ残す。
-        var skill = FindSkill(goal.SkillName);
-        var fileTools = FrameworkWorkspace.CreateScopedFileTools(
-            _runtime.Settings.ResolvedWorkFolders, workRoot,
-            _runtime.Settings.ResolvedFrameworksRoot, _framework);
-        var includedCliToolIds = new List<string>();
-        var built = ExecuteToolBuilder.Build(
-            skill?.Tools ?? Array.Empty<string>(), fileTools, _runtime.ToolSetup, toolNotes,
-            includedCliToolIds, stepRecorder);
-        // 共有ナレッジの書き込みツールは常備装備として渡す（気付いた環境の事実や
-        // 一般化できる教訓を残すため。ステップトレースにも記録される）
-        var toolList = built.ToList();
-        toolList.AddRange(KnowledgeToolBuilder.Build(
-            _runtime.Knowledge, KnowledgeRole.Worker, stepRecorder));
-        // 枠組みメモの追記ツールも常備装備として渡す（記録目的の作業ログ・
-        // 中間メモをファイル量産せず枠組みの状態へ残すため。Issue #44）
-        toolList.AddRange(FrameworkNoteToolBuilder.Build(
-            _framework, "ワーカー", stepRecorder));
-        tools = toolList;
-        if (tools is not null)
-        {
-            var hasCliTools = toolList.OfType<AIFunction>()
-                .Any(f => f.Name.StartsWith("tool_", StringComparison.Ordinal));
-            instructions += hasCliTools
-                ? """
-
-                    このセッションでは提供されたツール（ファイル操作／登録済みCLIツール）を使って実際に作業してください。
-                    ファイルツールの相対パスは主フォルダ基準で、専用の作業フォルダと対象フォルダは
-                    絶対パスで指定します（読み取りのみのフォルダへは書き込めません）。CLIツールは主フォルダを
-                    作業ディレクトリとして実行されるため、CLIへ渡す相対パスも主フォルダ基準で指定してください。
-                    抽出結果などの中間成果物は専用の作業フォルダへ
-                    ファイルに書き出し、文脈には要約と参照だけを残してください。成果物ファイルは目的で
-                    「要る」のときだけ専用の作業フォルダへ書き出し、不要なときは結果を summary に含めてください。
-                    作業が終わったら、最後に結果を所定のJSON形式で返してください。
-                    """
-                : """
-
-                    このセッションでは提供されたファイル操作ツールを使って実際に作業してください。
-                    ファイルツールの相対パスは主フォルダ基準で、専用の作業フォルダと対象フォルダは
-                    絶対パスで指定します（読み取りのみのフォルダへは書き込めません）。成果物ファイルは目的で
-                    「要る」のときだけ専用の作業フォルダへ書き出し、不要なときは結果を summary に含めてください。
-                    文脈には要約と参照だけを残してください。作業が終わったら、最後に結果を所定のJSON形式で返してください。
-                    """;
-        }
-
-        // スキルが指定されていれば、そのスキル本文（手順）を指示に含める（段階的開示の2段目）。
-        if (skill is not null)
-        {
-            var body = await SkillLoader.LoadBodyOnlyAsync(skill, cancellationToken);
-            TimingScope.AddInstructionPart("スキル本文", body.Length);
-            instructions += $"""
-
-                ## 適用スキル: {skill.Name}
-                以下のスキル手順に従って作業してください。
-                {body}
-                """;
-        }
-        else if (!string.IsNullOrWhiteSpace(goal.SkillName))
-        {
-            toolNotes.Add($"指定スキル '{goal.SkillName}' が見つかりませんでした。ファイルツールのみで実行します。");
-        }
-
-        // ツール基準スキル: 実際に渡されたCLIツールについてだけ、そのツールの
-        // 使い方（ツールスキル本文）を指示へ追加する（許可外・未配置の分は載らない）。
-        foreach (var toolId in includedCliToolIds)
-        {
-            var toolSkillBody = await ToolSkillLoader.LoadBodyOnlyAsync(
-                _runtime.Settings.ResolvedSkillsRoot, toolId, cancellationToken);
-            if (toolSkillBody is not null)
-            {
-                TimingScope.AddInstructionPart("ツールスキル本文", toolSkillBody.Length);
-                instructions += $"""
-
-                    ## ツールスキル: {toolId}
-                    {toolSkillBody}
-                    """;
-            }
-        }
-
-        return (instructions, tools, toolNotes);
     }
 
     private sealed class ExecutionDto

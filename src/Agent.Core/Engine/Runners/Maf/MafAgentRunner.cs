@@ -1,6 +1,7 @@
 using System.ClientModel.Primitives;
 using Agent.Core.Engine.Cycle;
 using Agent.Core.Engine.FrontDesk;
+using Agent.Core.Engine.Runners.Maf.Sessions;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 using Agent.Core.Settings;
@@ -20,9 +21,12 @@ namespace Agent.Core.Engine.Runners.Maf;
 ///   計測の段取りは AgentCallExecutor、途中経過の通知先は組み立て側から
 ///   注入される IAgentCallObserver（既定は RunnerEventHub）が担う
 /// - PlannerRunner / WorkerRunner: 枠組みごとのインスタンス。
-///   レジストリ（FrameworkRunnerRegistry）が生成・保持し、アーカイブ時に
-///   外してワーカーセッションを破棄する
-/// - FrontDeskRunner: 窓口会話と報告配達文生成（入口・相手ごとの継続セッション）
+///   継続セッションの管理（PlannerSession / WorkerSession）は Runner では
+///   なく組み立て側（レジストリ）が所有し、セッションと Runner の組を
+///   生成して Runner へ注入する。アーカイブ時の破棄・中止時の無効化は
+///   レジストリ経由でセッション側へ届く
+/// - FrontDeskRunner: 窓口会話と報告配達文生成。会話ごとの継続セッションは
+///   FrontDeskSessions が所有し、ここ（組み立て側）で作って注入する
 /// - VerifierRunner: 方向確認（独立セッション、ツールなし）
 /// - CuratorRunner: ナレッジ整理（手動トリガー）
 /// 指示文は Runners/Prompts 配下に役割ごとに置く。
@@ -30,7 +34,9 @@ namespace Agent.Core.Engine.Runners.Maf;
 public sealed class MafAgentRunner : IAgentRunner
 {
     private readonly MafAgentRuntime _runtime;
-    private readonly FrameworkRunnerRegistry<PlannerRunner, WorkerRunner> _frameworkRunners;
+    private readonly FrameworkRunnerRegistry<
+        PlannerRunner, PlannerSession, WorkerRunner, WorkerSession> _frameworkRunners;
+    private readonly FrontDeskSessions _frontSessions;
     private readonly FrontDeskRunner _frontDesk;
     private readonly VerifierRunner _verifier;
     private readonly CuratorRunner _curator;
@@ -41,9 +47,19 @@ public sealed class MafAgentRunner : IAgentRunner
         KnowledgeStore? knowledgeStore = null)
     {
         _runtime = new MafAgentRuntime(settings, observer, transport, toolSetup, knowledgeStore);
-        _frameworkRunners = new FrameworkRunnerRegistry<PlannerRunner, WorkerRunner>(
-            framework => new PlannerRunner(_runtime, framework),
-            framework => new WorkerRunner(_runtime, framework),
+        _frameworkRunners = new FrameworkRunnerRegistry<
+            PlannerRunner, PlannerSession, WorkerRunner, WorkerSession>(
+            framework =>
+            {
+                var session = new PlannerSession(_runtime, framework);
+                return (new PlannerRunner(_runtime, framework, session), session);
+            },
+            framework =>
+            {
+                var agentFactory = new WorkerAgentFactory(_runtime, framework);
+                var session = new WorkerSession(_runtime, framework, agentFactory);
+                return (new WorkerRunner(_runtime, framework, session, agentFactory), session);
+            },
             // インスタンスが無い枠組みのアーカイブでは、ランナーを作らず
             // ワーカーセッションの保存ファイルだけを消す
             (frameworkId, _) =>
@@ -53,7 +69,8 @@ public sealed class MafAgentRunner : IAgentRunner
                     _runtime.Observer.OnDiagnosticLog);
                 return Task.CompletedTask;
             });
-        _frontDesk = new FrontDeskRunner(_runtime);
+        _frontSessions = new FrontDeskSessions(_runtime);
+        _frontDesk = new FrontDeskRunner(_runtime, _frontSessions);
         _verifier = new VerifierRunner(_runtime);
         _curator = new CuratorRunner(_runtime);
     }
@@ -65,8 +82,9 @@ public sealed class MafAgentRunner : IAgentRunner
     public IWorkerRunner WorkerFor(GoalFramework framework) =>
         _frameworkRunners.WorkerFor(framework);
 
-    public bool TryGetWorker(string frameworkId, out IWorkerRunner? worker) =>
-        _frameworkRunners.TryGetWorker(frameworkId, out worker);
+    public Task<bool> InvalidateWorkerSessionAsync(
+        string frameworkId, CancellationToken cancellationToken = default) =>
+        _frameworkRunners.InvalidateWorkerSessionAsync(frameworkId, cancellationToken);
 
     public Task DiscardFrameworkAsync(
         GoalFramework framework, CancellationToken cancellationToken = default) =>
@@ -78,8 +96,8 @@ public sealed class MafAgentRunner : IAgentRunner
     /// </summary>
     public IFrontDeskActions? FrontDeskActions
     {
-        get => _frontDesk.FrontDeskActions;
-        set => _frontDesk.FrontDeskActions = value;
+        get => _frontSessions.FrontDeskActions;
+        set => _frontSessions.FrontDeskActions = value;
     }
 
     // 検証者

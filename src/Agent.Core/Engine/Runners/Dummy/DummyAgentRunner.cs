@@ -39,12 +39,16 @@ namespace Agent.Core.Engine.Runners.Dummy;
 /// </summary>
 /// 役割ごとにクラスを分け（Issue #53）、このクラスは組み立てと委譲だけを担う。
 /// 共有基盤は DummyAgentRuntime、役割別実装は DummyPlannerRunner /
-/// DummyWorkerRunner（枠組みごとのインスタンス、レジストリが生成・保持）/
+/// DummyWorkerRunner（枠組みごとのインスタンス。文脈管理は
+/// DummyPlannerSession / DummyWorkerSession が担い、レジストリが
+/// セッションと Runner の組を生成・保持して注入する）/
 /// DummyFrontDeskRunner / DummyVerifierRunner / DummyCuratorRunner。
 public sealed class DummyAgentRunner : IAgentRunner
 {
     private readonly DummyAgentRuntime _runtime;
-    private readonly FrameworkRunnerRegistry<DummyPlannerRunner, DummyWorkerRunner> _frameworkRunners;
+    private readonly FrameworkRunnerRegistry<
+        DummyPlannerRunner, DummyPlannerSession,
+        DummyWorkerRunner, DummyWorkerSession> _frameworkRunners;
     private readonly DummyFrontDeskRunner _frontDesk;
     private readonly DummyVerifierRunner _verifier;
     private readonly DummyCuratorRunner _curator;
@@ -55,9 +59,19 @@ public sealed class DummyAgentRunner : IAgentRunner
         _runtime = new DummyAgentRuntime(knowledgeStore, observer);
         // ダミーはセッション保存ファイルを持たないため、アーカイブ時の
         // ファイル削除コールバックは不要（インスタンスを外すだけ）
-        _frameworkRunners = new FrameworkRunnerRegistry<DummyPlannerRunner, DummyWorkerRunner>(
-            framework => new DummyPlannerRunner(_runtime, framework),
-            framework => new DummyWorkerRunner(_runtime, framework));
+        _frameworkRunners = new FrameworkRunnerRegistry<
+            DummyPlannerRunner, DummyPlannerSession,
+            DummyWorkerRunner, DummyWorkerSession>(
+            framework =>
+            {
+                var session = new DummyPlannerSession(framework);
+                return (new DummyPlannerRunner(_runtime, framework, session), session);
+            },
+            framework =>
+            {
+                var session = new DummyWorkerSession(framework);
+                return (new DummyWorkerRunner(_runtime, framework, session), session);
+            });
         _frontDesk = new DummyFrontDeskRunner(_runtime);
         _verifier = new DummyVerifierRunner(_runtime);
         _curator = new DummyCuratorRunner(_runtime);
@@ -70,8 +84,9 @@ public sealed class DummyAgentRunner : IAgentRunner
     public IWorkerRunner WorkerFor(GoalFramework framework) =>
         _frameworkRunners.WorkerFor(framework);
 
-    public bool TryGetWorker(string frameworkId, out IWorkerRunner? worker) =>
-        _frameworkRunners.TryGetWorker(frameworkId, out worker);
+    public Task<bool> InvalidateWorkerSessionAsync(
+        string frameworkId, CancellationToken cancellationToken = default) =>
+        _frameworkRunners.InvalidateWorkerSessionAsync(frameworkId, cancellationToken);
 
     public Task DiscardFrameworkAsync(
         GoalFramework framework, CancellationToken cancellationToken = default) =>

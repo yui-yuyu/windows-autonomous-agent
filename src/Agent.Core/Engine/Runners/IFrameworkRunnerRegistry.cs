@@ -6,9 +6,9 @@ namespace Agent.Core.Engine.Runners;
 /// 枠組みごとのプランナー／ワーカーの生成・保持（Issue #53 続き）。
 /// プランナーとワーカーは枠組みごとにインスタンスを持ち、生成時に
 /// GoalFramework 実体を受け取って保持する（メソッド引数では渡さない）。
-/// 利用側はここから対象枠組みのランナーを
-/// 取得して使い、セッション破棄・無効化はそのインスタンスへ引数なしで
-/// 指示する（どの枠組みかはインスタンス自身が知っている）。
+/// 利用側はここから対象枠組みのランナーを取得して使う。継続セッションの
+/// 管理は Runner ではなくレジストリ（組み立て側）が所有し、破棄・無効化は
+/// レジストリ経由でセッション側へ届く（エンジンへ MAF の型は漏らさない）。
 /// 同じ枠組みに対しては同じインスタンスが返るため、継続セッションの
 /// 文脈は枠組みごとに保たれ、別枠組みの文脈と混ざらない。同じ Id で
 /// 別の実体が渡された場合は、古い実体を保持したインスタンスを作り直す。
@@ -22,10 +22,12 @@ public interface IFrameworkRunnerRegistry
     IWorkerRunner WorkerFor(GoalFramework framework);
 
     /// <summary>
-    /// 既に作られている場合だけ、その枠組みのワーカーを返す（作らない）。
-    /// 中止時のセッション無効化のように、無ければ何もしなくてよい場面で使う。
+    /// その枠組みのワーカーセッションをメモリ上だけ無効化する
+    /// （保存ファイルは消さない。実行の中止時に使う）。セッションがまだ
+    /// 作られていない場合は何もせず false を返す（新規生成はしない）。
     /// </summary>
-    bool TryGetWorker(string frameworkId, out IWorkerRunner? worker);
+    Task<bool> InvalidateWorkerSessionAsync(
+        string frameworkId, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// 枠組みのアーカイブ時に呼ぶ。その枠組みのプランナー／ワーカーを

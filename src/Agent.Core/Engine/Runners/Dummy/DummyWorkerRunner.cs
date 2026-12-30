@@ -7,61 +7,24 @@ namespace Agent.Core.Engine.Runners.Dummy;
 /// <summary>
 /// ワーカーのダミー実装（決定的な再現ルールは DummyAgentRunner 参照）。
 /// 本物と同じく枠組みごとのインスタンスで、生成時に GoalFramework 実体が固定される。
+/// 文脈の継続状態は所有者である組み立て側（レジストリ）が作った
+/// DummyWorkerSession が担い、ここへ注入される（Issue #53 続き）。
 /// </summary>
 internal sealed class DummyWorkerRunner : IWorkerRunner
 {
     private readonly DummyAgentRuntime _runtime;
     private readonly GoalFramework _framework;
+    private readonly DummyWorkerSession _session;
 
     public string FrameworkId => _framework.Id;
 
-    internal DummyWorkerRunner(DummyAgentRuntime runtime, GoalFramework framework)
+    internal DummyWorkerRunner(
+        DummyAgentRuntime runtime, GoalFramework framework,
+        DummyWorkerSession session)
     {
         _runtime = runtime;
         _framework = framework;
-    }
-
-    // ワーカー文脈の継続状態（Issue #29 の配線確認用）
-    private bool _hasWorkerContext;
-    private int _workerContextGoalVersion;
-    private string? _workerContextGoalId;
-
-    /// <summary>
-    /// ワーカー文脈の継続状態を判定して記録し、表示用ラベルを返す（Issue #29）。
-    /// 長期ゴールの版が前回と合えば文脈引き継ぎ、合わなければ新規。
-    /// </summary>
-    private string TrackWorkerContext(ShortTermGoal goal)
-    {
-        var label = _hasWorkerContext
-                    && _workerContextGoalVersion == _framework.Goal.Version
-            ? _workerContextGoalId == goal.Id
-                ? "同一ゴールの文脈継続"
-                : "前ゴールから文脈引き継ぎ"
-            : "新規文脈";
-        _hasWorkerContext = true;
-        _workerContextGoalVersion = _framework.Goal.Version;
-        _workerContextGoalId = goal.Id;
-        return label;
-    }
-
-    private void ResetWorkerContext()
-    {
-        _hasWorkerContext = false;
-        _workerContextGoalVersion = 0;
-        _workerContextGoalId = null;
-    }
-
-    public Task DiscardSessionAsync(CancellationToken cancellationToken = default)
-    {
-        ResetWorkerContext();
-        return Task.CompletedTask;
-    }
-
-    public Task InvalidateSessionAsync(CancellationToken cancellationToken = default)
-    {
-        // 中止時はメモリ上の文脈だけ落とす扱い（ダミーでは次回を新規文脈にする）
-        ResetWorkerContext();
-        return Task.CompletedTask;
+        _session = session;
     }
 
     public Task<ExecutionResult> ExecuteAsync(
@@ -71,7 +34,7 @@ internal sealed class DummyWorkerRunner : IWorkerRunner
         _runtime.Measure("ワーカー", "実行", _framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Worker),
             goal.Title.Length + goal.ExpectedArtifact.Length);
-        var contextLabel = TrackWorkerContext(goal);
+        var contextLabel = _session.TrackContext(goal);
         // ゴールの実現可能性の申告の決定的再現（Issue #27、#30 で再定義）:
         // 実行冒頭に、タイトル／期待成果物へマーカー付きのゴールがあれば作業を
         // 始めず申告だけを返す。却下の指示が付いた再実行では「（申告を退ける）」の

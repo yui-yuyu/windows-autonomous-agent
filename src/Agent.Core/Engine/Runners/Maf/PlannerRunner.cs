@@ -1,206 +1,37 @@
-using System.Text.Json;
-using System.Text.Json.Nodes;
+using Agent.Core.Engine.Runners.Maf.Sessions;
 using Agent.Core.Engine.Runners.Prompts;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 using Agent.Core.Skills;
 using Agent.Core.Tools;
-using Microsoft.Agents.AI;
-using Microsoft.Extensions.AI;
 
 namespace Agent.Core.Engine.Runners.Maf;
 
 /// <summary>
 /// プランナー（ロードマップ生成・短期ゴール提案・評価・報告受領・
 /// 実現可能性判断）の MAF 実装。インスタンスは枠組みごとに作られ、
-/// 生成時に GoalFramework 実体とセッション保存ファイルのパスが固定される
-/// （Issue #53 続き）。共有基盤（クライアント、イベント、ナレッジ配布）は
-/// MafAgentRuntime を全インスタンスで共有する。
+/// 生成時に GoalFramework 実体が固定される（Issue #53 続き）。
+/// 継続セッションの管理（保存・復元・無効化）は所有者である組み立て側
+/// （レジストリ）が作った PlannerSession が担い、ここへ注入される。
+/// Runner は実行のたびにセッションのリースを借りて「用意して」と頼み、
+/// プロンプト組み立て・結果解釈だけを行う。共有基盤（クライアント、
+/// 計測、ナレッジ配布）は MafAgentRuntime を全インスタンスで共有する。
 /// </summary>
 internal sealed class PlannerRunner : IPlannerRunner
 {
     private readonly MafAgentRuntime _runtime;
     private readonly GoalFramework _framework;
-    private readonly string _sessionFilePath;
+    private readonly PlannerSession _session;
 
     public string FrameworkId => _framework.Id;
 
-    internal PlannerRunner(MafAgentRuntime runtime, GoalFramework framework)
+    internal PlannerRunner(
+        MafAgentRuntime runtime, GoalFramework framework, PlannerSession session)
     {
         _runtime = runtime;
         _framework = framework;
-        _sessionFilePath = runtime.Settings.PlannerSessionFilePathFor(framework.Id);
-    }
-
-    // プランナーの継続セッション（Phase A）。エンジンの呼び出しは逐次だが、
-    // 念のためセマフォで直列化する。セッションはこの枠組みのファイルで持ち、
-    // 長期ゴールの版に紐づける。別枠組みの文脈は別インスタンスが持つため
-    // 混ざらない。
-    private readonly SemaphoreSlim _plannerLock = new(1, 1);
-    private AIAgent? _plannerAgent;
-    private AgentSession? _plannerSession;
-    private int _plannerGoalVersion;
-
-    // ===== プランナーの継続セッション（Phase A / Issue #11） =====
-
-    /// <summary>
-    /// プランナー用エージェントを作る。store=false 構成＋読み取り専用ツール
-    /// （file_list / file_read）＋CompactionProvider（要約圧縮）付き。
-    /// 指示は生成・提案・評価・報告受領を1つに統合した PlannerPrompts.PlannerInstructions を使う。
-    /// </summary>
-    private AIAgent CreatePlannerAgent()
-    {
-        var chatClient = _runtime.CreateStoreDisabledChatClient();
-        var options = new ChatClientAgentOptions
-        {
-            Name = "Planner",
-            ChatOptions = new ChatOptions
-            {
-                Instructions = PlannerPrompts.PlannerInstructions,
-                Tools = PlannerToolBuilder.Build(FrameworkWorkspace.CreateScopedFileTools(
-                        _runtime.Settings.ResolvedWorkFolders, _runtime.Settings.ResolvedWorkRoot,
-                        _runtime.Settings.ResolvedFrameworksRoot, _framework))
-                    .Concat(KnowledgeToolBuilder.Build(_runtime.Knowledge, KnowledgeRole.Planner))
-                    .Concat(FrameworkNoteToolBuilder.Build(_framework, "プランナー"))
-                    .ToList(),
-                RawRepresentationFactory = MafAgentRuntime.CreateReasoningFactory(
-                    _runtime.Settings.ResolvedReasoningEffortPlanner),
-            },
-            ChatHistoryProvider = new InMemoryChatHistoryProvider(),
-            AIContextProviders = new AIContextProvider[]
-            {
-                _runtime.CreateCompactionProvider(chatClient, PlannerPrompts.PlannerSummarizationPrompt),
-            },
-        };
-        return chatClient.AsAIAgent(options);
-    }
-
-    /// <summary>
-    /// この枠組みのプランナーセッションを用意する。メモリ上にあればそれを
-    /// 使い、無ければこの枠組みの保存ファイルから復元し、復元できない
-    /// 場合は新規セッションを作る。
-    /// </summary>
-    private async Task<AgentSession> EnsurePlannerSessionAsync(
-        CancellationToken cancellationToken)
-    {
-        var goalVersion = _framework.Goal.Version;
-        if (_plannerSession is not null && _plannerAgent is not null)
-        {
-            // 再開・版上げ（Issue #35）でも同じ枠組みの文脈を引き継ぐ
-            _plannerGoalVersion = goalVersion;
-            return _plannerSession;
-        }
-        // 初回／無効化後は、この枠組みの文脈を用意し直す
-        _plannerAgent = CreatePlannerAgent();
-        _plannerGoalVersion = goalVersion;
-        _plannerSession = await TryRestorePlannerSessionAsync(
-                              _framework.Goal.Id, goalVersion, cancellationToken)
-                          ?? await _plannerAgent.CreateSessionAsync(cancellationToken);
-        return _plannerSession;
-    }
-
-    /// <summary>
-    /// 保存ファイルからプランナーセッションを復元する。ファイルが無い、紐づけが違う、
-    /// 壊れている場合は null を返し、呼び出し側が新規セッションで続行する（落とさない）。
-    /// </summary>
-    private async Task<AgentSession?> TryRestorePlannerSessionAsync(
-        string goalId, int goalVersion, CancellationToken cancellationToken)
-    {
-        // 枠組み単位のファイルを優先し、無ければ旧形式の単一ファイルを見る
-        // （単一ゴール時代のセッションを、移行先の枠組みへ引き継ぐため。
-        // 旧ファイルは goalId／goalVersion が一致する場合だけ引き継ぐ）
-        foreach (var path in new[]
-                 {
-                     _sessionFilePath,
-                     _runtime.Settings.PlannerSessionFilePath,
-                 })
-        {
-            try
-            {
-                if (!File.Exists(path))
-                {
-                    continue;
-                }
-                var text = await File.ReadAllTextAsync(path, cancellationToken);
-                var wrapper = JsonNode.Parse(text) as JsonObject;
-                var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
-                var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
-                var savedGoalVersion = wrapper?["goalVersion"]?.GetValue<int>() ?? -1;
-                var frameworkMatches = savedFrameworkId is null || savedFrameworkId == FrameworkId;
-                if (!frameworkMatches || savedGoalId != goalId || savedGoalVersion > goalVersion)
-                {
-                    // 別の枠組み／ゴールの文脈は引き継がない
-                    continue;
-                }
-                if (wrapper?["session"] is not JsonNode sessionNode)
-                {
-                    continue;
-                }
-                var sessionJson = JsonDocument.Parse(sessionNode.ToJsonString()).RootElement;
-                return await _plannerAgent!.DeserializeSessionAsync(
-                    sessionJson, null, cancellationToken);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _runtime.Observer.OnDiagnosticLog(
-                    $"プランナーセッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
-                return null;
-            }
-        }
-        return null;
-    }
-
-    /// <summary>
-    /// プランナーセッションをシリアライズしてファイルへ保存する（ゴールへの紐づけ付き）。
-    /// 保存に失敗しても処理は止めず、診断として通知する（文脈はプロセス内では継続する）。
-    /// </summary>
-    private async Task SavePlannerSessionAsync(CancellationToken cancellationToken)
-    {
-        if (_plannerAgent is null || _plannerSession is null)
-        {
-            return;
-        }
-        try
-        {
-            var sessionJson = await _plannerAgent.SerializeSessionAsync(
-                _plannerSession, null, cancellationToken);
-            var path = _sessionFilePath;
-            var wrapper = new JsonObject
-            {
-                ["frameworkId"] = FrameworkId,
-                // 枠組み Id と長期ゴール Id は同じ値（移行時の紐づけ互換のため両方残す）
-                ["goalId"] = FrameworkId,
-                ["goalVersion"] = _plannerGoalVersion,
-                ["savedAt"] = DateTimeOffset.Now.ToString("o"),
-                ["session"] = JsonFormatting.ToFreshNode(sessionJson),
-            };
-            var dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
-            await File.WriteAllTextAsync(
-                path,
-                wrapper.ToJsonString(JsonFormatting.ReadableOptions), cancellationToken);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _runtime.Observer.OnDiagnosticLog(
-                $"プランナーセッションの保存に失敗しました（文脈はこのプロセス内でのみ継続します）: {ex.Message}");
-        }
-    }
-
-    /// <summary>
-    /// 継続セッションを無効化する。保存ファイルは最後に成功した状態のまま残るため、
-    /// 次回はそこから復元して再開できる。
-    /// </summary>
-    private void InvalidatePlannerSession()
-    {
-        _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix);
-        _plannerAgent = null;
-        _plannerSession = null;
-        _plannerGoalVersion = 0;
+        _session = session;
     }
 
     /// <summary>
@@ -211,35 +42,19 @@ internal sealed class PlannerRunner : IPlannerRunner
     private async Task<(string Text, TokenUsage Usage)> RunPlannerAsync(
         string operationKind, string prompt, CancellationToken cancellationToken)
     {
-        await _plannerLock.WaitAsync(cancellationToken);
-        try
-        {
-            var session = await EnsurePlannerSessionAsync(cancellationToken);
-            var run = await _runtime.Executor.RunObservedAsync(
-                _plannerAgent!, session, prompt,
-                $"planner-{operationKind}", "Planner",
-                PlannerPrompts.PlannerCompactionMarker, CompactionRole.Planner,
-                includeScopeTotal: true, cancellationToken,
-                // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
-                onCompactionDetected: _ =>
-                    _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix));
-            await SavePlannerSessionAsync(cancellationToken);
-            return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
-        }
-        finally
-        {
-            _plannerLock.Release();
-        }
+        using var lease = await _session.AcquireAsync(cancellationToken);
+        var session = await lease.EnsureAsync(cancellationToken);
+        var run = await _runtime.Executor.RunObservedAsync(
+            lease.Agent, session, prompt,
+            $"planner-{operationKind}", "Planner",
+            PlannerPrompts.PlannerCompactionMarker, CompactionRole.Planner,
+            includeScopeTotal: true, cancellationToken,
+            // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
+            onCompactionDetected: _ => _session.ForgetKnowledgeDistribution());
+        await lease.SaveAsync(cancellationToken);
+        return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
     }
 
-    /// <summary>プランナーの継続セッションに対応する配布キー（枠組み＋ゴールの版）。</summary>
-    private string PlannerKnowledgeKey() =>
-        $"planner:{FrameworkId}:{_framework.Goal.Version}";
-
-    /// <summary>この枠組みの配布済み指紋だけを破棄する接頭辞。</summary>
-    private string KnowledgeKeyPrefix => $"planner:{FrameworkId}:";
-
-    /// <summary>スキル名からスキルを引く。見つからなければ null（メタデータのみ読む）。</summary>
     /// <summary>
     /// ワーカーに実際に渡る道具の一覧を、プランナー向けのテキストに組み立てる
     /// （Issue #27）。ファイル基本ツールは常時、CLIツールはスキルが宣言したものだけが
@@ -320,7 +135,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             (text, usage) = await RunPlannerAsync(
                 "roadmap",
                 "【依頼種別: ロードマップ生成】\n" + MafAgentRuntime.WithKnowledge(body,
-                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey())),
+                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, _session.KnowledgeKey)),
                 cancellationToken);
             dto = MafJson.Parse<RoadmapDto>(text);
             if (dto is null)
@@ -330,7 +145,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            InvalidatePlannerSession();
+            _session.Invalidate();
             _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、ロードマップ生成は単発セッションで実行します: {ex.Message}");
             dto = null;
             text = string.Empty;
@@ -407,7 +222,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             (text, usage) = await RunPlannerAsync(
                 "roadmap-eval",
                 "【依頼種別: ロードマップ評価】\n" + MafAgentRuntime.WithKnowledge(body,
-                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey())),
+                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, _session.KnowledgeKey)),
                 cancellationToken);
             dto = MafJson.Parse<RoadmapEvaluationDto>(text);
             if (dto is null)
@@ -417,7 +232,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            InvalidatePlannerSession();
+            _session.Invalidate();
             _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、ロードマップ評価は単発セッションで実行します: {ex.Message}");
             dto = null;
             text = string.Empty;
@@ -511,7 +326,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             var (plannerText, plannerUsage) = await RunPlannerAsync(
                 "propose",
                 "【依頼種別: 短期ゴール提案】\n" + MafAgentRuntime.WithKnowledge(body,
-                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey())),
+                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, _session.KnowledgeKey)),
                 cancellationToken);
             if (TryParseProposals(plannerText, plannerUsage) is { } parsed)
             {
@@ -521,7 +336,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            InvalidatePlannerSession();
+            _session.Invalidate();
             _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、短期ゴール提案は単発セッションで実行します: {ex.Message}");
         }
         var (text, usage) = await _runtime.RunOnceAsync(
@@ -618,7 +433,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            InvalidatePlannerSession();
+            _session.Invalidate();
             _runtime.Observer.OnDiagnosticLog(
                 $"サイクル結果のプランナーへの報告に失敗したため、この回の文脈蓄積はスキップします: {ex.Message}");
             return TokenUsage.Zero;
@@ -647,7 +462,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            InvalidatePlannerSession();
+            _session.Invalidate();
             _runtime.Observer.OnDiagnosticLog(
                 $"上司指示のプランナーへの投入に失敗したため、この回の文脈蓄積はスキップします: {ex.Message}");
             return TokenUsage.Zero;
@@ -691,7 +506,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             var (plannerText, plannerUsage) = await RunPlannerAsync(
                 "feasibility",
                 "【依頼種別: ゴールの実現可能性判断】\n" + MafAgentRuntime.WithKnowledge(body,
-                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, PlannerKnowledgeKey())),
+                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, _session.KnowledgeKey)),
                 cancellationToken);
             if (TryParseFeasibilityJudgment(plannerText, plannerUsage) is { } parsed)
             {
@@ -701,7 +516,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            InvalidatePlannerSession();
+            _session.Invalidate();
             _runtime.Observer.OnDiagnosticLog(
                 $"プランナーの継続セッションでエラーのため、実現可能性の判断は単発セッションで実行します: {ex.Message}");
         }

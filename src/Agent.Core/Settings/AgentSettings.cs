@@ -430,10 +430,11 @@ public sealed class AgentSettings
         "WindowsAutonomousAgent", "sessions", "front-session.json");
 
     /// <summary>
-    /// ワーカー（実行担当）の継続セッション（シリアライズ済み JSON）の保存先。
-    /// 既定は %AppData%/WindowsAutonomousAgent/sessions/worker-session.json。
-    /// ワーカーのセッションは短期ゴール単位で持ち、同じゴールの再試行では
-    /// 読み直しを避けるために引き継ぐ。ゴールが終了したら破棄する。
+    /// ワーカー（実行担当）の継続セッション（シリアライズ済み JSON）の
+    /// 旧形式の保存先。既定は
+    /// %AppData%/WindowsAutonomousAgent/sessions/worker-session.json。
+    /// 現在は枠組み単位のファイル（WorkerSessionFilePathFor）が正で、
+    /// こちらは移行時の読み込み元として残す。
     /// </summary>
     public string WorkerSessionFilePath { get; set; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -460,8 +461,8 @@ public sealed class AgentSettings
             $"planner-{SanitizeFileNamePart(frameworkId)}.json");
 
     /// <summary>
-    /// 枠組み単位のワーカーセッションの保存先。ワーカーの継続セッションは
-    /// 枠組み＋短期ゴール単位で持ち、ファイルは枠組みごとに分ける。
+    /// 枠組み単位のワーカーセッションの保存先。ワーカーは枠組みごとの
+    /// インスタンスで、継続セッションのファイルも枠組みごとに分ける。
     /// 旧形式の単一ファイル（WorkerSessionFilePath）は移行時の読み込み元として残す。
     /// </summary>
     public string WorkerSessionFilePathFor(string frameworkId) =>

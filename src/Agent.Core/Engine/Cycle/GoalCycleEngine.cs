@@ -64,8 +64,9 @@ public enum EngineRunState
 /// </summary>
 public sealed class GoalCycleEngine
 {
-    private readonly IPlannerRunner _planner;
-    private readonly IWorkerRunner _worker;
+    // プランナー／ワーカーは枠組みごとのインスタンスのため、レジストリから
+    // 対象枠組みのものを都度取得する（同じ枠組みでは同じ実体が返る）
+    private readonly IFrameworkRunnerRegistry _frameworkRunners;
     private readonly IVerifierRunner _verifier;
     private readonly ICuratorRunner _curator;
     private readonly IRunnerEvents _runnerEvents;
@@ -119,14 +120,14 @@ public sealed class GoalCycleEngine
     private string? _loopError;
 
     public GoalCycleEngine(
-        IPlannerRunner planner, IWorkerRunner worker, IVerifierRunner verifier,
+        IFrameworkRunnerRegistry frameworkRunners, IVerifierRunner verifier,
         ICuratorRunner curator, IRunnerEvents runnerEvents,
         AgentState state, int maxFeasibilityRounds = 2,
         Func<DateTimeOffset>? clock = null, int stagnationCycleLimit = 5,
         string? frameworksRoot = null)
     {
-        _planner = planner ?? throw new ArgumentNullException(nameof(planner));
-        _worker = worker ?? throw new ArgumentNullException(nameof(worker));
+        _frameworkRunners = frameworkRunners
+            ?? throw new ArgumentNullException(nameof(frameworkRunners));
         _verifier = verifier ?? throw new ArgumentNullException(nameof(verifier));
         _curator = curator ?? throw new ArgumentNullException(nameof(curator));
         _runnerEvents = runnerEvents ?? throw new ArgumentNullException(nameof(runnerEvents));
@@ -291,6 +292,12 @@ public sealed class GoalCycleEngine
     private GoalFramework Fw => _cycleFramework ?? _state.ActiveFramework
         ?? throw new InvalidOperationException(
             "アクティブな枠組み（長期ゴール）がありません。先にゴールを登録してください。");
+
+    /// <summary>現在の作業対象枠組みのプランナー（枠組みごとのインスタンス）。</summary>
+    private IPlannerRunner Planner => _frameworkRunners.PlannerFor(Fw);
+
+    /// <summary>現在の作業対象枠組みのワーカー（枠組みごとのインスタンス）。</summary>
+    private IWorkerRunner Worker => _frameworkRunners.WorkerFor(Fw);
 
     /// <summary>サイクル消費を全体累計と枠組み累計の両方へ積む。</summary>
     private void AddUsageTotals(GoalFramework framework, TokenUsage usage)
@@ -722,13 +729,13 @@ public sealed class GoalCycleEngine
             _supervisorCancelReason is not null && !cancellationToken.IsCancellationRequested)
         {
             var report = BuildSupervisorCancelledReport(_supervisorCancelReason);
-            if (_cycleFramework is not null)
+            if (_cycleFramework is not null
+                && _frameworkRunners.TryGetWorker(_cycleFramework.Id, out var worker))
             {
                 // 中止時はワーカーセッションをメモリ上だけ無効化し、次回は最後に
                 // 保存できた状態から復元する（中断ターンの履歴を引き継がない。
                 // Issue #29。保存ファイルは消さない）
-                await _worker.InvalidateWorkerSessionAsync(
-                    _cycleFramework.Id, CancellationToken.None);
+                await worker!.InvalidateSessionAsync(CancellationToken.None);
             }
             return report;
         }
@@ -832,7 +839,7 @@ public sealed class GoalCycleEngine
             // 2. 短期ゴール生成（候補→優先順位付け、落選はバックログへ）
             SetPhase(CyclePhase.Proposing);
             var proposingTiming = BeginPhaseTiming();
-            proposalsResult = await _planner.ProposeShortTermGoalsAsync(Fw, cancellationToken);
+            proposalsResult = await Planner.ProposeShortTermGoalsAsync(Fw, cancellationToken);
             var proposals = proposalsResult.Proposals;
             if (proposals.Count == 0)
             {
@@ -931,7 +938,7 @@ public sealed class GoalCycleEngine
         {
             SetPhase(CyclePhase.Executing, 1);
             var executingTiming = BeginPhaseTiming();
-            execution = await _worker.ExecuteAsync(
+            execution = await Worker.ExecuteAsync(
                 Fw, goal, feasibilityDirective, cancellationToken);
             feasibilityDirective = null;
             var declarations = FilterFeasibilityDeclarations(execution.GoalInfeasibility);
@@ -982,7 +989,7 @@ public sealed class GoalCycleEngine
             }
 
             var judgingTiming = BeginPhaseTiming();
-            var judgment = await _planner.JudgeGoalFeasibilityAsync(
+            var judgment = await Planner.JudgeGoalFeasibilityAsync(
                 Fw, goal, declarations, cancellationToken);
             attemptsUsage = attemptsUsage.Add(judgment.Usage);
             _activeAttemptsUsage = attemptsUsage;
@@ -1231,7 +1238,7 @@ public sealed class GoalCycleEngine
                 var evaluationFailed = false;
                 try
                 {
-                    evaluation = await _planner.EvaluateRoadmapAsync(Fw, report, cancellationToken);
+                    evaluation = await Planner.EvaluateRoadmapAsync(Fw, report, cancellationToken);
                     cycleUsage = cycleUsage.Add(evaluation.Usage).Normalized();
                     ApplyRoadmapEvaluation(roadmap, evaluation, report, cycleNumber);
                 }
@@ -1332,7 +1339,7 @@ public sealed class GoalCycleEngine
         var feedFailed = false;
         try
         {
-            feedUsage = await _planner.ReportCycleResultAsync(Fw, report, cancellationToken);
+            feedUsage = await Planner.ReportCycleResultAsync(Fw, report, cancellationToken);
             if (feedUsage.TotalTokens > 0 || feedUsage.InputTokens > 0 || feedUsage.OutputTokens > 0)
             {
                 cycleUsage = cycleUsage.Add(feedUsage).Normalized();
@@ -1411,7 +1418,7 @@ public sealed class GoalCycleEngine
         var timing = BeginPhaseTiming();
         try
         {
-            var created = await _planner.CreateRoadmapAsync(Fw, cancellationToken);
+            var created = await Planner.CreateRoadmapAsync(Fw, cancellationToken);
             // 生成結果の紐づけはエンジン側でも保証する（ランナーの返し間違いに引きずられない）
             created.Roadmap.GoalId = goal.Id;
             created.Roadmap.GoalVersion = goal.Version;
@@ -2555,10 +2562,11 @@ public sealed class GoalCycleEngine
         RecordIntervention(target, SupervisorInterventionKind.GoalArchived,
             $"枠組み『{target.Goal.Title}』をアーカイブしました。");
         _state.LastUpdatedAt = DateTimeOffset.Now;
-        // アーカイブした枠組みのワーカー文脈は破棄する（Issue #29）。
+        // アーカイブした枠組みのプランナー／ワーカーをレジストリから外し、
+        // ワーカー文脈（メモリと保存ファイル）は破棄する（Issue #29）。
         // 切り替えの場合は枠組み単位の保存ファイルに残し、戻ってきたときに
         // その枠組みの文脈から再開する（別枠組みへは混ざらない）
-        await _worker.DiscardWorkerSessionAsync(target.Id, null, cancellationToken);
+        await _frameworkRunners.DiscardFrameworkAsync(target, cancellationToken);
         FrameworkChanged?.Invoke();
         return target;
     }

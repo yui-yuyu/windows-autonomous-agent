@@ -11,21 +11,45 @@ using Microsoft.Extensions.AI;
 
 namespace Agent.Core.Engine.Runners.Maf;
 
-/// <summary>プランナー（ロードマップ生成・短期ゴール提案・評価・報告受領・実現可能性判断）の MAF 実装。</summary>
+/// <summary>
+/// プランナー（ロードマップ生成・短期ゴール提案・評価・報告受領・
+/// 実現可能性判断）の MAF 実装。インスタンスは枠組みごとに作られ、
+/// 生成時に frameworkId とセッション保存ファイルのパスが固定される
+/// （Issue #53 続き）。共有基盤（クライアント、イベント、ナレッジ配布）は
+/// MafAgentRuntime を全インスタンスで共有する。
+/// </summary>
 internal sealed class PlannerRunner : IPlannerRunner
 {
     private readonly MafAgentRuntime _runtime;
+    private readonly string _sessionFilePath;
 
-    internal PlannerRunner(MafAgentRuntime runtime) => _runtime = runtime;
+    public string FrameworkId { get; }
+
+    internal PlannerRunner(MafAgentRuntime runtime, string frameworkId)
+    {
+        _runtime = runtime;
+        FrameworkId = frameworkId;
+        _sessionFilePath = runtime.Settings.PlannerSessionFilePathFor(frameworkId);
+    }
+
+    /// <summary>別枠組みの仕事を渡されたら、文脈を混ぜる前に止める。</summary>
+    private void EnsureFramework(GoalFramework framework)
+    {
+        if (framework.Id != FrameworkId)
+        {
+            throw new ArgumentException(
+                $"枠組み {FrameworkId} のプランナーに別枠組み {framework.Id} の仕事が渡されました。",
+                nameof(framework));
+        }
+    }
 
     // プランナーの継続セッション（Phase A）。エンジンの呼び出しは逐次だが、
-    // 念のためセマフォで直列化する。セッションは枠組み（長期ゴール1つ分の束）ごとに
-    // 別ファイルで持ち、枠組み＋長期ゴールの版に紐づける。切り替えで別枠組みの
-    // 文脈が混ざらないよう、紐づけが変わったらその枠組みの保存ファイルから復元する。
+    // 念のためセマフォで直列化する。セッションはこの枠組みのファイルで持ち、
+    // 長期ゴールの版に紐づける。別枠組みの文脈は別インスタンスが持つため
+    // 混ざらない。
     private readonly SemaphoreSlim _plannerLock = new(1, 1);
     private AIAgent? _plannerAgent;
     private AgentSession? _plannerSession;
-    private string? _plannerFrameworkId;
     private int _plannerGoalVersion;
 
     // ===== プランナーの継続セッション（Phase A / Issue #11） =====
@@ -63,28 +87,25 @@ internal sealed class PlannerRunner : IPlannerRunner
     }
 
     /// <summary>
-    /// 枠組み（と長期ゴールの版）に紐づくプランナーセッションを用意する。
-    /// メモリ上にあればそれを使い、無ければその枠組みの保存ファイルから復元し、
-    /// 紐づけが変わっている／復元できない場合は新規セッションを作る。
-    /// 枠組みを切り替えた場合は、切り替え先の枠組みの文脈が復元される。
+    /// この枠組みのプランナーセッションを用意する。メモリ上にあればそれを
+    /// 使い、無ければこの枠組みの保存ファイルから復元し、復元できない
+    /// 場合は新規セッションを作る。
     /// </summary>
     private async Task<AgentSession> EnsurePlannerSessionAsync(
         GoalFramework framework, CancellationToken cancellationToken)
     {
         var goalVersion = framework.Goal.Version;
-        if (_plannerSession is not null && _plannerAgent is not null
-            && _plannerFrameworkId == framework.Id)
+        if (_plannerSession is not null && _plannerAgent is not null)
         {
             // 再開・版上げ（Issue #35）でも同じ枠組みの文脈を引き継ぐ
             _plannerGoalVersion = goalVersion;
             return _plannerSession;
         }
-        // 枠組みが切り替わった／ゴール更新された場合は、その枠組みの文脈を用意し直す
+        // 初回／無効化後は、この枠組みの文脈を用意し直す
         _plannerAgent = CreatePlannerAgent(framework);
-        _plannerFrameworkId = framework.Id;
         _plannerGoalVersion = goalVersion;
         _plannerSession = await TryRestorePlannerSessionAsync(
-                              framework.Id, framework.Goal.Id, goalVersion, cancellationToken)
+                              framework.Goal.Id, goalVersion, cancellationToken)
                           ?? await _plannerAgent.CreateSessionAsync(cancellationToken);
         return _plannerSession;
     }
@@ -94,14 +115,14 @@ internal sealed class PlannerRunner : IPlannerRunner
     /// 壊れている場合は null を返し、呼び出し側が新規セッションで続行する（落とさない）。
     /// </summary>
     private async Task<AgentSession?> TryRestorePlannerSessionAsync(
-        string frameworkId, string goalId, int goalVersion, CancellationToken cancellationToken)
+        string goalId, int goalVersion, CancellationToken cancellationToken)
     {
         // 枠組み単位のファイルを優先し、無ければ旧形式の単一ファイルを見る
         // （単一ゴール時代のセッションを、移行先の枠組みへ引き継ぐため。
         // 旧ファイルは goalId／goalVersion が一致する場合だけ引き継ぐ）
         foreach (var path in new[]
                  {
-                     _runtime.Settings.PlannerSessionFilePathFor(frameworkId),
+                     _sessionFilePath,
                      _runtime.Settings.PlannerSessionFilePath,
                  })
         {
@@ -116,7 +137,7 @@ internal sealed class PlannerRunner : IPlannerRunner
                 var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
                 var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
                 var savedGoalVersion = wrapper?["goalVersion"]?.GetValue<int>() ?? -1;
-                var frameworkMatches = savedFrameworkId is null || savedFrameworkId == frameworkId;
+                var frameworkMatches = savedFrameworkId is null || savedFrameworkId == FrameworkId;
                 if (!frameworkMatches || savedGoalId != goalId || savedGoalVersion > goalVersion)
                 {
                     // 別の枠組み／ゴールの文脈は引き継がない
@@ -154,12 +175,12 @@ internal sealed class PlannerRunner : IPlannerRunner
         {
             var sessionJson = await _plannerAgent.SerializeSessionAsync(
                 _plannerSession, null, cancellationToken);
-            var path = _runtime.Settings.PlannerSessionFilePathFor(_plannerFrameworkId ?? string.Empty);
+            var path = _sessionFilePath;
             var wrapper = new JsonObject
             {
-                ["frameworkId"] = _plannerFrameworkId ?? string.Empty,
+                ["frameworkId"] = FrameworkId,
                 // 枠組み Id と長期ゴール Id は同じ値（移行時の紐づけ互換のため両方残す）
-                ["goalId"] = _plannerFrameworkId ?? string.Empty,
+                ["goalId"] = FrameworkId,
                 ["goalVersion"] = _plannerGoalVersion,
                 ["savedAt"] = DateTimeOffset.Now.ToString("o"),
                 ["session"] = JsonFormatting.ToFreshNode(sessionJson),
@@ -186,10 +207,9 @@ internal sealed class PlannerRunner : IPlannerRunner
     /// </summary>
     private void InvalidatePlannerSession()
     {
-        _runtime.ForgetKnowledgeDistribution("planner:");
+        _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix);
         _plannerAgent = null;
         _plannerSession = null;
-        _plannerFrameworkId = null;
         _plannerGoalVersion = 0;
     }
 
@@ -226,7 +246,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             if (log.CompactionDetected)
             {
                 // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
-                _runtime.ForgetKnowledgeDistribution("planner:");
+                _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix);
                 _runtime.RaiseCompactionDetected(CompactionRole.Planner, log);
             }
             await SavePlannerSessionAsync(cancellationToken);
@@ -239,8 +259,11 @@ internal sealed class PlannerRunner : IPlannerRunner
     }
 
     /// <summary>プランナーの継続セッションに対応する配布キー（枠組み＋ゴールの版）。</summary>
-    private static string PlannerKnowledgeKey(GoalFramework framework) =>
-        $"planner:{framework.Id}:{framework.Goal.Version}";
+    private string PlannerKnowledgeKey(GoalFramework framework) =>
+        $"planner:{FrameworkId}:{framework.Goal.Version}";
+
+    /// <summary>この枠組みの配布済み指紋だけを破棄する接頭辞。</summary>
+    private string KnowledgeKeyPrefix => $"planner:{FrameworkId}:";
 
     /// <summary>スキル名からスキルを引く。見つからなければ null（メタデータのみ読む）。</summary>
     /// <summary>
@@ -303,6 +326,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     public async Task<RoadmapCreationResult> CreateRoadmapAsync(
         GoalFramework framework, CancellationToken cancellationToken)
     {
+        EnsureFramework(framework);
         using var timingScope = TimingScope.Begin("プランナー", "ロードマップ生成");
         var goal = framework.Goal;
         var body = $"""
@@ -379,6 +403,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     public async Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
         GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
     {
+        EnsureFramework(framework);
         using var timingScope = TimingScope.Begin("プランナー", "ロードマップ評価");
         var roadmap = framework.Roadmap
             ?? throw new InvalidOperationException("ロードマップが無いため評価できません。");
@@ -454,6 +479,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     public async Task<ProposalsResult> ProposeShortTermGoalsAsync(
         GoalFramework framework, CancellationToken cancellationToken)
     {
+        EnsureFramework(framework);
         using var timingScope = TimingScope.Begin("プランナー", "提案");
         var backlog = framework.Backlog
             .Where(i => i.Status == BacklogItemStatus.Pending)
@@ -593,6 +619,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     public async Task<TokenUsage> ReportCycleResultAsync(
         GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
     {
+        EnsureFramework(framework);
         using var timingScope = TimingScope.Begin("プランナー", "結果報告");
         // サイクル結果をプランナーへ「報告」として投入し、文脈に蓄積させる。
         // 次の提案・評価はこの報告と、必要に応じて file_read で確認した成果物を踏まえて行われる。
@@ -631,6 +658,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     public async Task<TokenUsage> ReportSupervisorInstructionAsync(
         GoalFramework framework, SupervisorInstruction instruction, CancellationToken cancellationToken)
     {
+        EnsureFramework(framework);
         using var timingScope = TimingScope.Begin("プランナー", "上司指示の投入");
         // 上司役の指示をプランナーへ投入し、以後の提案・評価の文脈に蓄積させる
         // （サイクル結果報告と同じ流儀）。指示の正本は状態ストア側にあり、
@@ -669,6 +697,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken)
     {
+        EnsureFramework(framework);
         using var timingScope = TimingScope.Begin("プランナー", "実現可能性判断");
         var skills = SkillLoader.Scan(_runtime.Settings.ResolvedSkillsRoot);
         var body = $"""

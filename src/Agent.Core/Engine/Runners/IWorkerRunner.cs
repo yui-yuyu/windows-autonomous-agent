@@ -20,9 +20,17 @@ public sealed record ExecutionResult(
     IReadOnlyList<AttemptStep>? Steps = null,
     IReadOnlyList<CriteriaInfeasibilityDeclaration>? GoalInfeasibility = null);
 
-/// <summary>ワーカーの境界（Issue #53）。短期ゴールの実行と継続セッション管理を担う。</summary>
+/// <summary>
+/// ワーカーの境界（Issue #53）。短期ゴールの実行と継続セッション管理を担う。
+/// インスタンスは枠組みごとに作られ、生成時に frameworkId が固定される
+/// （取得は IFrameworkRunnerRegistry.WorkerFor）。セッション破棄・無効化は
+/// 対象を引数で受け取らず、自分のセッションに対して行う。
+/// </summary>
 public interface IWorkerRunner
 {
+    /// <summary>このワーカーが担当する枠組みの Id（生成時に固定）。</summary>
+    string FrameworkId { get; }
+
     /// <summary>
     /// 短期ゴールを実行する（中位ループの内側）。
     /// feasibilityDirective が渡された場合は、ゴールの実現可能性の申告に対する
@@ -37,26 +45,22 @@ public interface IWorkerRunner
         CancellationToken cancellationToken);
 
     /// <summary>
-    /// ワーカーの継続セッションを破棄する（Issue #29 で枠組み単位の継続へ変更）。
-    /// ワーカー文脈は短期ゴールをまたいで維持されるため、方向確認や確認応答で
-    /// ゴールが閉じても破棄しない。破棄するのは枠組みのアーカイブ時で、
-    /// その場合は goalId に null を渡して枠組みのセッション全体を破棄する。
-    /// goalId を指定した場合は、そのゴールに紐づくセッションだけを破棄する
-    /// （別のゴールの文脈は触らない）。長期ゴールの版が上がった場合は、
-    /// セッションの紐づけ（枠組み＋版）不一致として実行側で作り直される。
+    /// この枠組みのワーカー継続セッションを破棄する（メモリと保存ファイルの
+    /// 両方）。文脈は短期ゴールをまたいで維持されるため、ゴール完了や
+    /// 確認応答では呼ばれず、枠組みのアーカイブ時にレジストリ経由で呼ばれる
+    /// （Issue #29）。長期ゴールの版が上がった場合は、セッションの紐づけ
+    /// （枠組み＋版）不一致として実行側で作り直される。
     /// 継続セッションを持たない実装では何もしなくてよい。
     /// </summary>
-    Task DiscardWorkerSessionAsync(
-        string frameworkId, string? goalId, CancellationToken cancellationToken = default)
+    Task DiscardSessionAsync(CancellationToken cancellationToken = default)
         => Task.CompletedTask;
 
     /// <summary>
-    /// 実行の中止時に、その枠組みのワーカーセッションをメモリ上だけ無効化する
+    /// 実行の中止時に、この枠組みのワーカーセッションをメモリ上だけ無効化する
     /// （Issue #29）。中断されたターンは履歴が中途半端になりうるため、次回は
     /// 最後に保存できた状態から復元し直す。保存ファイルは消さない。
     /// 継続セッションを持たない実装では何もしなくてよい。
     /// </summary>
-    Task InvalidateWorkerSessionAsync(
-        string frameworkId, CancellationToken cancellationToken = default)
+    Task InvalidateSessionAsync(CancellationToken cancellationToken = default)
         => Task.CompletedTask;
 }

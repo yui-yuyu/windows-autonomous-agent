@@ -128,9 +128,14 @@ public sealed record RoadmapEvaluationResult(
 /// プランナーの境界（Issue #53）。ロードマップ生成・短期ゴール提案・
 /// ロードマップ評価・サイクル結果と上司指示の受領・実現可能性判断を担う。
 /// 状態を書き換えるのはエンジン側で、プランナーは構造化結果を返すだけ。
+/// インスタンスは枠組みごとに作られ、生成時に frameworkId が固定される
+/// （取得は IFrameworkRunnerRegistry.PlannerFor）。
 /// </summary>
 public interface IPlannerRunner
 {
+    /// <summary>このプランナーが担当する枠組みの Id（生成時に固定）。</summary>
+    string FrameworkId { get; }
+
     /// <summary>
     /// 長期ゴールをステップ列へ分解したロードマップと、長期ゴールの完了条件を作る。
     /// 長期ゴールが有効でロードマップが無い（または陳腐化した）場合にエンジンが呼ぶ。
@@ -177,6 +182,7 @@ public interface IPlannerRunner
             "この実装では実現可能性の判断を行わないため、申告を退けてそのまま実行させます。",
             TokenUsage.Zero));
 
+    /// <summary>
     /// 上司役の自由文の指示を、その枠組みのプランナーへ投入し、文脈へ蓄積させる
     /// （サイクル結果報告と同じ流儀）。指示の正本は状態ストア側
     /// （GoalFramework.SupervisorInstructions）にあり、継続文脈を持たない実装では

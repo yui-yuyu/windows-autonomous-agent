@@ -88,9 +88,11 @@ public partial class MainWindow : System.Windows.Window
                 ? $"ダミー（設定エラー: {configurationError}）"
                 : "ダミー";
         // 利用側へは役割別インターフェースだけを渡す（Issue #53）。
-        // 実装は複合ファサード1つなので、同じ実体を役割ごとに渡す
+        // プランナー／ワーカーは枠組みごとのインスタンスのため、
+        // エンジンとブリッジへはレジストリを渡し、対象枠組みのものを
+        // 都度取得させる。検証者・整理役・イベントは複合ファサードが直接担う
         _engine = new GoalCycleEngine(
-            planner: runner, worker: runner, verifier: runner,
+            frameworkRunners: runner, verifier: runner,
             curator: runner, runnerEvents: runner,
             _state, _settings.ResolvedMaxFeasibilityRounds,
             stagnationCycleLimit: _settings.ResolvedStagnationCycleLimit,

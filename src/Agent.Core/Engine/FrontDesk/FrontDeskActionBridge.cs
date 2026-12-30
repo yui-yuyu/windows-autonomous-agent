@@ -10,20 +10,22 @@ namespace Agent.Core.Engine.FrontDesk;
 /// 経由で作用させる。作用系のツール呼び出しはすべて対象の枠組みへ介入履歴
 /// （GoalFramework.Interventions）として残し、報告／ゴールツリーで
 /// 「上司の介入」として見えるようにする。既存の作用系はアクティブな枠組みに作用する。
-/// プランナーへの指示投入は、サイクル結果報告と同じ流儀でプランナーランナー経由に行う。
+/// プランナーへの指示投入は、サイクル結果報告と同じ流儀で、その枠組みの
+/// プランナーランナー経由に行う。
 /// </summary>
 public sealed class FrontDeskActionBridge : IFrontDeskActions
 {
     private readonly GoalCycleEngine _engine;
-    private readonly IPlannerRunner _planner;
+    private readonly IFrameworkRunnerRegistry _frameworkRunners;
     private readonly string? _workFoldersSummary;
 
     public FrontDeskActionBridge(
-        GoalCycleEngine engine, IPlannerRunner planner,
+        GoalCycleEngine engine, IFrameworkRunnerRegistry frameworkRunners,
         string? workFoldersSummary = null)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
-        _planner = planner ?? throw new ArgumentNullException(nameof(planner));
+        _frameworkRunners = frameworkRunners
+            ?? throw new ArgumentNullException(nameof(frameworkRunners));
         _workFoldersSummary = workFoldersSummary;
     }
 
@@ -225,7 +227,8 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         // （サイクル結果報告と同じ流儀）。失敗しても記録自体は状態に残るため止めない。
         try
         {
-            await _planner.ReportSupervisorInstructionAsync(framework, instruction, cancellationToken);
+            await _frameworkRunners.PlannerFor(framework)
+                .ReportSupervisorInstructionAsync(framework, instruction, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

@@ -39,13 +39,12 @@ namespace Agent.Core.Engine.Runners.Dummy;
 /// </summary>
 /// 役割ごとにクラスを分け（Issue #53）、このクラスは組み立てと委譲だけを担う。
 /// 共有基盤は DummyAgentRuntime、役割別実装は DummyPlannerRunner /
-/// DummyWorkerRunner / DummyFrontDeskRunner / DummyVerifierRunner /
-/// DummyCuratorRunner。
+/// DummyWorkerRunner（枠組みごとのインスタンス、レジストリが生成・保持）/
+/// DummyFrontDeskRunner / DummyVerifierRunner / DummyCuratorRunner。
 public sealed class DummyAgentRunner : IAgentRunner
 {
     private readonly DummyAgentRuntime _runtime;
-    private readonly DummyPlannerRunner _planner;
-    private readonly DummyWorkerRunner _worker;
+    private readonly FrameworkRunnerRegistry<DummyPlannerRunner, DummyWorkerRunner> _frameworkRunners;
     private readonly DummyFrontDeskRunner _frontDesk;
     private readonly DummyVerifierRunner _verifier;
     private readonly DummyCuratorRunner _curator;
@@ -54,12 +53,29 @@ public sealed class DummyAgentRunner : IAgentRunner
         KnowledgeStore? knowledgeStore = null, string? timingLogDirectory = null)
     {
         _runtime = new DummyAgentRuntime(knowledgeStore, timingLogDirectory);
-        _planner = new DummyPlannerRunner(_runtime);
-        _worker = new DummyWorkerRunner(_runtime);
+        // ダミーはセッション保存ファイルを持たないため、アーカイブ時の
+        // ファイル削除コールバックは不要（インスタンスを外すだけ）
+        _frameworkRunners = new FrameworkRunnerRegistry<DummyPlannerRunner, DummyWorkerRunner>(
+            frameworkId => new DummyPlannerRunner(_runtime, frameworkId),
+            frameworkId => new DummyWorkerRunner(_runtime, frameworkId));
         _frontDesk = new DummyFrontDeskRunner(_runtime);
         _verifier = new DummyVerifierRunner(_runtime);
         _curator = new DummyCuratorRunner(_runtime);
     }
+
+    // 枠組みごとのプランナー／ワーカー（レジストリへ委譲）
+    public IPlannerRunner PlannerFor(GoalFramework framework) =>
+        _frameworkRunners.PlannerFor(framework);
+
+    public IWorkerRunner WorkerFor(GoalFramework framework) =>
+        _frameworkRunners.WorkerFor(framework);
+
+    public bool TryGetWorker(string frameworkId, out IWorkerRunner? worker) =>
+        _frameworkRunners.TryGetWorker(frameworkId, out worker);
+
+    public Task DiscardFrameworkAsync(
+        GoalFramework framework, CancellationToken cancellationToken = default) =>
+        _frameworkRunners.DiscardFrameworkAsync(framework, cancellationToken);
 
     /// <summary>
     /// 窓口の関数ツールの作用先（枠組みへのブリッジ）。アプリ側がエンジン生成後に
@@ -107,48 +123,6 @@ public sealed class DummyAgentRunner : IAgentRunner
         add => _runtime.FrontDeskToolCalled += value;
         remove => _runtime.FrontDeskToolCalled -= value;
     }
-
-    // プランナー
-    public Task<RoadmapCreationResult> CreateRoadmapAsync(
-        GoalFramework framework, CancellationToken cancellationToken) =>
-        _planner.CreateRoadmapAsync(framework, cancellationToken);
-
-    public Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
-        GoalFramework framework, CycleReport report, CancellationToken cancellationToken) =>
-        _planner.EvaluateRoadmapAsync(framework, report, cancellationToken);
-
-    public Task<ProposalsResult> ProposeShortTermGoalsAsync(
-        GoalFramework framework, CancellationToken cancellationToken) =>
-        _planner.ProposeShortTermGoalsAsync(framework, cancellationToken);
-
-    public Task<TokenUsage> ReportCycleResultAsync(
-        GoalFramework framework, CycleReport report, CancellationToken cancellationToken) =>
-        _planner.ReportCycleResultAsync(framework, report, cancellationToken);
-
-    public Task<GoalFeasibilityJudgment> JudgeGoalFeasibilityAsync(
-        GoalFramework framework, ShortTermGoal goal,
-        IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
-        CancellationToken cancellationToken) =>
-        _planner.JudgeGoalFeasibilityAsync(framework, goal, declarations, cancellationToken);
-
-    public Task<TokenUsage> ReportSupervisorInstructionAsync(
-        GoalFramework framework, SupervisorInstruction instruction,
-        CancellationToken cancellationToken) =>
-        _planner.ReportSupervisorInstructionAsync(framework, instruction, cancellationToken);
-
-    // ワーカー
-    public Task<ExecutionResult> ExecuteAsync(
-        GoalFramework framework, ShortTermGoal goal, string? feasibilityDirective,
-        CancellationToken cancellationToken) =>
-        _worker.ExecuteAsync(framework, goal, feasibilityDirective, cancellationToken);
-
-    public Task DiscardWorkerSessionAsync(
-        string frameworkId, string? goalId, CancellationToken cancellationToken = default) =>
-        _worker.DiscardWorkerSessionAsync(frameworkId, goalId, cancellationToken);
-
-    public Task InvalidateWorkerSessionAsync(
-        string frameworkId, CancellationToken cancellationToken = default) =>
-        _worker.InvalidateWorkerSessionAsync(frameworkId, cancellationToken);
 
     // 検証者
     public Task<DirectionCheckResult> CheckDirectionAsync(

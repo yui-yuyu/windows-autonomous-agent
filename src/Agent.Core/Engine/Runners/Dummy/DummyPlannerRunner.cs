@@ -3,16 +3,36 @@ using Agent.Core.Models;
 
 namespace Agent.Core.Engine.Runners.Dummy;
 
-/// <summary>プランナーのダミー実装（決定的な再現ルールは DummyAgentRunner 参照）。</summary>
+/// <summary>
+/// プランナーのダミー実装（決定的な再現ルールは DummyAgentRunner 参照）。
+/// 本物と同じく枠組みごとのインスタンスで、生成時に frameworkId が固定される。
+/// </summary>
 internal sealed class DummyPlannerRunner : IPlannerRunner
 {
     private readonly DummyAgentRuntime _runtime;
 
-    internal DummyPlannerRunner(DummyAgentRuntime runtime) => _runtime = runtime;
+    public string FrameworkId { get; }
+
+    internal DummyPlannerRunner(DummyAgentRuntime runtime, string frameworkId)
+    {
+        _runtime = runtime;
+        FrameworkId = frameworkId;
+    }
+
+    private void EnsureFramework(GoalFramework framework)
+    {
+        if (framework.Id != FrameworkId)
+        {
+            throw new ArgumentException(
+                $"枠組み {FrameworkId} のプランナーに別枠組み {framework.Id} の仕事が渡されました。",
+                nameof(framework));
+        }
+    }
 
     public Task<RoadmapCreationResult> CreateRoadmapAsync(
         GoalFramework framework, CancellationToken cancellationToken)
     {
+        EnsureFramework(framework);
         _runtime.Measure("プランナー", "ロードマップ生成", framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Planner));
         var goal = framework.Goal;
@@ -68,6 +88,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     public Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
         GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
     {
+        EnsureFramework(framework);
         _runtime.Measure("プランナー", "ロードマップ評価", framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Planner));
         var roadmap = framework.Roadmap;
@@ -132,6 +153,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     public Task<ProposalsResult> ProposeShortTermGoalsAsync(
         GoalFramework framework, CancellationToken cancellationToken)
     {
+        EnsureFramework(framework);
         _runtime.Measure("プランナー", "提案", framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Planner));
         var goalTitle = framework.Goal.Title;
@@ -180,6 +202,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     public Task<TokenUsage> ReportCycleResultAsync(
         GoalFramework framework, CycleReport report, CancellationToken cancellationToken)
     {
+        EnsureFramework(framework);
         _runtime.Measure("プランナー", "結果報告", framework);
         // ダミーは継続文脈を持たないため、報告の投入は行わない（決定的な再現を保つ）
         return Task.FromResult(TokenUsage.Zero);
@@ -196,6 +219,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
         IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken)
     {
+        EnsureFramework(framework);
         _runtime.Measure("プランナー", "実現可能性判断", framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Planner));
         var markerText = goal.Title + "／" + goal.ExpectedArtifact;
@@ -224,6 +248,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     public Task<TokenUsage> ReportSupervisorInstructionAsync(
         GoalFramework framework, SupervisorInstruction instruction, CancellationToken cancellationToken)
     {
+        EnsureFramework(framework);
         _runtime.Measure("プランナー", "上司指示の投入", framework,
             otherChars: instruction.Text.Length);
         // ダミーは継続文脈を持たないため、プランナーへの投入は行わない（状態には記録済み）

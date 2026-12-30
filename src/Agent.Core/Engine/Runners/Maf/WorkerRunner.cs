@@ -11,18 +11,42 @@ using Microsoft.Extensions.AI;
 
 namespace Agent.Core.Engine.Runners.Maf;
 
-/// <summary>ワーカー（短期ゴールの実行）の MAF 実装。</summary>
+/// <summary>
+/// ワーカー（短期ゴールの実行）の MAF 実装。インスタンスは枠組みごとに
+/// 作られ、生成時に frameworkId とセッション保存ファイルのパスが固定される
+/// （Issue #53 続き）。共有基盤（クライアント、イベント、ナレッジ配布）は
+/// MafAgentRuntime を全インスタンスで共有する。
+/// </summary>
 internal sealed class WorkerRunner : IWorkerRunner
 {
     private readonly MafAgentRuntime _runtime;
+    private readonly string _sessionFilePath;
 
-    internal WorkerRunner(MafAgentRuntime runtime) => _runtime = runtime;
+    public string FrameworkId { get; }
 
-    // ワーカーの継続セッション（Issue #29）。枠組み＋長期ゴールの版に紐づけ、
-    // 短期ゴールをまたいで文脈を維持する（同じゴールの再試行も、次のゴールも
-    // 同じセッションで続ける）。保存ファイルは枠組みごとに分け、切り替えで
-    // 別枠組みの文脈が混ざらないようにする。作り直すのは長期ゴールの版上げ
-    // （紐づけ不一致）・枠組みアーカイブ・実行中止（メモリのみ無効化）のとき。
+    internal WorkerRunner(MafAgentRuntime runtime, string frameworkId)
+    {
+        _runtime = runtime;
+        FrameworkId = frameworkId;
+        _sessionFilePath = runtime.Settings.WorkerSessionFilePathFor(frameworkId);
+    }
+
+    /// <summary>別枠組みの仕事を渡されたら、文脈を混ぜる前に止める。</summary>
+    private void EnsureFramework(GoalFramework framework)
+    {
+        if (framework.Id != FrameworkId)
+        {
+            throw new ArgumentException(
+                $"枠組み {FrameworkId} のワーカーに別枠組み {framework.Id} の仕事が渡されました。",
+                nameof(framework));
+        }
+    }
+
+    // ワーカーの継続セッション（Issue #29）。この枠組み＋長期ゴールの版に
+    // 紐づけ、短期ゴールをまたいで文脈を維持する（同じゴールの再試行も、
+    // 次のゴールも同じセッションで続ける）。保存ファイルは枠組みごとに
+    // 分かれているため、別枠組みの文脈は混ざらない。作り直すのは長期
+    // ゴールの版上げ・枠組みアーカイブ・実行中止（メモリのみ無効化）のとき。
     // エージェント（指示＋ツール）はスキル構成ごとに作り、スキルが変わる場合は
     // 履歴を保持したまま作り直す。StepRecorder は試行ごとにリセットして使う
     // （ツールはレコーダへの参照を保持するため、エージェント再作成でも同じ
@@ -30,7 +54,6 @@ internal sealed class WorkerRunner : IWorkerRunner
     private readonly SemaphoreSlim _workerLock = new(1, 1);
     private AIAgent? _workerAgent;
     private AgentSession? _workerSession;
-    private string? _workerFrameworkId;
     private int _workerGoalVersion;
     // セッション内で最後に実行した短期ゴールの Id（同一ゴールの再試行か、
     // 次のゴールへの移行かをプロンプトの形で区別するために保持する）
@@ -45,8 +68,11 @@ internal sealed class WorkerRunner : IWorkerRunner
     /// 文脈は短期ゴールをまたいで維持されるため、ゴール単位では分けない
     /// （変更の無いナレッジをゴールごとに全文配り直さない。Issue #29）。
     /// </summary>
-    private static string WorkerKnowledgeKey(GoalFramework framework) =>
-        $"worker:{framework.Id}:{framework.Goal.Version}";
+    private string WorkerKnowledgeKey(GoalFramework framework) =>
+        $"worker:{FrameworkId}:{framework.Goal.Version}";
+
+    /// <summary>この枠組みの配布済み指紋だけを破棄する接頭辞。</summary>
+    private string KnowledgeKeyPrefix => $"worker:{FrameworkId}:";
 
     private SkillMetadata? FindSkill(string? skillName)
     {
@@ -71,6 +97,7 @@ internal sealed class WorkerRunner : IWorkerRunner
         GoalFramework framework, ShortTermGoal goal, string? feasibilityDirective,
         CancellationToken cancellationToken)
     {
+        EnsureFramework(framework);
         using var timingScope = TimingScope.Begin("ワーカー", "実行");
         await _workerLock.WaitAsync(cancellationToken);
         try
@@ -162,7 +189,7 @@ internal sealed class WorkerRunner : IWorkerRunner
         _runtime.RaiseApiCallCompleted(usage);
         if (log.CompactionDetected)
         {
-            _runtime.ForgetKnowledgeDistribution("worker:");
+            _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix);
             _runtime.RaiseCompactionDetected(CompactionRole.Worker, log);
         }
         await SaveWorkerSessionAsync(cancellationToken);
@@ -177,9 +204,9 @@ internal sealed class WorkerRunner : IWorkerRunner
     }
 
     /// <summary>
-    /// 枠組み＋長期ゴールの版に紐づくワーカーセッションを用意し、その種別
-    /// （新規／同一ゴール継続／次ゴール）を返す（Issue #29）。メモリ上に紐づけの
-    /// 合うセッションがあればそれを使い、無ければエージェントを作って保存
+    /// この枠組みのワーカーセッションを用意し、その種別
+    /// （新規／同一ゴール継続／次ゴール）を返す（Issue #29）。メモリ上に
+    /// セッションがあればそれを使い、無ければエージェントを作って保存
     /// ファイルから復元し、復元できない場合は新規セッションを作る。
     /// スキル（ツール構成）が前回と変わる場合は、履歴を保持したままエージェント
     /// （指示＋ツール）だけを作り直す。
@@ -187,8 +214,7 @@ internal sealed class WorkerRunner : IWorkerRunner
     private async Task<WorkerSessionKind> EnsureWorkerSessionAsync(
         GoalFramework framework, ShortTermGoal goal, CancellationToken cancellationToken)
     {
-        if (_workerSession is not null && _workerAgent is not null
-            && _workerFrameworkId == framework.Id)
+        if (_workerSession is not null && _workerAgent is not null)
         {
             // 再開・版上げ（Issue #35）でも同じ枠組みの文脈を引き継ぐ。
             // 版が変わった場合は指示を更新するため履歴保持で作り直す
@@ -207,9 +233,9 @@ internal sealed class WorkerRunner : IWorkerRunner
             _workerGoalId = goal.Id;
             return kind;
         }
-        // 枠組み／長期ゴールの版が変わった／初回: エージェントを作り、保存
-        // ファイルから復元を試みる（枠組み単位のファイルのため、切り替え先の
-        // 文脈はその枠組みの保存分から再開し、別枠組みの文脈は混ざらない）
+        // 初回／無効化後: エージェントを作り、保存ファイルから復元を試みる
+        // （枠組み単位のファイルのため、この枠組みの保存分から再開し、
+        // 別枠組みの文脈は混ざらない）
         var recorder = new StepRecorder();
         // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
         recorder.StepRecorded = _runtime.RaiseStepRecorded;
@@ -217,7 +243,6 @@ internal sealed class WorkerRunner : IWorkerRunner
         _workerAgent = agent;
         _workerRecorder = recorder;
         _workerToolNotes = toolNotes;
-        _workerFrameworkId = framework.Id;
         _workerGoalVersion = framework.Goal.Version;
         _workerSkillName = goal.SkillName;
         var restored = await TryRestoreWorkerSessionAsync(framework, goal, cancellationToken);
@@ -273,7 +298,7 @@ internal sealed class WorkerRunner : IWorkerRunner
             _workerToolNotes = toolNotes;
             _workerSkillName = goal.SkillName;
             _workerSession = await agent.CreateSessionAsync(cancellationToken);
-            _runtime.ForgetKnowledgeDistribution("worker:");
+            _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix);
             return false;
         }
     }
@@ -325,7 +350,7 @@ internal sealed class WorkerRunner : IWorkerRunner
         // （単一ゴール時代のセッションを、移行先の枠組みへ引き継ぐため）
         foreach (var path in new[]
                  {
-                     _runtime.Settings.WorkerSessionFilePathFor(framework.Id),
+                     _sessionFilePath,
                      _runtime.Settings.WorkerSessionFilePath,
                  })
         {
@@ -340,7 +365,7 @@ internal sealed class WorkerRunner : IWorkerRunner
                 var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
                 var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
                 var frameworkMatches = savedFrameworkId is null
-                                       || savedFrameworkId == framework.Id;
+                                       || savedFrameworkId == FrameworkId;
                 if (!frameworkMatches)
                 {
                     // 別の枠組みの文脈は引き継がない
@@ -395,10 +420,10 @@ internal sealed class WorkerRunner : IWorkerRunner
         {
             var sessionJson = await _workerAgent.SerializeSessionAsync(
                 _workerSession, null, cancellationToken);
-            var path = _runtime.Settings.WorkerSessionFilePathFor(_workerFrameworkId ?? string.Empty);
+            var path = _sessionFilePath;
             var wrapper = new JsonObject
             {
-                ["frameworkId"] = _workerFrameworkId ?? string.Empty,
+                ["frameworkId"] = FrameworkId,
                 ["goalVersion"] = _workerGoalVersion,
                 ["goalId"] = _workerGoalId ?? string.Empty,
                 ["skillName"] = _workerSkillName,
@@ -427,10 +452,9 @@ internal sealed class WorkerRunner : IWorkerRunner
     /// </summary>
     private void InvalidateWorkerSession()
     {
-        _runtime.ForgetKnowledgeDistribution("worker:");
+        _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix);
         _workerAgent = null;
         _workerSession = null;
-        _workerFrameworkId = null;
         _workerGoalVersion = 0;
         _workerGoalId = null;
         _workerSkillName = null;
@@ -439,20 +463,17 @@ internal sealed class WorkerRunner : IWorkerRunner
     }
 
     /// <summary>
-    /// 実行の中止時に、その枠組みのワーカーセッションをメモリ上だけ無効化する
+    /// 実行の中止時に、この枠組みのワーカーセッションをメモリ上だけ無効化する
     /// （Issue #29）。保存ファイルは消さず、次回は最後に保存できた状態から
-    /// 復元する。別の枠組みのセッションは触らない。
+    /// 復元する。
     /// </summary>
-    public async Task InvalidateWorkerSessionAsync(
-        string frameworkId, CancellationToken cancellationToken = default)
+    public async Task InvalidateSessionAsync(
+        CancellationToken cancellationToken = default)
     {
         await _workerLock.WaitAsync(cancellationToken);
         try
         {
-            if (_workerFrameworkId == frameworkId)
-            {
-                InvalidateWorkerSession();
-            }
+            InvalidateWorkerSession();
         }
         finally
         {
@@ -461,84 +482,26 @@ internal sealed class WorkerRunner : IWorkerRunner
     }
 
     /// <summary>
-    /// ワーカーセッションを破棄する（メモリと保存ファイルの両方）。goalId が
-    /// null の場合は枠組みのセッション全体を破棄する（アーカイブ時）。
-    /// goalId 指定時は、そのゴールを最後に実行したセッションだけを破棄し、
-    /// 別のゴールの文脈は触らない。文脈は短期ゴールをまたいで維持されるため、
-    /// ゴール完了や確認応答では呼ばれない（Issue #29）。
-    /// 別枠組みの実行でロックが塞がっている場合は、その実行を待たずに
-    /// ファイル削除だけ行う（アーカイブ対象の枠組みは実行中ではないため）。
+    /// この枠組みのワーカーセッションを破棄する（メモリと保存ファイルの
+    /// 両方）。文脈は短期ゴールをまたいで維持されるため、ゴール完了や
+    /// 確認応答では呼ばれず、枠組みのアーカイブ時にレジストリ経由で
+    /// 呼ばれる（Issue #29）。実行中ならロックで待ち、終わってから破棄する。
     /// </summary>
-    public async Task DiscardWorkerSessionAsync(
-        string frameworkId, string? goalId, CancellationToken cancellationToken = default)
+    public async Task DiscardSessionAsync(
+        CancellationToken cancellationToken = default)
     {
-        if (!await _workerLock.WaitAsync(0, cancellationToken))
-        {
-            if (_workerFrameworkId != frameworkId)
-            {
-                DeleteWorkerSessionFileIfOwned(frameworkId, goalId, ownedInMemory: false);
-                return;
-            }
-            await _workerLock.WaitAsync(cancellationToken);
-        }
+        await _workerLock.WaitAsync(cancellationToken);
         try
         {
-            var ownedInMemory = _workerFrameworkId == frameworkId
-                                && (goalId is null || _workerGoalId == goalId);
-            if (ownedInMemory)
-            {
-                InvalidateWorkerSession();
-            }
-            DeleteWorkerSessionFileIfOwned(frameworkId, goalId, ownedInMemory);
+            var ownedInMemory = _workerSession is not null;
+            InvalidateWorkerSession();
+            WorkerSessionFiles.Delete(
+                _runtime.Settings, FrameworkId, ownedInMemory,
+                _runtime.RaiseDiagnosticLog);
         }
         finally
         {
             _workerLock.Release();
-        }
-    }
-
-    /// <summary>
-    /// 保存ファイルがその枠組み（goalId 指定時はそのゴール）のものなら削除する。
-    /// メモリ上の紐づけが一致していた場合はファイルも同じものとして消す。
-    /// 読み取り・削除の失敗は診断に留め、処理は止めない。
-    /// </summary>
-    private void DeleteWorkerSessionFileIfOwned(
-        string frameworkId, string? goalId, bool ownedInMemory)
-    {
-        // 枠組み単位のファイルと、旧形式の単一ファイル（移行前）の両方を見る。
-        // 別枠組みのファイルは触らない。
-        foreach (var path in new[]
-                 {
-                     _runtime.Settings.WorkerSessionFilePathFor(frameworkId),
-                     _runtime.Settings.WorkerSessionFilePath,
-                 })
-        {
-            try
-            {
-                if (!File.Exists(path))
-                {
-                    continue;
-                }
-                if (!ownedInMemory || path == _runtime.Settings.WorkerSessionFilePath)
-                {
-                    var wrapper = JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
-                    var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
-                    var frameworkMatches = savedFrameworkId is null
-                                           || savedFrameworkId == frameworkId;
-                    if (!frameworkMatches
-                        || goalId is not null
-                        && wrapper?["goalId"]?.GetValue<string>() != goalId)
-                    {
-                        // 別の枠組み／ゴールのセッションファイルは消さない
-                        continue;
-                    }
-                }
-                File.Delete(path);
-            }
-            catch (Exception ex)
-            {
-                _runtime.RaiseDiagnosticLog($"ワーカーセッションの破棄に失敗しました: {ex.Message}");
-            }
         }
     }
 

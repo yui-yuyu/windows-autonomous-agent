@@ -4,57 +4,62 @@ using Agent.Core.Tools;
 
 namespace Agent.Core.Engine.Runners.Dummy;
 
-/// <summary>ワーカーのダミー実装（決定的な再現ルールは DummyAgentRunner 参照）。</summary>
+/// <summary>
+/// ワーカーのダミー実装（決定的な再現ルールは DummyAgentRunner 参照）。
+/// 本物と同じく枠組みごとのインスタンスで、生成時に frameworkId が固定される。
+/// </summary>
 internal sealed class DummyWorkerRunner : IWorkerRunner
 {
     private readonly DummyAgentRuntime _runtime;
 
-    internal DummyWorkerRunner(DummyAgentRuntime runtime) => _runtime = runtime;
+    public string FrameworkId { get; }
+
+    internal DummyWorkerRunner(DummyAgentRuntime runtime, string frameworkId)
+    {
+        _runtime = runtime;
+        FrameworkId = frameworkId;
+    }
 
     // ワーカー文脈の継続状態（Issue #29 の配線確認用）
-    private string? _workerContextFrameworkId;
+    private bool _hasWorkerContext;
     private int _workerContextGoalVersion;
     private string? _workerContextGoalId;
 
     /// <summary>
     /// ワーカー文脈の継続状態を判定して記録し、表示用ラベルを返す（Issue #29）。
-    /// 枠組み＋長期ゴールの版が前回と合えば文脈引き継ぎ、合わなければ新規。
+    /// 長期ゴールの版が前回と合えば文脈引き継ぎ、合わなければ新規。
     /// </summary>
     private string TrackWorkerContext(GoalFramework framework, ShortTermGoal goal)
     {
-        var label = _workerContextFrameworkId == framework.Id
+        var label = _hasWorkerContext
                     && _workerContextGoalVersion == framework.Goal.Version
             ? _workerContextGoalId == goal.Id
                 ? "同一ゴールの文脈継続"
                 : "前ゴールから文脈引き継ぎ"
             : "新規文脈";
-        _workerContextFrameworkId = framework.Id;
+        _hasWorkerContext = true;
         _workerContextGoalVersion = framework.Goal.Version;
         _workerContextGoalId = goal.Id;
         return label;
     }
 
-    public Task DiscardWorkerSessionAsync(
-        string frameworkId, string? goalId, CancellationToken cancellationToken = default)
+    private void ResetWorkerContext()
     {
-        if (_workerContextFrameworkId == frameworkId
-            && (goalId is null || _workerContextGoalId == goalId))
-        {
-            _workerContextFrameworkId = null;
-            _workerContextGoalId = null;
-        }
+        _hasWorkerContext = false;
+        _workerContextGoalVersion = 0;
+        _workerContextGoalId = null;
+    }
+
+    public Task DiscardSessionAsync(CancellationToken cancellationToken = default)
+    {
+        ResetWorkerContext();
         return Task.CompletedTask;
     }
 
-    public Task InvalidateWorkerSessionAsync(
-        string frameworkId, CancellationToken cancellationToken = default)
+    public Task InvalidateSessionAsync(CancellationToken cancellationToken = default)
     {
         // 中止時はメモリ上の文脈だけ落とす扱い（ダミーでは次回を新規文脈にする）
-        if (_workerContextFrameworkId == frameworkId)
-        {
-            _workerContextFrameworkId = null;
-            _workerContextGoalId = null;
-        }
+        ResetWorkerContext();
         return Task.CompletedTask;
     }
 
@@ -62,6 +67,12 @@ internal sealed class DummyWorkerRunner : IWorkerRunner
         GoalFramework framework, ShortTermGoal goal, string? feasibilityDirective,
         CancellationToken cancellationToken)
     {
+        if (framework.Id != FrameworkId)
+        {
+            throw new ArgumentException(
+                $"枠組み {FrameworkId} のワーカーに別枠組み {framework.Id} の仕事が渡されました。",
+                nameof(framework));
+        }
         _runtime.Measure("ワーカー", "実行", framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Worker),
             goal.Title.Length + goal.ExpectedArtifact.Length);

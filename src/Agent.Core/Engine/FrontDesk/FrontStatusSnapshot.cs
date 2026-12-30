@@ -1,7 +1,8 @@
+using Agent.Core.Engine.Cycle;
 using Agent.Core.Models;
 using Agent.Core.Tools;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.FrontDesk;
 
 /// <summary>
 /// 窓口へ渡す状態スナップショットを組み立てる共通部品。

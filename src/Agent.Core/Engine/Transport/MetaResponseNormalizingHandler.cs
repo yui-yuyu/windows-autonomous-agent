@@ -2,7 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json.Nodes;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.Transport;
 
 /// <summary>
 /// Meta Model API の Responses レスポンスを、OpenAI SDK / MAF が素直に読める

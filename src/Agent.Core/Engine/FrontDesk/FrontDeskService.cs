@@ -1,6 +1,8 @@
+using Agent.Core.Engine.Cycle;
+using Agent.Core.Engine.Runners;
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.FrontDesk;
 
 /// <summary>窓口チャットの1ターンの結果（画面側の後処理用）。</summary>
 /// <param name="ReplyText">窓口の返答文（画面に表示済みのものと同じ）。</param>

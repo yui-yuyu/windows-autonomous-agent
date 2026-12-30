@@ -2,6 +2,9 @@ using System.ClientModel;
 using System.ClientModel.Primitives;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Agent.Core.Engine.Cycle;
+using Agent.Core.Engine.FrontDesk;
+using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 using Agent.Core.Settings;
@@ -15,7 +18,7 @@ using Microsoft.Extensions.AI;
 using OpenAI;
 using OpenAI.Responses;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.Runners.Maf;
 
 /// <summary>
 /// Microsoft Agent Framework（MAF）による IAgentRunner 実装（Issue #4）。

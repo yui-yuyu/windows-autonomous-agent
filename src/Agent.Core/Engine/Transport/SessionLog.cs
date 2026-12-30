@@ -2,7 +2,7 @@ using System.Text;
 using System.Text.Json;
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.Transport;
 
 /// <summary>セッションログの1レコード（HTTP 呼び出し単位）。ボディは JSON なら構造のまま埋め込む。</summary>
 internal sealed record SessionLogEntry(

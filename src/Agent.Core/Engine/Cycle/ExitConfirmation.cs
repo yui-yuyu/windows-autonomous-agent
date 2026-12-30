@@ -1,4 +1,4 @@
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.Cycle;
 
 /// <summary>
 /// アプリ終了確認の判定と文言（画面の閉じるボタン用）。

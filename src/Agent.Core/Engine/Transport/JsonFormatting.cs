@@ -2,7 +2,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.Transport;
 
 /// <summary>
 /// 自前で書き出す JSON を「人がそのまま読める形」にするための共通部品。

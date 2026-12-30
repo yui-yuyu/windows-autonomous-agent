@@ -1,6 +1,6 @@
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.FrontDesk;
 
 /// <summary>入口アダプタが拾った新着メッセージ1件（Issue #33）。</summary>
 /// <param name="ParticipantId">発信者・会話相手の Id（入口内での識別子）。</param>

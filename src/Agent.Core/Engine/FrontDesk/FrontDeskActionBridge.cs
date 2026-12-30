@@ -1,7 +1,9 @@
+using Agent.Core.Engine.Cycle;
+using Agent.Core.Engine.Runners;
 using Agent.Core.Models;
 using Agent.Core.Tools;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.FrontDesk;
 
 /// <summary>
 /// IFrontDeskActions の実装。窓口のツール呼び出しを受け、エンジン／状態ストア

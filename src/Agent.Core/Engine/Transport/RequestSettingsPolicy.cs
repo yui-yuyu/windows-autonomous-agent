@@ -1,6 +1,6 @@
 using System.ClientModel.Primitives;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.Transport;
 
 /// <summary>
 /// Azure OpenAI へのリクエストに、設定されたヘッダとクエリパラメータを付与するパイプラインポリシー。

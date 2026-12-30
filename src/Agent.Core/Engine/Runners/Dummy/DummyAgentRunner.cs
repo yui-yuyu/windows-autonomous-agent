@@ -1,8 +1,11 @@
+using Agent.Core.Engine.Cycle;
+using Agent.Core.Engine.FrontDesk;
+using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 using Agent.Core.Tools;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.Runners.Dummy;
 
 /// <summary>
 /// 骨格用のダミー実装。MAF／Azure 接続前の配線確認に使う。

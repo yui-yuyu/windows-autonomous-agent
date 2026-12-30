@@ -1,7 +1,9 @@
+using Agent.Core.Engine.Cycle;
+using Agent.Core.Engine.FrontDesk;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.Runners;
 
 /// <summary>
 /// 短期ゴール候補（狙い／期待する成果物／予算をセットで持つ）。

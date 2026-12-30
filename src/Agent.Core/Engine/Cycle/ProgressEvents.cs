@@ -1,6 +1,6 @@
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.Cycle;
 
 /// <summary>
 /// サイクル実行中のフェーズ遷移の通知（画面のライブ更新用）。

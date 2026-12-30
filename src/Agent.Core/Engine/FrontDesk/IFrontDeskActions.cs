@@ -1,6 +1,6 @@
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.FrontDesk;
 
 /// <summary>
 /// 窓口エージェントが「長期ゴールの枠組み」へ作用するためのツールブリッジ。

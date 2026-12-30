@@ -4,7 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.Transport;
 
 /// <summary>
 /// HTTP パイプライン層で、実際に流れたリクエスト／レスポンスをセッションログへ記録するポリシー。

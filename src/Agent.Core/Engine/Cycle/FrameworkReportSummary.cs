@@ -1,6 +1,7 @@
+using Agent.Core.Engine.FrontDesk;
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.Cycle;
 
 /// <summary>
 /// 枠組みの実施内容を窓口が知るための報告要約（Issue #33）。

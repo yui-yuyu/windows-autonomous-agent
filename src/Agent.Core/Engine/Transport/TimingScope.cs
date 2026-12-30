@@ -2,7 +2,7 @@ using System.Text;
 using System.Text.Json;
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine;
+namespace Agent.Core.Engine.Transport;
 
 /// <summary>
 /// API 呼び出し計測（Issue #42）の文脈スコープ。ランナーの公開メソッドが

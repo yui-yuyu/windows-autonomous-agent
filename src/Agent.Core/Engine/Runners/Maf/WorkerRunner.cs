@@ -1,5 +1,4 @@
 using Agent.Core.Engine.Runners.Maf.Sessions;
-using Agent.Core.Engine.Runners.Prompts;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
@@ -11,8 +10,10 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// 作られ、生成時に GoalFramework 実体が固定される（Issue #53 続き）。
 /// 継続セッションの管理（保存・復元・作り直し・破棄）は所有者である
 /// 組み立て側（レジストリ）が作った WorkerSession が担い、ここへ注入
-/// される。Runner は実行のたびにセッションのリースを借りて「用意して」
-/// と頼み、プロンプト組み立て・実行・結果解釈だけを行う。
+/// される。文面（エージェント指示文と kind で切り替わるターンプロンプト）
+/// の組み立ては WorkerAgentFactory が担う。Runner は実行のたびに
+/// セッションのリースを借りて「用意して」と頼み、材料を工場へ渡して
+/// ターンプロンプトを受け取り、実行・結果解釈だけを行う。
 /// 共有基盤（クライアント、計測、ナレッジ配布）は MafAgentRuntime を
 /// 全インスタンスで共有する。
 /// </summary>
@@ -21,16 +22,18 @@ internal sealed class WorkerRunner : IWorkerRunner
     private readonly MafAgentRuntime _runtime;
     private readonly GoalFramework _framework;
     private readonly WorkerSession _session;
+    private readonly WorkerAgentFactory _agentFactory;
 
     public string FrameworkId => _framework.Id;
 
     internal WorkerRunner(
         MafAgentRuntime runtime, GoalFramework framework,
-        WorkerSession session)
+        WorkerSession session, WorkerAgentFactory agentFactory)
     {
         _runtime = runtime;
         _framework = framework;
         _session = session;
+        _agentFactory = agentFactory;
     }
 
     /// <summary>
@@ -81,22 +84,15 @@ internal sealed class WorkerRunner : IWorkerRunner
         recorder.BeginNewAttempt();
         var knowledgeSection = _runtime.KnowledgeSectionFor(
             KnowledgeRole.Worker, _session.KnowledgeKey);
-        var prompt = kind switch
-        {
-            WorkerSessionKind.New => BuildWorkerFullPrompt(
-                goal, lease.ToolNotes, knowledgeSection, feasibilityDirective),
-            WorkerSessionKind.SameGoal => BuildWorkerContinuationPrompt(
-                goal, knowledgeSection, feasibilityDirective),
-            _ => BuildWorkerNextGoalPrompt(
-                goal, lease.ToolNotes, knowledgeSection, feasibilityDirective),
-        };
+        var prompt = _agentFactory.BuildTurnPrompt(
+            kind, goal, lease.ToolNotes, knowledgeSection, feasibilityDirective);
         ObservedAgentRun run;
         try
         {
             run = await _runtime.Executor.RunObservedAsync(
                 lease.Agent, lease.Session, prompt,
                 kind.ToAgentCallKind(),
-                WorkerPrompts.WorkerCompactionMarker, CompactionRole.Worker,
+                WorkerAgentFactory.CompactionMarker, CompactionRole.Worker,
                 includeScopeTotal: true, cancellationToken,
                 // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
                 onCompactionDetected: _ => _session.ForgetKnowledgeDistribution());
@@ -131,94 +127,6 @@ internal sealed class WorkerRunner : IWorkerRunner
                 parsed.Succeeded, parsed.Summary, parsed.Evidence,
                 run.Usage, steps, parsed.Declarations);
     }
-
-    private string BuildWorkerFullPrompt(
-        ShortTermGoal goal, IReadOnlyList<string> toolNotes,
-        string knowledgeSection, string? feasibilityDirective = null) =>
-        MafAgentRuntime.WithKnowledge($"""
-            次の短期ゴールを実行してください。成果物は目的に沿う形にし、非ゴールに
-            踏み込まないでください。作業が終わったら、完了前に自分の作業を目的と
-            狙いに照らして自己確認し、品質の確認と修正も作業の中で済ませてください
-            （後段の検証者は方向の逸脱だけを確認し、品質の合否は判定しません）。
-            {(string.IsNullOrWhiteSpace(feasibilityDirective) ? string.Empty : $"""
-            - ゴールの実現可能性に関する指示（プランナーの判断）:
-            {feasibilityDirective}
-            """)}
-            - 長期ゴール: 『{_framework.Goal.Title}』
-            {MafPromptSections.PurposeSection(_runtime.Settings, _framework)}
-            - 件名: {goal.Title}
-            - 狙い: {goal.Rationale}
-            - 期待する成果物: {goal.ExpectedArtifact}
-            - 使うスキル: {goal.SkillName ?? "（指定なし）"}
-            - 予算ステップ数: {goal.BudgetSteps}
-            {_runtime.Settings.ResolvedWorkFolders.PromptLine()}
-            {(toolNotes.Count == 0 ? string.Empty : "- ツールに関する注意:\n" + string.Join("\n", toolNotes.Select(n => $"  - {n}")))}
-            """, knowledgeSection);
-
-    /// <summary>
-    /// ワーカーの同一ゴール継続ターン用メッセージ。前回の作業内容・読み込んだ
-    /// ファイル・成果物はセッションの文脈に残っている前提で、やり直しや
-    /// 実現可能性の判断だけを伝える。読み直しや再抽出を繰り返させないことも
-    /// 明記する。実現可能性の判断後は、履歴内の旧ゴール・旧スキルと矛盾しないよう
-    /// 現在のゴールとスキルを明示する（Issue #29）。
-    /// </summary>
-    private static string BuildWorkerContinuationPrompt(
-        ShortTermGoal goal, string knowledgeSection,
-        string? feasibilityDirective = null) =>
-        MafAgentRuntime.WithKnowledge(!string.IsNullOrWhiteSpace(feasibilityDirective)
-            ? $"""
-                ゴールの実現可能性に関する指示（プランナーの判断）:
-                {feasibilityDirective}
-                現在の短期ゴールは次のとおりです（履歴内の旧いゴールの記述よりこちらを優先してください）:
-                - 件名: {goal.Title}
-                - 狙い: {goal.Rationale}
-                - 期待する成果物: {goal.ExpectedArtifact}
-                - 現在のスキル: {goal.SkillName ?? "（指定なし。ファイル基本ツールのみ）"}
-                前回の作業内容・読み込んだファイル・作成した成果物は、このセッションの
-                文脈に残っています。読み直しや再抽出は繰り返さず、上記の判断に従って
-                作業を進めてください。作業が終わったら、完了前に自分の作業を目的と
-                狙いに照らして自己確認し、結果を所定のJSON形式で返してください。
-                """
-            : """
-                上司役の応答により、この短期ゴールを再実行します。
-                前回の作業内容・読み込んだファイル・作成した成果物は、このセッションの
-                文脈に残っています。最初からやり直したり、同じファイルの読み直しや
-                再抽出を繰り返したりせず、現状を確認したうえで必要な作業だけを行って
-                ください。作業が終わったら、完了前に自分の作業を目的と狙いに照らして
-                自己確認し、結果を所定のJSON形式で返してください。
-                """, knowledgeSection);
-
-    /// <summary>
-    /// 前ゴールまでの文脈を引き継いだ次の短期ゴールの初回メッセージ（Issue #29）。
-    /// 棚卸しや現状把握をやり直させず、変化した分だけ確認させる。新しいゴールの
-    /// 内容・現在のスキル（履歴内の旧スキル記述と矛盾しないよう明示）を提示する。
-    /// </summary>
-    private string BuildWorkerNextGoalPrompt(
-        ShortTermGoal goal, IReadOnlyList<string> toolNotes,
-        string knowledgeSection, string? feasibilityDirective = null) =>
-        MafAgentRuntime.WithKnowledge($"""
-            前の短期ゴールまでの作業文脈（読み込んだファイル、棚卸し結果、作成した
-            成果物の状態）は、このセッションに引き継がれています。現状把握や棚卸しを
-            最初からやり直したり、同じファイルの読み直し・再抽出を繰り返したりせず、
-            変化した分だけ確認して、次の短期ゴールを実行してください。成果物は目的に
-            沿う形にし、非ゴールに踏み込まないでください。作業が終わったら、完了前に
-            自分の作業を目的と狙いに照らして自己確認し、品質の確認と修正も作業の中で
-            済ませてください。
-            {(string.IsNullOrWhiteSpace(feasibilityDirective) ? string.Empty : $"""
-            - ゴールの実現可能性に関する指示（プランナーの判断）:
-            {feasibilityDirective}
-            """)}
-            - 長期ゴール: 『{_framework.Goal.Title}』
-            {MafPromptSections.PurposeSection(_runtime.Settings, _framework)}
-            - 件名: {goal.Title}
-            - 狙い: {goal.Rationale}
-            - 期待する成果物: {goal.ExpectedArtifact}
-            - 現在のスキル: {goal.SkillName ?? "（指定なし。ファイル基本ツールのみ）"}（履歴内の旧いスキルの記述よりこちらを優先してください）
-            - 予算ステップ数: {goal.BudgetSteps}
-            {_runtime.Settings.ResolvedWorkFolders.PromptLine()}
-            {(toolNotes.Count == 0 ? string.Empty : "- ツールに関する注意:\n" + string.Join("\n", toolNotes.Select(n => $"  - {n}")))}
-            作業が終わったら、結果を所定のJSON形式で返してください。
-            """, knowledgeSection);
 
     /// <summary>
     /// 実行応答（JSON）の解釈結果。usage や steps は含まない

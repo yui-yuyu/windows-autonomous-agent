@@ -35,7 +35,8 @@ internal static class WorkerSessionKindExtensions
 /// ワーカーの継続セッション管理（Issue #53 続き）。所有者は組み立て側
 /// （レジストリ）で、WorkerRunner へ注入される。Runner は実行のたびに
 /// リース（<see cref="AcquireAsync"/>）を借りて「用意して」と頼み、
-/// プロンプト組み立て・実行・結果解釈だけを行う。保存・復元・履歴保持の
+/// 実行・結果解釈だけを行う（文面の組み立ては WorkerAgentFactory）。
+/// 保存・復元・履歴保持の
 /// 作り直し・無効化・破棄はここが担う。
 ///
 /// セッションはこの枠組み＋長期ゴールの版に紐づけ、短期ゴールをまたいで

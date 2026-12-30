@@ -29,7 +29,9 @@ namespace Agent.Core.Engine.Runners.Maf;
 ///   FrontDeskSessions が所有し、ここ（組み立て側）で作って注入する
 /// - VerifierRunner: 方向確認（独立セッション、ツールなし）
 /// - CuratorRunner: ナレッジ整理（手動トリガー）
-/// 指示文は Runners/Prompts 配下に役割ごとに置く。
+/// 指示文は Runners/Prompts 配下に役割ごとに置く。ただしワーカーの文面
+/// （指示文合成と kind で切り替わるターンプロンプト）は WorkerAgentFactory
+/// が持つ（Issue #53 続き）。
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner
 {
@@ -58,7 +60,7 @@ public sealed class MafAgentRunner : IAgentRunner
             {
                 var agentFactory = new WorkerAgentFactory(_runtime, framework);
                 var session = new WorkerSession(_runtime, framework, agentFactory);
-                return (new WorkerRunner(_runtime, framework, session), session);
+                return (new WorkerRunner(_runtime, framework, session, agentFactory), session);
             },
             // インスタンスが無い枠組みのアーカイブでは、ランナーを作らず
             // ワーカーセッションの保存ファイルだけを消す

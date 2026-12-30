@@ -105,7 +105,7 @@ internal sealed class FrontDeskSessions
         var chatClient = _runtime.CreateStoreDisabledChatClient();
         var options = new ChatClientAgentOptions
         {
-            Name = "FrontDesk",
+            Name = AgentNames.FrontDesk,
             ChatOptions = new ChatOptions
             {
                 Instructions = FrontDeskPrompts.ComposeInstructions(_runtime.Settings.ResolvedFrontPersona.Text),

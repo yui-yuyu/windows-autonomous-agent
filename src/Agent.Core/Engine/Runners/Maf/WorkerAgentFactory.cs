@@ -50,7 +50,7 @@ internal sealed class WorkerAgentFactory
         var chatClient = _runtime.CreateStoreDisabledChatClient();
         var options = new ChatClientAgentOptions
         {
-            Name = "Executor",
+            Name = AgentNames.Worker,
             ChatOptions = new ChatOptions
             {
                 Instructions = instructions,

@@ -101,7 +101,7 @@ internal sealed class PlannerSession
         var chatClient = _runtime.CreateStoreDisabledChatClient();
         var options = new ChatClientAgentOptions
         {
-            Name = "Planner",
+            Name = AgentNames.Planner,
             ChatOptions = new ChatOptions
             {
                 Instructions = PlannerPrompts.PlannerInstructions,

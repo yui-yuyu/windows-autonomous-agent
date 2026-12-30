@@ -33,22 +33,12 @@ public sealed record FrontReportRequest(
     IReadOnlyList<string> RecentHistoryLines,
     string FallbackText);
 
-/// <summary>窓口の境界（Issue #53）。会話1ターンと報告配達文の生成を担う。</summary>
+/// <summary>
+/// 窓口の境界（Issue #53）。会話1ターンと報告配達文の生成を担う。
+/// ツール呼び出しの途中経過は IAgentCallObserver へ通知される。
+/// </summary>
 public interface IFrontDeskRunner
 {
-    /// <summary>
-    /// 窓口エージェントが枠組みツール（add_goal 等）やナレッジツールを
-    /// 呼び出したときに発火する（窓口チャットのライブ更新用。Issue #28）。
-    /// 応答完了を待たず、呼び出しの開始時点で発火すること。購読側の例外で
-    /// ツール呼び出しを止めないよう、実装側は安全に発火すること。
-    /// 窓口ツールを持たない実装では発火しなくてよい。
-    /// </summary>
-    event Action<FrontDeskToolCallInfo>? FrontDeskToolCalled
-    {
-        add { }
-        remove { }
-    }
-
     /// <summary>
     /// 窓口エージェント（Phase C）と1ターン会話する。呼び出し側（FrontDeskService）が
     /// 状態スナップショットの材料として AgentState と現在のフェーズを渡し、窓口は

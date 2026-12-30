@@ -16,7 +16,9 @@ namespace Agent.Core.Engine.Runners.Maf;
 ///
 /// 役割ごとにクラスを分け（Issue #53）、このクラスは組み立てと委譲だけを担う:
 /// - MafAgentRuntime: クライアント生成、エージェント生成、単発実行、
-///   共有ナレッジ配布、イベント発火などの共有基盤（全インスタンスで共有）
+///   共有ナレッジ配布などの共有基盤（全インスタンスで共有）。
+///   計測の段取りは AgentCallExecutor、途中経過の通知先は組み立て側から
+///   注入される IAgentCallObserver（既定は RunnerEventHub）が担う
 /// - PlannerRunner / WorkerRunner: 枠組みごとのインスタンス。
 ///   レジストリ（FrameworkRunnerRegistry）が生成・保持し、アーカイブ時に
 ///   外してワーカーセッションを破棄する
@@ -34,10 +36,11 @@ public sealed class MafAgentRunner : IAgentRunner
     private readonly CuratorRunner _curator;
 
     public MafAgentRunner(
-        AgentSettings settings, PipelineTransport? transport = null, ToolSetup? toolSetup = null,
+        AgentSettings settings, IAgentCallObserver observer,
+        PipelineTransport? transport = null, ToolSetup? toolSetup = null,
         KnowledgeStore? knowledgeStore = null)
     {
-        _runtime = new MafAgentRuntime(settings, transport, toolSetup, knowledgeStore);
+        _runtime = new MafAgentRuntime(settings, observer, transport, toolSetup, knowledgeStore);
         _frameworkRunners = new FrameworkRunnerRegistry<PlannerRunner, WorkerRunner>(
             framework => new PlannerRunner(_runtime, framework),
             framework => new WorkerRunner(_runtime, framework),
@@ -47,7 +50,7 @@ public sealed class MafAgentRunner : IAgentRunner
             {
                 WorkerSessionFiles.Delete(
                     _runtime.Settings, frameworkId, ownedInMemory: false,
-                    _runtime.RaiseDiagnosticLog);
+                    _runtime.Observer.OnDiagnosticLog);
                 return Task.CompletedTask;
             });
         _frontDesk = new FrontDeskRunner(_runtime);
@@ -77,49 +80,6 @@ public sealed class MafAgentRunner : IAgentRunner
     {
         get => _frontDesk.FrontDeskActions;
         set => _frontDesk.FrontDeskActions = value;
-    }
-
-    /// <summary>継続セッションに関する診断通知（復元失敗、フォールバック等）。</summary>
-    public event Action<string>? DiagnosticLog
-    {
-        add => _runtime.DiagnosticLog += value;
-        remove => _runtime.DiagnosticLog -= value;
-    }
-
-    public event Action<AttemptStep>? StepRecorded
-    {
-        add => _runtime.StepRecorded += value;
-        remove => _runtime.StepRecorded -= value;
-    }
-
-    public event Action<TokenUsage>? ApiCallCompleted
-    {
-        add => _runtime.ApiCallCompleted += value;
-        remove => _runtime.ApiCallCompleted -= value;
-    }
-
-    public event Action<ApiCallTiming>? ApiCallMeasured
-    {
-        add => _runtime.ApiCallMeasured += value;
-        remove => _runtime.ApiCallMeasured -= value;
-    }
-
-    public event Action<CompactionDetectedInfo>? CompactionDetected
-    {
-        add => _runtime.CompactionDetected += value;
-        remove => _runtime.CompactionDetected -= value;
-    }
-
-    public event Action<KnowledgeDistributionInfo>? KnowledgeDistributed
-    {
-        add => _runtime.KnowledgeDistributed += value;
-        remove => _runtime.KnowledgeDistributed -= value;
-    }
-
-    public event Action<FrontDeskToolCallInfo>? FrontDeskToolCalled
-    {
-        add => _runtime.FrontDeskToolCalled += value;
-        remove => _runtime.FrontDeskToolCalled -= value;
     }
 
     // 検証者

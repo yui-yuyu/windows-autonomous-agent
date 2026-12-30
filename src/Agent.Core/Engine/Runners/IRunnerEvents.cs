@@ -15,10 +15,11 @@ public sealed record CompactionDetectedInfo(
     long? PostCompactionInputTokens);
 
 /// <summary>
-/// ランナー全体の途中経過イベント（Issue #53）。役割をまたぐ通知
+/// ランナー全体の途中経過イベントの購読側（Issue #53）。役割をまたぐ通知
 /// （ステップ記録・トークン・計測・圧縮・ナレッジ配布）を1箇所で購読できる
-/// ようにする。発火は任意であり、購読側の例外で実行を止めないよう、
-/// 実装側は安全に発火すること。
+/// ようにする。通知の発信側は IAgentCallObserver で、既定実装
+/// RunnerEventHub がこのイベント群として流す。発火は任意であり、購読側の
+/// 例外で実行を止めないよう、実装側は安全に発火すること。
 /// </summary>
 public interface IRunnerEvents
 {

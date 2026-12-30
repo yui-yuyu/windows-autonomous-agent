@@ -41,7 +41,7 @@ internal sealed class CuratorRunner : ICuratorRunner
                       "この分類は全文が見えていないため、knowledge_update による全文置換はしないでください）"
                     : string.Empty));
         }
-        _runtime.RaiseKnowledgeDistributed(new KnowledgeDistributionInfo(
+        _runtime.Observer.OnKnowledgeDistributed(new KnowledgeDistributionInfo(
             KnowledgeRole.Curator,
             categories.Select(c => c.Title).ToList(),
             Unchanged: false,

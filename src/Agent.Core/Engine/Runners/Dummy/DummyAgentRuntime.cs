@@ -1,61 +1,28 @@
-using Agent.Core.Engine.Cycle;
-using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 
 namespace Agent.Core.Engine.Runners.Dummy;
 
 /// <summary>
-/// ダミー実装の共有基盤（Issue #53）。共有ナレッジ配布の再現、合成計測記録、
-/// イベント発火を担い、役割別ダミーランナーが共通で使う。
+/// ダミー実装の共有基盤（Issue #53）。共有ナレッジ配布の再現と合成計測記録を
+/// 担い、役割別ダミーランナーが共通で使う。途中経過の通知先は本物と同じく
+/// 組み立て側から注入される IAgentCallObserver（Issue #53 続き）。
 /// </summary>
 internal sealed class DummyAgentRuntime
 {
     internal KnowledgeStore? Knowledge { get; }
-    private readonly string? _timingLogDirectory;
+
+    /// <summary>途中経過の通知先（例外は安全化ラッパーで飲み込む）。</summary>
+    internal IAgentCallObserver Observer { get; }
+
     private readonly Dictionary<KnowledgeRole, string> _knowledgeHashes = new();
 
-    internal DummyAgentRuntime(KnowledgeStore? knowledgeStore, string? timingLogDirectory)
+    internal DummyAgentRuntime(KnowledgeStore? knowledgeStore, IAgentCallObserver observer)
     {
         Knowledge = knowledgeStore;
-        _timingLogDirectory = timingLogDirectory;
+        Observer = new SafeAgentCallObserver(
+            observer ?? throw new ArgumentNullException(nameof(observer)));
     }
-
-    /// <summary>ダミーは文脈圧縮を持たないため発火しない。</summary>
-    public event Action<CompactionDetectedInfo>? CompactionDetected
-    {
-        add { }
-        remove { }
-    }
-
-    /// <summary>ナレッジ配布の通知を安全に発火する。</summary>
-    internal void RaiseKnowledgeDistributed(KnowledgeDistributionInfo info)
-    {
-        try
-        {
-            KnowledgeDistributed?.Invoke(info);
-        }
-        catch
-        {
-            // 通知の失敗で実行を止めない
-        }
-    }
-
-    /// <summary>API 呼び出し完了の通知を安全に発火する。</summary>
-    internal void RaiseApiCallCompleted(TokenUsage usage)
-    {
-        try
-        {
-            ApiCallCompleted?.Invoke(usage);
-        }
-        catch
-        {
-            // 通知の失敗で実行を止めない
-        }
-    }
-
-    /// <summary>API 呼び出し計測の通知（Issue #42。ダミーは決定的な合成記録を出す）。</summary>
-    public event Action<ApiCallTiming>? ApiCallMeasured;
 
     /// <summary>
     /// 計測経路の配線確認用に、API 呼び出し1回分の合成計測記録を出す
@@ -98,17 +65,13 @@ internal sealed class DummyAgentRuntime
                 RequestChars = breakdown.Sum(p => p.Chars),
                 ContextBreakdown = breakdown,
             };
-            TimingLog.AppendAll(_timingLogDirectory, new[] { timing });
-            ApiCallMeasured?.Invoke(timing);
+            Observer.OnApiCallMeasured(new[] { timing });
         }
         catch
         {
             // 計測の失敗で実行を止めない
         }
     }
-
-    /// <summary>役割へ共有ナレッジが配布されたときに発火する（可視化用）。</summary>
-    public event Action<KnowledgeDistributionInfo>? KnowledgeDistributed;
 
     /// <summary>
     /// 共有ナレッジの配布を再現する。タグに合う分類（本文のあるもの）を
@@ -132,7 +95,7 @@ internal sealed class DummyAgentRuntime
             var unchanged = _knowledgeHashes.TryGetValue(role, out var previous)
                             && previous == distribution.ContentHash;
             _knowledgeHashes[role] = distribution.ContentHash;
-            KnowledgeDistributed?.Invoke(new KnowledgeDistributionInfo(
+            Observer.OnKnowledgeDistributed(new KnowledgeDistributionInfo(
                 role, distribution.CategoryTitles, unchanged, DateTimeOffset.Now));
             return distribution.Section.Length;
         }
@@ -140,41 +103,6 @@ internal sealed class DummyAgentRuntime
         {
             // 通知・読み込みの失敗で実行を止めない
             return 0;
-        }
-    }
-
-    /// <summary>Execute 中にダミーステップが記録されるたびに発火する（ライブ更新用）。</summary>
-    public event Action<AttemptStep>? StepRecorded;
-
-    /// <summary>ダミーは API を呼ばないため発火しない。</summary>
-    public event Action<TokenUsage>? ApiCallCompleted;
-
-    /// <summary>ダミー窓口がツール相当の作用を行うときに発火する（窓口チャットのライブ更新用）。</summary>
-    public event Action<FrontDeskToolCallInfo>? FrontDeskToolCalled;
-
-    /// <summary>窓口ツール呼び出しの通知（例外は飲み込む）。</summary>
-    internal void RaiseFrontDeskToolCalled(string toolName)
-    {
-        try
-        {
-            FrontDeskToolCalled?.Invoke(new FrontDeskToolCallInfo(toolName));
-        }
-        catch
-        {
-            // 通知の失敗で作用を止めない
-        }
-    }
-
-    /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
-    internal void RaiseStepRecorded(AttemptStep step)
-    {
-        try
-        {
-            StepRecorded?.Invoke(step);
-        }
-        catch
-        {
-            // 通知の失敗で実行を止めない
         }
     }
 }

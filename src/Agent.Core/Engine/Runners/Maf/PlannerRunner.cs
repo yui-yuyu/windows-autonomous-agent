@@ -143,7 +143,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _runtime.RaiseDiagnosticLog(
+                _runtime.Observer.OnDiagnosticLog(
                     $"プランナーセッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
                 return null;
             }
@@ -186,7 +186,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _runtime.RaiseDiagnosticLog(
+            _runtime.Observer.OnDiagnosticLog(
                 $"プランナーセッションの保存に失敗しました（文脈はこのプロセス内でのみ継続します）: {ex.Message}");
         }
     }
@@ -215,32 +215,16 @@ internal sealed class PlannerRunner : IPlannerRunner
         try
         {
             var session = await EnsurePlannerSessionAsync(cancellationToken);
-            using var log = SessionLog.Begin(
-                _runtime.Settings.LogDirectory, $"planner-{operationKind}", "Planner",
-                _runtime.Settings.ResolvedModelName);
-            log.CompactionMarker = PlannerPrompts.PlannerCompactionMarker;
-            MafAgentRuntime.DeclarePromptChars(prompt);
-            AgentResponse response;
-            try
-            {
-                response = await _plannerAgent!.RunAsync(
-                    prompt, session, cancellationToken: cancellationToken);
-            }
-            finally
-            {
-                _runtime.EmitTimings(log);
-            }
-            // 圧縮の要約呼び出しも含めたスコープ合計で確定する
-            var usage = MafAgentRuntime.ResolveUsage(response.Usage, log, includeScopeTotal: true);
-            _runtime.RaiseApiCallCompleted(usage);
-            if (log.CompactionDetected)
-            {
+            var run = await _runtime.Executor.RunObservedAsync(
+                _plannerAgent!, session, prompt,
+                $"planner-{operationKind}", "Planner",
+                PlannerPrompts.PlannerCompactionMarker, CompactionRole.Planner,
+                includeScopeTotal: true, cancellationToken,
                 // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
-                _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix);
-                _runtime.RaiseCompactionDetected(CompactionRole.Planner, log);
-            }
+                onCompactionDetected: _ =>
+                    _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix));
             await SavePlannerSessionAsync(cancellationToken);
-            return (AgentResponseText.ExtractFinalText(response), usage);
+            return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
         }
         finally
         {
@@ -341,13 +325,13 @@ internal sealed class PlannerRunner : IPlannerRunner
             dto = MafJson.Parse<RoadmapDto>(text);
             if (dto is null)
             {
-                _runtime.RaiseDiagnosticLog("プランナーのロードマップ生成応答を解釈できなかったため、この回は単発セッションで再試行します。");
+                _runtime.Observer.OnDiagnosticLog("プランナーのロードマップ生成応答を解釈できなかったため、この回は単発セッションで再試行します。");
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             InvalidatePlannerSession();
-            _runtime.RaiseDiagnosticLog($"プランナーの継続セッションでエラーのため、ロードマップ生成は単発セッションで実行します: {ex.Message}");
+            _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、ロードマップ生成は単発セッションで実行します: {ex.Message}");
             dto = null;
             text = string.Empty;
             usage = TokenUsage.Zero;
@@ -428,13 +412,13 @@ internal sealed class PlannerRunner : IPlannerRunner
             dto = MafJson.Parse<RoadmapEvaluationDto>(text);
             if (dto is null)
             {
-                _runtime.RaiseDiagnosticLog("プランナーのロードマップ評価応答を解釈できなかったため、この回は単発セッションで再試行します。");
+                _runtime.Observer.OnDiagnosticLog("プランナーのロードマップ評価応答を解釈できなかったため、この回は単発セッションで再試行します。");
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             InvalidatePlannerSession();
-            _runtime.RaiseDiagnosticLog($"プランナーの継続セッションでエラーのため、ロードマップ評価は単発セッションで実行します: {ex.Message}");
+            _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、ロードマップ評価は単発セッションで実行します: {ex.Message}");
             dto = null;
             text = string.Empty;
             usage = TokenUsage.Zero;
@@ -533,12 +517,12 @@ internal sealed class PlannerRunner : IPlannerRunner
             {
                 return parsed;
             }
-            _runtime.RaiseDiagnosticLog("プランナーの提案応答を解釈できなかったため、この回は単発セッションで再試行します。");
+            _runtime.Observer.OnDiagnosticLog("プランナーの提案応答を解釈できなかったため、この回は単発セッションで再試行します。");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             InvalidatePlannerSession();
-            _runtime.RaiseDiagnosticLog($"プランナーの継続セッションでエラーのため、短期ゴール提案は単発セッションで実行します: {ex.Message}");
+            _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、短期ゴール提案は単発セッションで実行します: {ex.Message}");
         }
         var (text, usage) = await _runtime.RunOnceAsync(
             "propose", "Proposer", PlannerPrompts.ProposeInstructions,
@@ -635,7 +619,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             InvalidatePlannerSession();
-            _runtime.RaiseDiagnosticLog(
+            _runtime.Observer.OnDiagnosticLog(
                 $"サイクル結果のプランナーへの報告に失敗したため、この回の文脈蓄積はスキップします: {ex.Message}");
             return TokenUsage.Zero;
         }
@@ -664,7 +648,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             InvalidatePlannerSession();
-            _runtime.RaiseDiagnosticLog(
+            _runtime.Observer.OnDiagnosticLog(
                 $"上司指示のプランナーへの投入に失敗したため、この回の文脈蓄積はスキップします: {ex.Message}");
             return TokenUsage.Zero;
         }
@@ -713,12 +697,12 @@ internal sealed class PlannerRunner : IPlannerRunner
             {
                 return parsed;
             }
-            _runtime.RaiseDiagnosticLog("プランナーの実現可能性判断の応答を解釈できなかったため、この回は単発セッションで再試行します。");
+            _runtime.Observer.OnDiagnosticLog("プランナーの実現可能性判断の応答を解釈できなかったため、この回は単発セッションで再試行します。");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             InvalidatePlannerSession();
-            _runtime.RaiseDiagnosticLog(
+            _runtime.Observer.OnDiagnosticLog(
                 $"プランナーの継続セッションでエラーのため、実現可能性の判断は単発セッションで実行します: {ex.Message}");
         }
         var (text, usage) = await _runtime.RunOnceAsync(

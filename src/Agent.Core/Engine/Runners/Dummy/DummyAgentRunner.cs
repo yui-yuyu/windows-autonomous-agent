@@ -50,9 +50,9 @@ public sealed class DummyAgentRunner : IAgentRunner
     private readonly DummyCuratorRunner _curator;
 
     public DummyAgentRunner(
-        KnowledgeStore? knowledgeStore = null, string? timingLogDirectory = null)
+        IAgentCallObserver observer, KnowledgeStore? knowledgeStore = null)
     {
-        _runtime = new DummyAgentRuntime(knowledgeStore, timingLogDirectory);
+        _runtime = new DummyAgentRuntime(knowledgeStore, observer);
         // ダミーはセッション保存ファイルを持たないため、アーカイブ時の
         // ファイル削除コールバックは不要（インスタンスを外すだけ）
         _frameworkRunners = new FrameworkRunnerRegistry<DummyPlannerRunner, DummyWorkerRunner>(
@@ -86,42 +86,6 @@ public sealed class DummyAgentRunner : IAgentRunner
     {
         get => _frontDesk.FrontDeskActions;
         set => _frontDesk.FrontDeskActions = value;
-    }
-
-    public event Action<AttemptStep>? StepRecorded
-    {
-        add => _runtime.StepRecorded += value;
-        remove => _runtime.StepRecorded -= value;
-    }
-
-    public event Action<TokenUsage>? ApiCallCompleted
-    {
-        add => _runtime.ApiCallCompleted += value;
-        remove => _runtime.ApiCallCompleted -= value;
-    }
-
-    public event Action<ApiCallTiming>? ApiCallMeasured
-    {
-        add => _runtime.ApiCallMeasured += value;
-        remove => _runtime.ApiCallMeasured -= value;
-    }
-
-    public event Action<CompactionDetectedInfo>? CompactionDetected
-    {
-        add => _runtime.CompactionDetected += value;
-        remove => _runtime.CompactionDetected -= value;
-    }
-
-    public event Action<KnowledgeDistributionInfo>? KnowledgeDistributed
-    {
-        add => _runtime.KnowledgeDistributed += value;
-        remove => _runtime.KnowledgeDistributed -= value;
-    }
-
-    public event Action<FrontDeskToolCallInfo>? FrontDeskToolCalled
-    {
-        add => _runtime.FrontDeskToolCalled += value;
-        remove => _runtime.FrontDeskToolCalled -= value;
     }
 
     // 検証者

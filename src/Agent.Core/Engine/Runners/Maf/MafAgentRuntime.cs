@@ -1,6 +1,5 @@
 using System.ClientModel;
 using System.ClientModel.Primitives;
-using Agent.Core.Engine.Cycle;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
@@ -18,10 +17,11 @@ namespace Agent.Core.Engine.Runners.Maf;
 
 /// <summary>
 /// MAF 実装の共有基盤（Issue #53）。プロバイダのクライアント生成、
-/// store=false 構成のエージェント生成、単発実行、共有ナレッジの配布、
-/// イベント発火を担い、役割別ランナー（プランナー／ワーカー／窓口／
-/// 検証者／整理役）が共通で使う。役割ごとのセッションと指示文は
-/// 各ランナー側に置く。
+/// store=false 構成のエージェント生成、単発実行、共有ナレッジの配布を担い、
+/// 役割別ランナー（プランナー／ワーカー／窓口／検証者／整理役）が共通で
+/// 使う。役割ごとのセッションと指示文は各ランナー側に置く。
+/// 計測の段取りは AgentCallExecutor、途中経過の通知先は注入された
+/// IAgentCallObserver が担い、ここには置かない（Issue #53 続き）。
 /// </summary>
 internal sealed class MafAgentRuntime
 {
@@ -38,150 +38,13 @@ internal sealed class MafAgentRuntime
     private readonly Lazy<OpenAIClient> _client;
 
     /// <summary>
-    /// プランナーの継続セッションに関する診断通知（復元失敗、フォールバック等）。
-    /// サイクルを止めない代わりに、ここで利用側へ分かるようにする。
+    /// 途中経過の通知先（組み立て側から注入）。例外は安全化ラッパーで
+    /// 飲み込むため、通知の失敗で実行は止まらない。
     /// </summary>
-    public event Action<string>? DiagnosticLog;
+    internal IAgentCallObserver Observer { get; }
 
-    /// <summary>Execute 中にツール呼び出しが記録されるたびに発火する（ライブ更新用）。</summary>
-    public event Action<AttemptStep>? StepRecorded;
-
-    /// <summary>API 呼び出しが1回終わるたびに、その呼び出しの使用量で発火する（ライブ更新用）。</summary>
-    public event Action<TokenUsage>? ApiCallCompleted;
-
-    /// <summary>API 呼び出し1回分の計測が確定するたびに発火する（Issue #42）。</summary>
-    public event Action<ApiCallTiming>? ApiCallMeasured;
-
-    /// <summary>継続セッションの呼び出し中に文脈圧縮が発動したときに発火する（圧縮の可視化用）。</summary>
-    public event Action<CompactionDetectedInfo>? CompactionDetected;
-
-    /// <summary>役割へ共有ナレッジが配布されたときに発火する（可視化用）。</summary>
-    public event Action<KnowledgeDistributionInfo>? KnowledgeDistributed;
-
-    /// <summary>窓口が枠組みツール／ナレッジツールを呼び出したときに発火する（窓口チャットのライブ更新用）。</summary>
-    public event Action<FrontDeskToolCallInfo>? FrontDeskToolCalled;
-
-    /// <summary>診断通知を安全に発火する（購読側の例外で本体を止めない）。</summary>
-    internal void RaiseDiagnosticLog(string message)
-    {
-        try
-        {
-            DiagnosticLog?.Invoke(message);
-        }
-        catch
-        {
-            // 通知の失敗で実行を止めない
-        }
-    }
-
-    /// <summary>窓口ツール呼び出しの通知（ツールホストからのコールバック。例外は飲み込む）。</summary>
-    internal void RaiseFrontDeskToolCalled(string toolName)
-    {
-        try
-        {
-            FrontDeskToolCalled?.Invoke(new FrontDeskToolCallInfo(toolName));
-        }
-        catch
-        {
-            // 通知の失敗でツール呼び出しを止めない
-        }
-    }
-
-    /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
-    internal void RaiseCompactionDetected(CompactionRole role, SessionLog log)
-    {
-        try
-        {
-            CompactionDetected?.Invoke(new CompactionDetectedInfo(
-                role,
-                log.CompactionSummaryUsage?.InputTokens,
-                log.PostCompactionInputTokens));
-        }
-        catch
-        {
-            // 通知の失敗で実行を止めない
-        }
-    }
-
-    /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
-    internal void RaiseStepRecorded(AttemptStep step)
-    {
-        try
-        {
-            StepRecorded?.Invoke(step);
-        }
-        catch
-        {
-            // 通知の失敗で実行を止めない
-        }
-    }
-
-    /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
-    internal void RaiseApiCallCompleted(TokenUsage usage)
-    {
-        try
-        {
-            ApiCallCompleted?.Invoke(usage);
-        }
-        catch
-        {
-            // 通知の失敗で実行を止めない
-        }
-    }
-
-    /// <summary>
-    /// セッションログに溜まった計測記録を、イベント通知と計測ログ
-    /// （logs/timing-*.jsonl）へ流す（Issue #42）。失敗しても本体は止めない。
-    /// </summary>
-    internal void EmitTimings(SessionLog log)
-    {
-        try
-        {
-            var timings = log.Timings;
-            if (timings.Count == 0)
-            {
-                return;
-            }
-            TimingLog.AppendAll(Settings.LogDirectory, timings);
-            foreach (var timing in timings)
-            {
-                try
-                {
-                    ApiCallMeasured?.Invoke(timing);
-                }
-                catch
-                {
-                    // 通知の失敗で実行を止めない
-                }
-            }
-        }
-        catch
-        {
-            // 計測の失敗で実行を止めない
-        }
-    }
-
-    /// <summary>今回ターンのプロンプト文字数を計測スコープへ申告する。</summary>
-    internal static void DeclarePromptChars(string prompt)
-    {
-        if (TimingScope.Current is { } scope)
-        {
-            scope.PromptChars = prompt.Length;
-        }
-    }
-
-    /// <summary>購読側の例外で本体の処理を止めないための安全な発火。</summary>
-    internal void RaiseKnowledgeDistributed(KnowledgeDistributionInfo info)
-    {
-        try
-        {
-            KnowledgeDistributed?.Invoke(info);
-        }
-        catch
-        {
-            // 通知の失敗で実行を止めない
-        }
-    }
+    /// <summary>観測付き実行ラッパー（計測の段取りはここに集約）。</summary>
+    internal AgentCallExecutor Executor { get; }
 
     /// <summary>
     /// 役割へ渡す共有ナレッジの節を組み立てる。タグの合う分類だけを含め
@@ -203,7 +66,7 @@ internal sealed class MafAgentRuntime
         }
         catch (Exception ex)
         {
-            RaiseDiagnosticLog($"共有ナレッジの読み込みに失敗したため、配布なしで続行します: {ex.Message}");
+            Observer.OnDiagnosticLog($"共有ナレッジの読み込みに失敗したため、配布なしで続行します: {ex.Message}");
             return string.Empty;
         }
         if (distribution.CategoryTitles.Count == 0 && !includeIndex)
@@ -217,7 +80,7 @@ internal sealed class MafAgentRuntime
                         && previous == distribution.ContentHash;
             _knowledgeHashes[sessionKey] = distribution.ContentHash;
         }
-        RaiseKnowledgeDistributed(new KnowledgeDistributionInfo(
+        Observer.OnKnowledgeDistributed(new KnowledgeDistributionInfo(
             role, distribution.CategoryTitles, unchanged, DateTimeOffset.Now));
         if (!unchanged)
         {
@@ -260,10 +123,14 @@ internal sealed class MafAgentRuntime
     }
 
     internal MafAgentRuntime(
-        AgentSettings settings, PipelineTransport? transport = null, ToolSetup? toolSetup = null,
+        AgentSettings settings, IAgentCallObserver observer,
+        PipelineTransport? transport = null, ToolSetup? toolSetup = null,
         KnowledgeStore? knowledgeStore = null)
     {
         Settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        Observer = new SafeAgentCallObserver(
+            observer ?? throw new ArgumentNullException(nameof(observer)));
+        Executor = new AgentCallExecutor(Settings, Observer);
         _transport = transport;
         ToolSetup = toolSetup;
         Knowledge = knowledgeStore ?? new KnowledgeStore(Settings.ResolvedKnowledgeRoot);
@@ -426,52 +293,12 @@ internal sealed class MafAgentRuntime
         CancellationToken cancellationToken, string reasoningEffort, IList<AITool>? tools = null)
     {
         AIAgent agent = CreateAgent(name, instructions, tools, reasoningEffort);
-        using var log = SessionLog.Begin(
-            Settings.LogDirectory, sessionKind, name, Settings.ResolvedModelName);
         var session = await agent.CreateSessionAsync(cancellationToken);
-        DeclarePromptChars(prompt);
-        AgentResponse response;
-        try
-        {
-            response = await agent.RunAsync(prompt, session, cancellationToken: cancellationToken);
-        }
-        finally
-        {
-            EmitTimings(log);
-        }
-        var usage = ResolveUsage(response.Usage, log);
-        RaiseApiCallCompleted(usage);
-        return (AgentResponseText.ExtractFinalText(response), usage);
-    }
-
-    /// <summary>
-    /// 応答の UsageDetails とセッションログ（ボディ由来）の usage を突き合わせて確定する。
-    /// UsageDetails が取れなければボディ由来の合計を使い、取れていても
-    /// キャッシュ内訳の欠けた項目はボディ由来の値で補う（キャッシュライト対策）。
-    ///
-    /// includeScopeTotal（プランナー／窓口の継続セッション用）: 応答の UsageDetails は
-    /// エージェント自身の呼び出し（ツール往復を含む）を合算して返るが、CompactionProvider が
-    /// 裏側で別途に行う要約生成の呼び出しは含まれない（モック実測で確認済み）。一方、
-    /// セッションログはトランスポート層でスコープ内の全応答を記録するため、その合計には
-    /// 要約呼び出しも含まれる。そこで、usage を取得できた応答が複数ある場合は、
-    /// ログ合計と項目ごとの max を取って確定する。加算にしないのは、キャッシュライトの
-    /// ように FillCacheFrom 経由で既にログ由来の値が混ざっている項目があり、
-    /// 足すと二重計上になるため。単発セッションは従来どおり（対象外）。
-    /// </summary>
-    internal static TokenUsage ResolveUsage(
-        Microsoft.Extensions.AI.UsageDetails? details, SessionLog log, bool includeScopeTotal = false)
-    {
-        var usage = FromUsageDetails(details);
-        if (usage is null)
-        {
-            return log.TotalUsage.Normalized();
-        }
-        usage = usage.FillCacheFrom(log.TotalUsage);
-        if (includeScopeTotal && log.UsageResponseCount >= 2)
-        {
-            usage = usage.MaxWith(log.TotalUsage);
-        }
-        return usage.Normalized();
+        var run = await Executor.RunObservedAsync(
+            agent, session, prompt, sessionKind, name,
+            compactionMarker: null, compactionRole: null,
+            includeScopeTotal: false, cancellationToken);
+        return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
     }
 
     /// <summary>
@@ -495,43 +322,4 @@ internal sealed class MafAgentRuntime
         return new CompactionProvider(strategy);
     }
 #pragma warning restore MAAI001
-
-    /// <summary>
-    /// MAF の UsageDetails を TokenUsage に変換する。全て未設定なら null。
-    /// キャッシュリードは CachedInputTokenCount（Responses の cached_tokens 由来）。
-    /// キャッシュライトは専用プロパティが無いため AdditionalCounts の候補キーを探し、
-    /// 無ければ 0 のままにして呼び出し側でボディ由来の値にフォールバックさせる。
-    /// </summary>
-    private static TokenUsage? FromUsageDetails(Microsoft.Extensions.AI.UsageDetails? usage)
-    {
-        if (usage is null)
-        {
-            return null;
-        }
-        long cacheWrite = 0;
-        if (usage.AdditionalCounts is not null)
-        {
-            foreach (var key in new[]
-                     {
-                         "CacheWriteTokenCount", "CacheWriteTokens", "cache_write_tokens",
-                         "CacheWriteInputTokenCount",
-                     })
-            {
-                if (usage.AdditionalCounts.TryGetValue(key, out var value) && value > 0)
-                {
-                    cacheWrite = value;
-                    break;
-                }
-            }
-        }
-        var result = new TokenUsage(
-            usage.InputTokenCount ?? 0,
-            usage.OutputTokenCount ?? 0,
-            usage.TotalTokenCount ?? 0,
-            usage.CachedInputTokenCount ?? 0,
-            cacheWrite).Normalized();
-        return result.InputTokens == 0 && result.OutputTokens == 0 && result.TotalTokens == 0
-            ? null
-            : result;
-    }
 }

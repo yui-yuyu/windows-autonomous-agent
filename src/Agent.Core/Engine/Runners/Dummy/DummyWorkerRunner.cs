@@ -116,12 +116,12 @@ internal sealed class DummyWorkerRunner : IWorkerRunner
                     noteResult)));
         foreach (var step in result.Steps!)
         {
-            _runtime.RaiseStepRecorded(step);
+            _runtime.Observer.OnStepRecorded(step);
         }
         // ダミーは API を呼ばない（使用量 0）。ライブ更新の配線確認のため完了通知だけ出す
         try
         {
-            _runtime.RaiseApiCallCompleted(TokenUsage.Zero);
+            _runtime.Observer.OnApiCallCompleted(TokenUsage.Zero);
         }
         catch
         {

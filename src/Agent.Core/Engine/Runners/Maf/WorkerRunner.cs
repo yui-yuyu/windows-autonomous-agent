@@ -97,7 +97,7 @@ internal sealed class WorkerRunner : IWorkerRunner
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             InvalidateWorkerSession();
-            _runtime.RaiseDiagnosticLog(
+            _runtime.Observer.OnDiagnosticLog(
                 $"ワーカーの継続セッションでエラーのため、この回は単発セッションで実行します: {ex.Message}");
             return await ExecuteOneShotAsync(
                 goal, feasibilityDirective, cancellationToken);
@@ -134,16 +134,6 @@ internal sealed class WorkerRunner : IWorkerRunner
         var kind = await EnsureWorkerSessionAsync(goal, cancellationToken);
         var recorder = _workerRecorder!;
         recorder.BeginNewAttempt();
-        using var log = SessionLog.Begin(
-            _runtime.Settings.LogDirectory,
-            kind switch
-            {
-                WorkerSessionKind.New => "execute",
-                WorkerSessionKind.SameGoal => "execute-continue",
-                _ => "execute-next-goal",
-            },
-            "Executor", _runtime.Settings.ResolvedModelName);
-        log.CompactionMarker = WorkerPrompts.WorkerCompactionMarker;
         var knowledgeSection = _runtime.KnowledgeSectionFor(
             KnowledgeRole.Worker, WorkerKnowledgeKey());
         var prompt = kind switch
@@ -155,12 +145,23 @@ internal sealed class WorkerRunner : IWorkerRunner
             _ => BuildWorkerNextGoalPrompt(
                 goal, _workerToolNotes, knowledgeSection, feasibilityDirective),
         };
-        MafAgentRuntime.DeclarePromptChars(prompt);
-        AgentResponse response;
+        ObservedAgentRun run;
         try
         {
-            response = await _workerAgent!.RunAsync(
-                prompt, _workerSession!, cancellationToken: cancellationToken);
+            run = await _runtime.Executor.RunObservedAsync(
+                _workerAgent!, _workerSession!, prompt,
+                kind switch
+                {
+                    WorkerSessionKind.New => "execute",
+                    WorkerSessionKind.SameGoal => "execute-continue",
+                    _ => "execute-next-goal",
+                },
+                "Executor",
+                WorkerPrompts.WorkerCompactionMarker, CompactionRole.Worker,
+                includeScopeTotal: true, cancellationToken,
+                // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
+                onCompactionDetected: _ =>
+                    _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix));
         }
         catch (OperationCanceledException)
         {
@@ -169,27 +170,16 @@ internal sealed class WorkerRunner : IWorkerRunner
             InvalidateWorkerSession();
             throw;
         }
-        finally
-        {
-            _runtime.EmitTimings(log);
-        }
-        // 圧縮の要約呼び出しも含めたスコープ合計で確定する
-        var usage = MafAgentRuntime.ResolveUsage(response.Usage, log, includeScopeTotal: true);
-        _runtime.RaiseApiCallCompleted(usage);
-        if (log.CompactionDetected)
-        {
-            _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix);
-            _runtime.RaiseCompactionDetected(CompactionRole.Worker, log);
-        }
         await SaveWorkerSessionAsync(cancellationToken);
         var steps = recorder.Steps.ToList();
-        if (log.CompactionDetected)
+        if (run.CompactionDetected)
         {
             // 圧縮は呼び出しの冒頭で起きるため、ステップ列の先頭にマーカーを置く
             steps.Insert(0, CompactionMarker.CreateStep(
-                log.CompactionSummaryUsage?.InputTokens, log.PostCompactionInputTokens));
+                run.CompactionSummaryInputTokens, run.PostCompactionInputTokens));
         }
-        return ParseExecutionResult(AgentResponseText.ExtractFinalText(response), usage, steps);
+        return ParseExecutionResult(
+            AgentResponseText.ExtractFinalText(run.Response), run.Usage, steps);
     }
 
     /// <summary>
@@ -227,7 +217,7 @@ internal sealed class WorkerRunner : IWorkerRunner
         // 別枠組みの文脈は混ざらない）
         var recorder = new StepRecorder();
         // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
-        recorder.StepRecorded = _runtime.RaiseStepRecorded;
+        recorder.StepRecorded = _runtime.Observer.OnStepRecorded;
         var (agent, toolNotes) = await CreateWorkerAgentAsync(goal, recorder, cancellationToken);
         _workerAgent = agent;
         _workerRecorder = recorder;
@@ -276,10 +266,10 @@ internal sealed class WorkerRunner : IWorkerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _runtime.RaiseDiagnosticLog(
+            _runtime.Observer.OnDiagnosticLog(
                 $"スキル変更時にワーカー文脈を引き継げなかったため、新規セッションで続行します: {ex.Message}");
             var recorder = new StepRecorder();
-            recorder.StepRecorded = _runtime.RaiseStepRecorded;
+            recorder.StepRecorded = _runtime.Observer.OnStepRecorded;
             var (agent, toolNotes) = await CreateWorkerAgentAsync(
                 goal, recorder, cancellationToken);
             _workerAgent = agent;
@@ -385,7 +375,7 @@ internal sealed class WorkerRunner : IWorkerRunner
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _runtime.RaiseDiagnosticLog(
+                _runtime.Observer.OnDiagnosticLog(
                     $"ワーカーセッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
                 return null;
             }
@@ -430,7 +420,7 @@ internal sealed class WorkerRunner : IWorkerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _runtime.RaiseDiagnosticLog(
+            _runtime.Observer.OnDiagnosticLog(
                 $"ワーカーセッションの保存に失敗しました（文脈はこのプロセス内でのみ継続します）: {ex.Message}");
         }
     }
@@ -486,7 +476,7 @@ internal sealed class WorkerRunner : IWorkerRunner
             InvalidateWorkerSession();
             WorkerSessionFiles.Delete(
                 _runtime.Settings, FrameworkId, ownedInMemory,
-                _runtime.RaiseDiagnosticLog);
+                _runtime.Observer.OnDiagnosticLog);
         }
         finally
         {
@@ -626,7 +616,7 @@ internal sealed class WorkerRunner : IWorkerRunner
     {
         var stepRecorder = new StepRecorder();
         // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
-        stepRecorder.StepRecorded = _runtime.RaiseStepRecorded;
+        stepRecorder.StepRecorded = _runtime.Observer.OnStepRecorded;
         var (instructions, tools, toolNotes) = await BuildWorkerAgentPartsAsync(
             goal, stepRecorder, cancellationToken);
         var prompt = BuildWorkerFullPrompt(goal, toolNotes,

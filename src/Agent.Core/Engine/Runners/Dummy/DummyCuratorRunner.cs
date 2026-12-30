@@ -27,7 +27,7 @@ internal sealed class DummyCuratorRunner : ICuratorRunner
         var categories = _runtime.Knowledge.ListCategories();
         try
         {
-            _runtime.RaiseKnowledgeDistributed(new KnowledgeDistributionInfo(
+            _runtime.Observer.OnKnowledgeDistributed(new KnowledgeDistributionInfo(
                 KnowledgeRole.Curator,
                 categories.Select(c => c.Title).ToList(),
                 Unchanged: false,

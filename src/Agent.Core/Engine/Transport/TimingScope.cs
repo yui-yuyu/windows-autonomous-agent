@@ -50,6 +50,18 @@ internal sealed class TimingScope : IDisposable
     public static TimingScope Begin(string role, string operation) => new(role, operation);
 
     /// <summary>
+    /// 今回ターンのプロンプト文字数を現在のスコープへ申告する。実行直前に
+    /// 観測付き実行ラッパーが呼ぶ。スコープが開いていなければ何もしない。
+    /// </summary>
+    public static void DeclarePromptChars(string prompt)
+    {
+        if (CurrentScope.Value is { } scope)
+        {
+            scope.PromptChars = prompt.Length;
+        }
+    }
+
+    /// <summary>
     /// 差し込み部品の文字数を申告する（同じラベルは合算ではなく最大値を取る。
     /// フォールバックで組み立て直した場合に二重計上しないため）。
     /// スコープが開いていなければ何もしない。

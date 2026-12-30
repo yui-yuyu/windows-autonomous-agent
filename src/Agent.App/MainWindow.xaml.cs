@@ -71,13 +71,18 @@ public partial class MainWindow : System.Windows.Window
         // 無ければダミーにフォールバックする。Meta 選択時のキー欠落等は
         // ModelConfigurationError としてランナー名に表示し、黙ってダミーで
         // 動いている状態に気づけるようにする（Issue #46）
+        // 途中経過の通知先（計測・usage・圧縮・ナレッジ配布・診断等）は
+        // 組み立て側で生成してランナーへ注入し、購読もこちらで行う
+        // （Issue #53 続き）。計測ログファイルへの追記もこの観測先が担う
+        var observer = new RunnerEventHub(_settings.LogDirectory);
         IAgentRunner runner = _settings.HasModelConfiguration
-            ? new MafAgentRunner(_settings, toolSetup: _toolSetup, knowledgeStore: _knowledge)
-            : new DummyAgentRunner(_knowledge, _settings.LogDirectory);
-        if (runner is MafAgentRunner mafRunner)
+            ? new MafAgentRunner(
+                _settings, observer, toolSetup: _toolSetup, knowledgeStore: _knowledge)
+            : new DummyAgentRunner(observer, _knowledge);
+        if (runner is MafAgentRunner)
         {
-            // プランナーの継続セッションの診断（復元失敗・単発フォールバック等）を画面にも出す
-            mafRunner.DiagnosticLog += message => Dispatcher.Invoke(
+            // 継続セッションの診断（復元失敗・単発フォールバック等）を画面にも出す
+            observer.DiagnosticLog += message => Dispatcher.Invoke(
                 () => StatusText.Text = $"状態: {message}");
         }
         _runnerName = runner is MafAgentRunner
@@ -90,10 +95,11 @@ public partial class MainWindow : System.Windows.Window
         // 利用側へは役割別インターフェースだけを渡す（Issue #53）。
         // プランナー／ワーカーは枠組みごとのインスタンスのため、
         // エンジンとブリッジへはレジストリを渡し、対象枠組みのものを
-        // 都度取得させる。検証者・整理役・イベントは複合ファサードが直接担う
+        // 都度取得させる。検証者・整理役は複合ファサードが直接担い、
+        // 途中経過イベントは観測先（RunnerEventHub）から購読する
         _engine = new GoalCycleEngine(
             frameworkRunners: runner, verifier: runner,
-            curator: runner, runnerEvents: runner,
+            curator: runner, runnerEvents: observer,
             _state, _settings.ResolvedMaxFeasibilityRounds,
             stagnationCycleLimit: _settings.ResolvedStagnationCycleLimit,
             frameworksRoot: _settings.ResolvedFrameworksRoot);
@@ -133,7 +139,7 @@ public partial class MainWindow : System.Windows.Window
             await SaveStateAsync();
         });
         // 窓口チャットのライブ更新: ツール呼び出し中であることをプレースホルダへ反映する
-        runner.FrontDeskToolCalled += info => Dispatcher.BeginInvoke(
+        observer.FrontDeskToolCalled += info => Dispatcher.BeginInvoke(
             () => OnFrontDeskToolCalled(info));
         _engine.ReportProduced += OnReportProduced;
         _engine.Log += message => Dispatcher.Invoke(

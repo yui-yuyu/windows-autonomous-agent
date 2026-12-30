@@ -73,10 +73,13 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
                     : (FrontDeskActions is null
                             ? new List<AITool>()
                             : FrontDeskToolBuilder.Build(
-                                FrontDeskActions, _runtime.RaiseFrontDeskToolCalled, channel))
+                                FrontDeskActions,
+                                toolName => _runtime.Observer.OnFrontDeskToolCalled(
+                                    new FrontDeskToolCallInfo(toolName)), channel))
                         .Concat(KnowledgeToolBuilder.Build(
                                 _runtime.Knowledge, KnowledgeRole.Front,
-                                onToolCalled: _runtime.RaiseFrontDeskToolCalled,
+                                onToolCalled: toolName => _runtime.Observer.OnFrontDeskToolCalled(
+                                    new FrontDeskToolCallInfo(toolName)),
                                 // 本文は毎ターン配布せず目次だけ渡すため、
                                 // 必要な分類は knowledge_read で引けるようにする
                                 includeRead: true)
@@ -150,7 +153,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _runtime.RaiseDiagnosticLog(
+            _runtime.Observer.OnDiagnosticLog(
                 $"窓口セッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
             return null;
         }
@@ -189,7 +192,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _runtime.RaiseDiagnosticLog(
+            _runtime.Observer.OnDiagnosticLog(
                 $"窓口セッションの保存に失敗しました（文脈はこのプロセス内でのみ継続します）: {ex.Message}");
         }
     }
@@ -226,34 +229,19 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
                 ? (agentOverride!, await agentOverride!.CreateSessionAsync(cancellationToken))
                 : await EnsureFrontSessionAsync(conversation, cancellationToken);
             var agent = agentOverride ?? sessionAgent;
-            using var log = SessionLog.Begin(
-                _runtime.Settings.LogDirectory, logKind, "FrontDesk",
-                _runtime.Settings.ResolvedModelName);
-            log.CompactionMarker = FrontDeskPrompts.FrontCompactionMarker;
-            MafAgentRuntime.DeclarePromptChars(prompt);
-            AgentResponse response;
-            try
-            {
-                response = await agent.RunAsync(
-                    prompt, session, cancellationToken: cancellationToken);
-            }
-            finally
-            {
-                _runtime.EmitTimings(log);
-            }
-            // 圧縮の要約呼び出しも含めたスコープ合計で確定する
-            var usage = MafAgentRuntime.ResolveUsage(response.Usage, log, includeScopeTotal: true);
-            _runtime.RaiseApiCallCompleted(usage);
-            if (log.CompactionDetected && !ephemeralSession)
-            {
-                _runtime.ForgetKnowledgeDistribution($"front:{conversation.ConversationKey}");
-                _runtime.RaiseCompactionDetected(CompactionRole.FrontDesk, log);
-            }
+            var run = await _runtime.Executor.RunObservedAsync(
+                agent, session, prompt, logKind, "FrontDesk",
+                FrontDeskPrompts.FrontCompactionMarker,
+                // 使い捨てセッションでは圧縮検出を通知しない（従来どおり）
+                ephemeralSession ? null : CompactionRole.FrontDesk,
+                includeScopeTotal: true, cancellationToken,
+                onCompactionDetected: _ => _runtime.ForgetKnowledgeDistribution(
+                    $"front:{conversation.ConversationKey}"));
             if (!ephemeralSession)
             {
                 await SaveFrontSessionAsync(conversation.ConversationKey, cancellationToken);
             }
-            return (AgentResponseText.ExtractFinalText(response), usage);
+            return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
         }
         finally
         {
@@ -300,7 +288,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             InvalidateFrontSession(conversation.ConversationKey);
-            _runtime.RaiseDiagnosticLog(
+            _runtime.Observer.OnDiagnosticLog(
                 $"窓口の継続セッションでエラーのため、この回は単発セッションで応答します: " +
                 $"{ex.GetType().Name}: {ex.Message}");
             try
@@ -401,7 +389,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // 使い捨てセッションのため、通常会話のセッションは無効化しない
-            _runtime.RaiseDiagnosticLog(
+            _runtime.Observer.OnDiagnosticLog(
                 $"配達文の生成に失敗したため、決定的な報告文へフォールバックします: {ex.Message}");
             return null;
         }

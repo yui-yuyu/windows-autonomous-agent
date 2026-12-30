@@ -114,30 +114,30 @@ internal sealed class DummyFrontDeskRunner : IFrontDeskRunner
             string? toolResult = null;
             if (_runtime.Knowledge is not null && Allowed("knowledge_read") && text.Contains("ナレッジ一覧"))
             {
-                _runtime.RaiseFrontDeskToolCalled("knowledge_read");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("knowledge_read"));
                 toolResult = BuildDummyKnowledgeIndex();
             }
             else if (_runtime.Knowledge is not null && Allowed("knowledge_append")
                      && TryParseRegistryCommand(text, "ナレッジ追記") is { } appendSpec)
             {
-                _runtime.RaiseFrontDeskToolCalled("knowledge_append");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("knowledge_append"));
                 toolResult = AppendDummyKnowledge(appendSpec);
             }
             else if (Allowed("get_framework_report")
                      && (text.Contains("実施内容") || text.Contains("報告確認")))
             {
-                _runtime.RaiseFrontDeskToolCalled("get_framework_report");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("get_framework_report"));
                 toolResult = await bridge.GetFrameworkReportAsync(null, cancellationToken);
             }
             else if (Allowed("list_goals") && text.Contains("ゴール一覧"))
             {
-                _runtime.RaiseFrontDeskToolCalled("list_goals");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("list_goals"));
                 toolResult = await bridge.ListGoalsAsync(cancellationToken);
             }
             else if (Allowed("add_goal")
                      && TryParseRegistryCommand(text, "ゴール追加") is { } addTitle)
             {
-                _runtime.RaiseFrontDeskToolCalled("add_goal");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("add_goal"));
                 var (title, purpose) = SplitDummyGoalTitleAndPurpose(addTitle);
                 toolResult = await bridge.AddGoalAsync(
                     title, null, purpose, cancellationToken);
@@ -145,7 +145,7 @@ internal sealed class DummyFrontDeskRunner : IFrontDeskRunner
             else if (Allowed("reopen_goal")
                      && TryParseRegistryCommand(text, "ゴール再開") is { } reopenTitle)
             {
-                _runtime.RaiseFrontDeskToolCalled("reopen_goal");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("reopen_goal"));
                 toolResult = await bridge.ReopenGoalAsync(
                     reopenTitle, null, null, "追加の依頼による再開（ダミー窓口）",
                     new GoalPurpose(), cancellationToken);
@@ -153,7 +153,7 @@ internal sealed class DummyFrontDeskRunner : IFrontDeskRunner
             else if (Allowed("derive_goal")
                      && TryParseRegistryCommand(text, "派生追加") is { } deriveSpec)
             {
-                _runtime.RaiseFrontDeskToolCalled("derive_goal");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("derive_goal"));
                 var parts = deriveSpec.Split('|', 2,
                     StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                 toolResult = parts.Length == 2
@@ -164,36 +164,36 @@ internal sealed class DummyFrontDeskRunner : IFrontDeskRunner
             else if (Allowed("switch_goal")
                      && TryParseRegistryCommand(text, "切り替え") is { } switchTitle)
             {
-                _runtime.RaiseFrontDeskToolCalled("switch_goal");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("switch_goal"));
                 toolResult = await bridge.SwitchGoalAsync(switchTitle, cancellationToken);
             }
             else if (Allowed("archive_goal")
                      && TryParseRegistryCommand(text, "アーカイブ") is { } archiveTitle)
             {
-                _runtime.RaiseFrontDeskToolCalled("archive_goal");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("archive_goal"));
                 toolResult = await bridge.ArchiveGoalAsync(archiveTitle, cancellationToken);
             }
             else if (Allowed("list_schedules") && text.Contains("スケジュール一覧"))
             {
-                _runtime.RaiseFrontDeskToolCalled("list_schedules");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("list_schedules"));
                 toolResult = await bridge.ListSchedulesAsync(cancellationToken);
             }
             else if (Allowed("add_schedule")
                      && TryParseRegistryCommand(text, "スケジュール追加") is { } scheduleSpec)
             {
-                _runtime.RaiseFrontDeskToolCalled("add_schedule");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("add_schedule"));
                 toolResult = await AddDummyScheduleAsync(bridge, scheduleSpec, cancellationToken);
             }
             else if (Allowed("cancel_schedule")
                      && TryParseRegistryCommand(text, "スケジュール取消") is { } cancelTitle)
             {
-                _runtime.RaiseFrontDeskToolCalled("cancel_schedule");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("cancel_schedule"));
                 toolResult = await bridge.CancelScheduleAsync(cancelTitle, cancellationToken);
             }
             else if (Allowed("update_goal_purpose")
                      && TryParseRegistryCommand(text, "目的更新") is { } purposeWhy)
             {
-                _runtime.RaiseFrontDeskToolCalled("update_goal_purpose");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("update_goal_purpose"));
                 // アクティブな枠組みの目的（Why）を部分更新する（深掘りの再現は本物の窓口が担う）
                 toolResult = await bridge.UpdateGoalPurposeAsync(
                     null, new GoalPurpose { Why = purposeWhy }, cancellationToken);
@@ -208,29 +208,29 @@ internal sealed class DummyFrontDeskRunner : IFrontDeskRunner
                     SupervisorResponseKind.UpdateGoal => "update_goal",
                     _ => "approve",
                 };
-                _runtime.RaiseFrontDeskToolCalled("respond_attention");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("respond_attention"));
                 toolResult = await bridge.RespondAttentionAsync(actionKey, note, cancellationToken);
             }
             else if (Allowed("inject_directive") && instruction is not null)
             {
-                _runtime.RaiseFrontDeskToolCalled("inject_directive");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("inject_directive"));
                 toolResult = await bridge.InjectDirectiveAsync(instruction, cancellationToken);
             }
             else if (Allowed("cancel_current_activity")
                      && (text.Contains("中止") || text.Contains("止めて")))
             {
-                _runtime.RaiseFrontDeskToolCalled("cancel_current_activity");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("cancel_current_activity"));
                 toolResult = await bridge.CancelCurrentActivityAsync(
                     "上司指示による中止（窓口チャット）", cancellationToken);
             }
             else if (Allowed("pause_framework") && text.Contains("一時停止"))
             {
-                _runtime.RaiseFrontDeskToolCalled("pause_framework");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("pause_framework"));
                 toolResult = await bridge.PauseFrameworkAsync(cancellationToken);
             }
             else if (Allowed("resume_framework") && text.Contains("再開"))
             {
-                _runtime.RaiseFrontDeskToolCalled("resume_framework");
+                _runtime.Observer.OnFrontDeskToolCalled(new FrontDeskToolCallInfo("resume_framework"));
                 toolResult = await bridge.ResumeFrameworkAsync(cancellationToken);
             }
 

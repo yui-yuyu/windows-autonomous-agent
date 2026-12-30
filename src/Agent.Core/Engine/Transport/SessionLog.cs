@@ -105,7 +105,7 @@ internal sealed class SessionLog : IDisposable
     /// usage を取得できたレスポンスの件数。トランスポート層で記録するため、
     /// エージェント実行の裏側で走る文脈圧縮の要約呼び出しなど、応答 UsageDetails に
     /// 含まれない呼び出しも含まれる。usage 確定時に「スコープ内で複数応答があったか」
-    /// の判定に使う（MafAgentRunner.ResolveUsage 参照）。
+    /// の判定に使う（AgentCallExecutor の usage 確定 参照）。
     /// </summary>
     public int UsageResponseCount { get; private set; }
 

@@ -328,9 +328,14 @@ internal sealed class PlannerRunner : IPlannerRunner
                 "【依頼種別: 短期ゴール提案】\n" + MafAgentRuntime.WithKnowledge(body,
                     _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, _session.KnowledgeKey)),
                 cancellationToken);
-            if (TryParseProposals(plannerText, plannerUsage) is { } parsed)
+            if (TryParseProposals(plannerText) is { } parsed)
             {
-                return parsed;
+                return new ProposalsResult(
+                    parsed.Proposals, plannerUsage,
+                    parsed.LongTermGoalChangeProposal,
+                    parsed.ProposedGoalTitle,
+                    parsed.ProposedGoalDescription,
+                    parsed.RoadmapRevision);
             }
             _runtime.Observer.OnDiagnosticLog("プランナーの提案応答を解釈できなかったため、この回は単発セッションで再試行します。");
         }
@@ -344,23 +349,40 @@ internal sealed class PlannerRunner : IPlannerRunner
             AgentCallKind.PlannerProposalOneShot, PlannerPrompts.ProposeInstructions,
             MafAgentRuntime.WithKnowledge(body, _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, MafAgentRuntime.OneShotKnowledgeKey())),
             cancellationToken, _runtime.Settings.ResolvedReasoningEffortPlanner);
-        return TryParseProposals(text, usage)
+        var parsedProposals = TryParseProposals(text)
             ?? throw new InvalidOperationException(
                 $"短期ゴール候補の応答をJSONとして解釈できませんでした: {MafJson.Truncate(text)}");
+        return new ProposalsResult(
+            parsedProposals.Proposals, usage,
+            parsedProposals.LongTermGoalChangeProposal,
+            parsedProposals.ProposedGoalTitle,
+            parsedProposals.ProposedGoalDescription,
+            parsedProposals.RoadmapRevision);
     }
+
+    /// <summary>
+    /// 提案応答の解釈結果。usage は含まない
+    /// （ProposalsResult への組み立ては呼び出し側が行う）。
+    /// </summary>
+    private sealed record ParsedProposals(
+        IReadOnlyList<ShortTermGoalProposal> Proposals,
+        string? LongTermGoalChangeProposal = null,
+        string? ProposedGoalTitle = null,
+        string? ProposedGoalDescription = null,
+        RoadmapRevisionProposal? RoadmapRevision = null);
 
     /// <summary>
     /// 提案応答をパースする。新形式（オブジェクト: proposals＋roadmapRevision 等）と
     /// 旧形式（候補のJSON配列）の両方を受ける。解釈できなければ null。
     /// </summary>
-    private static ProposalsResult? TryParseProposals(string text, TokenUsage usage)
+    private static ParsedProposals? TryParseProposals(string text)
     {
         var obj = MafJson.Parse<ProposalsDto>(text);
         if (obj is not null && obj.Proposals is not null)
         {
             var proposals = obj.Proposals.Select(ToProposal).ToList();
-            return new ProposalsResult(
-                proposals, usage,
+            return new ParsedProposals(
+                proposals,
                 string.IsNullOrWhiteSpace(obj.LongTermGoalChangeProposal)
                     ? null : obj.LongTermGoalChangeProposal,
                 obj.ProposedGoalTitle,
@@ -370,7 +392,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         var arr = MafJson.Parse<List<ProposalDto>>(text);
         if (arr is not null)
         {
-            return new ProposalsResult(arr.Select(ToProposal).ToList(), usage);
+            return new ParsedProposals(arr.Select(ToProposal).ToList());
         }
         return null;
     }
@@ -510,9 +532,13 @@ internal sealed class PlannerRunner : IPlannerRunner
                 "【依頼種別: ゴールの実現可能性判断】\n" + MafAgentRuntime.WithKnowledge(body,
                     _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, _session.KnowledgeKey)),
                 cancellationToken);
-            if (TryParseFeasibilityJudgment(plannerText, plannerUsage) is { } parsed)
+            if (TryParseFeasibilityJudgment(plannerText) is { } parsed)
             {
-                return parsed;
+                return new GoalFeasibilityJudgment(
+                    parsed.Decision, parsed.Reason, plannerUsage,
+                    parsed.RevisedExpectedArtifact,
+                    parsed.RevisedRationale,
+                    parsed.NewSkillName);
             }
             _runtime.Observer.OnDiagnosticLog("プランナーの実現可能性判断の応答を解釈できなかったため、この回は単発セッションで再試行します。");
         }
@@ -527,16 +553,32 @@ internal sealed class PlannerRunner : IPlannerRunner
             AgentCallKind.PlannerFeasibilityOneShot, PlannerPrompts.FeasibilityInstructions,
             MafAgentRuntime.WithKnowledge(body, _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, MafAgentRuntime.OneShotKnowledgeKey())),
             cancellationToken, _runtime.Settings.ResolvedReasoningEffortPlanner);
-        return TryParseFeasibilityJudgment(text, usage)
-               ?? new GoalFeasibilityJudgment(
-                   CriteriaFeasibilityDecision.Rejected,
-                   "実現可能性の判断応答を解釈できなかったため、安全側として申告を退けてそのまま実行させます。",
-                   usage);
+        var parsedJudgment = TryParseFeasibilityJudgment(text);
+        return parsedJudgment is null
+            ? new GoalFeasibilityJudgment(
+                CriteriaFeasibilityDecision.Rejected,
+                "実現可能性の判断応答を解釈できなかったため、安全側として申告を退けてそのまま実行させます。",
+                usage)
+            : new GoalFeasibilityJudgment(
+                parsedJudgment.Decision, parsedJudgment.Reason, usage,
+                parsedJudgment.RevisedExpectedArtifact,
+                parsedJudgment.RevisedRationale,
+                parsedJudgment.NewSkillName);
     }
 
+    /// <summary>
+    /// 実現可能性の判断応答の解釈結果。usage は含まない
+    /// （GoalFeasibilityJudgment への組み立ては呼び出し側が行う）。
+    /// </summary>
+    private sealed record ParsedFeasibilityJudgment(
+        CriteriaFeasibilityDecision Decision,
+        string Reason,
+        string? RevisedExpectedArtifact = null,
+        string? RevisedRationale = null,
+        string? NewSkillName = null);
+
     /// <summary>実現可能性の判断応答をパースする。解釈できなければ null。</summary>
-    private static GoalFeasibilityJudgment? TryParseFeasibilityJudgment(
-        string text, TokenUsage usage)
+    private static ParsedFeasibilityJudgment? TryParseFeasibilityJudgment(string text)
     {
         var dto = MafJson.Parse<FeasibilityJudgmentDto>(text);
         if (dto is null || string.IsNullOrWhiteSpace(dto.Decision))
@@ -556,10 +598,9 @@ internal sealed class PlannerRunner : IPlannerRunner
         {
             return null;
         }
-        return new GoalFeasibilityJudgment(
+        return new ParsedFeasibilityJudgment(
             decision.Value,
             string.IsNullOrWhiteSpace(dto.Reason) ? "（理由の記載なし）" : dto.Reason.Trim(),
-            usage,
             string.IsNullOrWhiteSpace(dto.RevisedExpectedArtifact)
                 ? null : dto.RevisedExpectedArtifact.Trim(),
             string.IsNullOrWhiteSpace(dto.RevisedRationale)

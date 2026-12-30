@@ -116,8 +116,20 @@ internal sealed class WorkerRunner : IWorkerRunner
             steps.Insert(0, CompactionMarker.CreateStep(
                 run.CompactionSummaryInputTokens, run.PostCompactionInputTokens));
         }
-        return ParseExecutionResult(
-            AgentResponseText.ExtractFinalText(run.Response), run.Usage, steps);
+        var text = AgentResponseText.ExtractFinalText(run.Response);
+        var parsed = TryParseExecutionResponse(text);
+        // パース不能な実行結果は「失敗」として返し、確認待ちへ倒す。
+        // usage と steps の合流（ExecutionResult の組み立て）はここで行う
+        return parsed is null
+            ? new ExecutionResult(
+                Succeeded: false,
+                Summary: $"実行結果の応答をJSONとして解釈できませんでした: {MafJson.Truncate(text)}",
+                Evidence: Array.Empty<string>(),
+                Usage: run.Usage,
+                Steps: steps)
+            : new ExecutionResult(
+                parsed.Succeeded, parsed.Summary, parsed.Evidence,
+                run.Usage, steps, parsed.Declarations);
     }
 
     private string BuildWorkerFullPrompt(
@@ -208,20 +220,23 @@ internal sealed class WorkerRunner : IWorkerRunner
             作業が終わったら、結果を所定のJSON形式で返してください。
             """, knowledgeSection);
 
-    /// <summary>実行応答（JSON）を ExecutionResult へ変換する。解釈できない場合は失敗として返す。</summary>
-    private static ExecutionResult ParseExecutionResult(
-        string text, TokenUsage usage, IReadOnlyList<AttemptStep> steps)
+    /// <summary>
+    /// 実行応答（JSON）の解釈結果。usage や steps は含まない
+    /// （ExecutionResult への組み立ては呼び出し側が行う）。
+    /// </summary>
+    private sealed record ParsedExecutionResponse(
+        bool Succeeded,
+        string Summary,
+        IReadOnlyList<string> Evidence,
+        IReadOnlyList<CriteriaInfeasibilityDeclaration>? Declarations);
+
+    /// <summary>実行応答（JSON）をパースする。解釈できなければ null。</summary>
+    private static ParsedExecutionResponse? TryParseExecutionResponse(string text)
     {
         var dto = MafJson.Parse<ExecutionDto>(text);
         if (dto is null)
         {
-            // パース不能な実行結果は「失敗」として返し、確認待ちへ倒す
-            return new ExecutionResult(
-                Succeeded: false,
-                Summary: $"実行結果の応答をJSONとして解釈できませんでした: {MafJson.Truncate(text)}",
-                Evidence: Array.Empty<string>(),
-                Usage: usage,
-                Steps: steps);
+            return null;
         }
         var declarations = (dto.InfeasibleGoal ?? dto.InfeasibleCriteria)?
             .Where(d => !string.IsNullOrWhiteSpace(d.Target ?? d.Criterion))
@@ -231,8 +246,8 @@ internal sealed class WorkerRunner : IWorkerRunner
                 Reason = d.Reason?.Trim() ?? string.Empty,
             })
             .ToList();
-        return new ExecutionResult(
-            dto.Succeeded, dto.Summary, dto.Evidence, usage, steps,
+        return new ParsedExecutionResponse(
+            dto.Succeeded, dto.Summary, dto.Evidence,
             declarations is { Count: > 0 } ? declarations : null);
     }
 

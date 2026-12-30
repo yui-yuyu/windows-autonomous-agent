@@ -50,13 +50,15 @@ internal sealed class AgentCallExecutor
     /// </summary>
     internal async Task<ObservedAgentRun> RunObservedAsync(
         AIAgent agent, AgentSession session, string prompt,
-        string logKind, string role,
+        AgentCallKind callKind,
         string? compactionMarker, CompactionRole? compactionRole,
         bool includeScopeTotal, CancellationToken cancellationToken,
         Action<CompactionDetectedInfo>? onCompactionDetected = null)
     {
+        var observation = callKind.Observation();
         using var log = SessionLog.Begin(
-            _settings.LogDirectory, logKind, role, _settings.ResolvedModelName);
+            _settings.LogDirectory, observation.LogKind, observation.RoleName,
+            _settings.ResolvedModelName);
         log.CompactionMarker = compactionMarker;
         TimingScope.DeclarePromptChars(prompt);
         AgentResponse response;

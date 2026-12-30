@@ -48,7 +48,7 @@ internal sealed class WorkerRunner : IWorkerRunner
         ShortTermGoal goal, string? feasibilityDirective,
         CancellationToken cancellationToken)
     {
-        using var timingScope = TimingScope.Begin("ワーカー", "実行");
+        using var timingScope = AgentCallKind.WorkerExecuteNew.BeginTimingScope();
         using var lease = await _session.AcquireAsync(cancellationToken);
         try
         {
@@ -68,9 +68,8 @@ internal sealed class WorkerRunner : IWorkerRunner
     /// ワーカーの継続セッションで実行する。セッションが新規なら初回
     /// ターンのフルプロンプト、同じゴールの継続ならやり直しや申告への判断を伝える
     /// 継続メッセージ、次のゴールなら文脈引き継ぎを前提に新しいゴールを提示する
-    /// メッセージで再開する。実行後はセッションを保存する。セッションログの
-    /// 種別は execute（初回）／execute-continue（同一ゴール継続）／
-    /// execute-next-goal（次ゴール）とする。
+    /// メッセージで再開する。実行後はセッションを保存する。セッション種別は
+    /// 呼び出し種別へ対応付けて観測側へ渡し、ログ上で区別できるようにする。
     /// </summary>
     private async Task<ExecutionResult> ExecuteWithSessionAsync(
         WorkerSession.Lease lease,
@@ -96,13 +95,7 @@ internal sealed class WorkerRunner : IWorkerRunner
         {
             run = await _runtime.Executor.RunObservedAsync(
                 lease.Agent, lease.Session, prompt,
-                kind switch
-                {
-                    WorkerSessionKind.New => "execute",
-                    WorkerSessionKind.SameGoal => "execute-continue",
-                    _ => "execute-next-goal",
-                },
-                "Executor",
+                kind.ToAgentCallKind(),
                 WorkerPrompts.WorkerCompactionMarker, CompactionRole.Worker,
                 includeScopeTotal: true, cancellationToken,
                 // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す

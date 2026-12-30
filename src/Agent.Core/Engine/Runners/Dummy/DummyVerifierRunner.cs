@@ -20,7 +20,7 @@ internal sealed class DummyVerifierRunner : IVerifierRunner
         CancellationToken cancellationToken)
     {
         // 検証者へ渡るのは環境系のみ（タグで絞られる）
-        _runtime.Measure("検証者", "方向確認", framework,
+        _runtime.Measure(AgentCallKind.VerifierDirectionCheck, framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Verifier),
             result.Summary.Length);
         var markerText = goal.Title + "／" + goal.ExpectedArtifact;

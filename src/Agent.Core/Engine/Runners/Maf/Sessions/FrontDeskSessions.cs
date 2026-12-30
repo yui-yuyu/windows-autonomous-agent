@@ -244,7 +244,4 @@ internal sealed class FrontDeskSessions
         _sessions.Remove(conversationKey);
     }
 
-    /// <summary>
-    /// 窓口の継続セッションで1ターン実行し、応答テキストとトークン使用量を返す。
-    /// 実行後はセッションを保存する。セッションログの種別は front-chat とする。
 }

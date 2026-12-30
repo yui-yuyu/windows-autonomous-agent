@@ -26,7 +26,7 @@ internal sealed class VerifierRunner : IVerifierRunner
         GoalFramework framework, ShortTermGoal goal, ExecutionResult result,
         CancellationToken cancellationToken)
     {
-        using var timingScope = TimingScope.Begin("検証者", "方向確認");
+        using var timingScope = AgentCallKind.VerifierDirectionCheck.BeginTimingScope();
         var step = goal.RoadmapStepId is not null
             ? framework.Roadmap?.Steps.FirstOrDefault(st => st.Id == goal.RoadmapStepId)
             : null;
@@ -54,7 +54,7 @@ internal sealed class VerifierRunner : IVerifierRunner
         // 検証者へ渡る共有ナレッジは環境系のみ（タグで絞られる）。
         // 作業者の自己評価・推論過程はナレッジ経由でも渡らない。
         var (text, usage) = await _runtime.RunOnceAsync(
-            "direction-check", "Verifier", VerifierPrompts.DirectionCheckInstructions,
+            AgentCallKind.VerifierDirectionCheck, VerifierPrompts.DirectionCheckInstructions,
             MafAgentRuntime.WithKnowledge(prompt, _runtime.KnowledgeSectionFor(KnowledgeRole.Verifier, MafAgentRuntime.OneShotKnowledgeKey())),
             cancellationToken, _runtime.Settings.ResolvedReasoningEffortVerify);
         var dto = MafJson.Parse<DirectionCheckDto>(text);

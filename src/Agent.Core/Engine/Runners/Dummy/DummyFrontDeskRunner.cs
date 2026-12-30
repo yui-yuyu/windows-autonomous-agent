@@ -19,7 +19,7 @@ internal sealed class DummyFrontDeskRunner : IFrontDeskRunner
     public Task<FrontDeskReply?> ComposeFrontReportAsync(
         FrontReportRequest request, CancellationToken cancellationToken)
     {
-        _runtime.Measure("窓口", "報告配達文生成", otherChars: request.MaterialText.Length);
+        _runtime.Measure(AgentCallKind.FrontDeskReport, otherChars: request.MaterialText.Length);
         var opening = request.Kind switch
         {
             ReportDeliveryKind.Completed => "依頼の作業が終わりました。",
@@ -72,7 +72,7 @@ internal sealed class DummyFrontDeskRunner : IFrontDeskRunner
         bool Allowed(string toolName) => conversation.Channel.IsToolAllowed(toolName);
         var text = userMessage.Trim();
         // 窓口は指示役兼任のため目次も配る
-        _runtime.Measure("窓口", "窓口チャット", state.ActiveFramework,
+        _runtime.Measure(AgentCallKind.FrontDeskChat, state.ActiveFramework,
             _runtime.DistributeKnowledge(KnowledgeRole.Front, includeIndex: true),
             userMessage.Length);
         var pending = state.ActiveFramework?.PendingAttentionReport;

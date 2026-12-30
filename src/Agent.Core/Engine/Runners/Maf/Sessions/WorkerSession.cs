@@ -18,6 +18,20 @@ internal enum WorkerSessionKind
 }
 
 /// <summary>
+/// セッション種別から呼び出し種別への対応（セッション側の関心事）。
+/// ログ種別名などの観測用文字列は AgentCallKind 側の対応表が持つ。
+/// </summary>
+internal static class WorkerSessionKindExtensions
+{
+    internal static AgentCallKind ToAgentCallKind(this WorkerSessionKind kind) => kind switch
+    {
+        WorkerSessionKind.New => AgentCallKind.WorkerExecuteNew,
+        WorkerSessionKind.SameGoal => AgentCallKind.WorkerExecuteSameGoal,
+        _ => AgentCallKind.WorkerExecuteNextGoal,
+    };
+}
+
+/// <summary>
 /// ワーカーの継続セッション管理（Issue #53 続き）。所有者は組み立て側
 /// （レジストリ）で、WorkerRunner へ注入される。Runner は実行のたびに
 /// リース（<see cref="AcquireAsync"/>）を借りて「用意して」と頼み、

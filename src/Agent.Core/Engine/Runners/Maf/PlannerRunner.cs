@@ -36,17 +36,17 @@ internal sealed class PlannerRunner : IPlannerRunner
 
     /// <summary>
     /// プランナーの継続セッションで1ターン実行し、応答テキストとトークン使用量を返す。
-    /// 実行後はセッションを保存する。セッションログの種別は planner-＜操作種別＞ とし、
-    /// 応答解釈失敗時の単発再試行と区別できるようにする。
+    /// 実行後はセッションを保存する。呼び出し種別は継続セッション用を渡し、
+    /// 応答解釈失敗時の単発再試行とログ上で区別できるようにする。
     /// </summary>
     private async Task<(string Text, TokenUsage Usage)> RunPlannerAsync(
-        string operationKind, string prompt, CancellationToken cancellationToken)
+        AgentCallKind callKind, string prompt, CancellationToken cancellationToken)
     {
         using var lease = await _session.AcquireAsync(cancellationToken);
         var session = await lease.EnsureAsync(cancellationToken);
         var run = await _runtime.Executor.RunObservedAsync(
             lease.Agent, session, prompt,
-            $"planner-{operationKind}", "Planner",
+            callKind,
             PlannerPrompts.PlannerCompactionMarker, CompactionRole.Planner,
             includeScopeTotal: true, cancellationToken,
             // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
@@ -115,7 +115,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     public async Task<RoadmapCreationResult> CreateRoadmapAsync(
         CancellationToken cancellationToken)
     {
-        using var timingScope = TimingScope.Begin("プランナー", "ロードマップ生成");
+        using var timingScope = AgentCallKind.PlannerRoadmap.BeginTimingScope();
         var goal = _framework.Goal;
         var body = $"""
             次の長期ゴールを、達成までのロードマップに分解してください。
@@ -135,7 +135,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         try
         {
             (text, usage) = await RunPlannerAsync(
-                "roadmap",
+                AgentCallKind.PlannerRoadmap,
                 "【依頼種別: ロードマップ生成】\n" + MafAgentRuntime.WithKnowledge(body,
                     _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, _session.KnowledgeKey)),
                 cancellationToken);
@@ -154,7 +154,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         if (dto is null)
         {
             (text, usage) = await _runtime.RunOnceAsync(
-                "roadmap", "RoadmapPlanner", PlannerPrompts.RoadmapInstructions,
+                AgentCallKind.PlannerRoadmapOneShot, PlannerPrompts.RoadmapInstructions,
                 MafAgentRuntime.WithKnowledge(body, _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, MafAgentRuntime.OneShotKnowledgeKey())),
                 cancellationToken, _runtime.Settings.ResolvedReasoningEffortPlanner);
             dto = MafJson.Parse<RoadmapDto>(text)
@@ -191,7 +191,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     public async Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
         CycleReport report, CancellationToken cancellationToken)
     {
-        using var timingScope = TimingScope.Begin("プランナー", "ロードマップ評価");
+        using var timingScope = AgentCallKind.PlannerRoadmapEvaluation.BeginTimingScope();
         var roadmap = _framework.Roadmap
             ?? throw new InvalidOperationException("ロードマップが無いため評価できません。");
         var goal = _framework.Goal;
@@ -221,7 +221,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         try
         {
             (text, usage) = await RunPlannerAsync(
-                "roadmap-eval",
+                AgentCallKind.PlannerRoadmapEvaluation,
                 "【依頼種別: ロードマップ評価】\n" + MafAgentRuntime.WithKnowledge(body,
                     _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, _session.KnowledgeKey)),
                 cancellationToken);
@@ -240,7 +240,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         if (dto is null)
         {
             (text, usage) = await _runtime.RunOnceAsync(
-                "roadmap-eval", "RoadmapEvaluator", PlannerPrompts.RoadmapEvaluationInstructions,
+                AgentCallKind.PlannerRoadmapEvaluationOneShot, PlannerPrompts.RoadmapEvaluationInstructions,
                 MafAgentRuntime.WithKnowledge(body, _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, MafAgentRuntime.OneShotKnowledgeKey())),
                 cancellationToken, _runtime.Settings.ResolvedReasoningEffortPlanner);
             dto = MafJson.Parse<RoadmapEvaluationDto>(text)
@@ -265,7 +265,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     public async Task<ProposalsResult> ProposeShortTermGoalsAsync(
         CancellationToken cancellationToken)
     {
-        using var timingScope = TimingScope.Begin("プランナー", "提案");
+        using var timingScope = AgentCallKind.PlannerProposal.BeginTimingScope();
         var backlog = _framework.Backlog
             .Where(i => i.Status == BacklogItemStatus.Pending)
             .OrderBy(i => i.Priority)
@@ -324,7 +324,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         try
         {
             var (plannerText, plannerUsage) = await RunPlannerAsync(
-                "propose",
+                AgentCallKind.PlannerProposal,
                 "【依頼種別: 短期ゴール提案】\n" + MafAgentRuntime.WithKnowledge(body,
                     _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, _session.KnowledgeKey)),
                 cancellationToken);
@@ -341,7 +341,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             throw;
         }
         var (text, usage) = await _runtime.RunOnceAsync(
-            "propose", "Proposer", PlannerPrompts.ProposeInstructions,
+            AgentCallKind.PlannerProposalOneShot, PlannerPrompts.ProposeInstructions,
             MafAgentRuntime.WithKnowledge(body, _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, MafAgentRuntime.OneShotKnowledgeKey())),
             cancellationToken, _runtime.Settings.ResolvedReasoningEffortPlanner);
         return TryParseProposals(text, usage)
@@ -406,7 +406,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     public async Task<TokenUsage> ReportCycleResultAsync(
         CycleReport report, CancellationToken cancellationToken)
     {
-        using var timingScope = TimingScope.Begin("プランナー", "結果報告");
+        using var timingScope = AgentCallKind.PlannerCycleReport.BeginTimingScope();
         // サイクル結果をプランナーへ「報告」として投入し、文脈に蓄積させる。
         // 次の提案・評価はこの報告と、必要に応じて file_read で確認した成果物を踏まえて行われる。
         // 投入に失敗してもサイクルは止めない（状態プロンプト側で事実は次回も渡る）。
@@ -429,7 +429,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             """;
         try
         {
-            var (_, usage) = await RunPlannerAsync("report", prompt, cancellationToken);
+            var (_, usage) = await RunPlannerAsync(AgentCallKind.PlannerCycleReport, prompt, cancellationToken);
             return usage;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -444,7 +444,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     public async Task<TokenUsage> ReportSupervisorInstructionAsync(
         SupervisorInstruction instruction, CancellationToken cancellationToken)
     {
-        using var timingScope = TimingScope.Begin("プランナー", "上司指示の投入");
+        using var timingScope = AgentCallKind.PlannerSupervisorInstruction.BeginTimingScope();
         // 上司役の指示をプランナーへ投入し、以後の提案・評価の文脈に蓄積させる
         // （サイクル結果報告と同じ流儀）。指示の正本は状態ストア側にあり、
         // 投入に失敗してもサイクルやチャットは止めない。
@@ -458,7 +458,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         try
         {
             var (_, usage) = await RunPlannerAsync(
-                "supervisor-instruction", prompt, cancellationToken);
+                AgentCallKind.PlannerSupervisorInstruction, prompt, cancellationToken);
             return usage;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -483,7 +483,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken)
     {
-        using var timingScope = TimingScope.Begin("プランナー", "実現可能性判断");
+        using var timingScope = AgentCallKind.PlannerFeasibility.BeginTimingScope();
         var skills = SkillLoader.Scan(_runtime.Settings.ResolvedSkillsRoot);
         var body = $"""
             短期ゴールの実行冒頭に、実行担当から「与えられたツールではゴール自体を
@@ -506,7 +506,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         try
         {
             var (plannerText, plannerUsage) = await RunPlannerAsync(
-                "feasibility",
+                AgentCallKind.PlannerFeasibility,
                 "【依頼種別: ゴールの実現可能性判断】\n" + MafAgentRuntime.WithKnowledge(body,
                     _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, _session.KnowledgeKey)),
                 cancellationToken);
@@ -524,7 +524,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             throw;
         }
         var (text, usage) = await _runtime.RunOnceAsync(
-            "feasibility", "Planner", PlannerPrompts.FeasibilityInstructions,
+            AgentCallKind.PlannerFeasibilityOneShot, PlannerPrompts.FeasibilityInstructions,
             MafAgentRuntime.WithKnowledge(body, _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, MafAgentRuntime.OneShotKnowledgeKey())),
             cancellationToken, _runtime.Settings.ResolvedReasoningEffortPlanner);
         return TryParseFeasibilityJudgment(text, usage)

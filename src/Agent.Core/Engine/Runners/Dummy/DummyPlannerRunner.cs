@@ -29,7 +29,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     public Task<RoadmapCreationResult> CreateRoadmapAsync(
         CancellationToken cancellationToken)
     {
-        _runtime.Measure("プランナー", "ロードマップ生成", _framework,
+        _runtime.Measure(AgentCallKind.PlannerRoadmap, _framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Planner));
         var goal = _framework.Goal;
         // 成果物ファイルが不要な目的では、完了条件にファイル作成を必須にしない（Issue #48）
@@ -84,7 +84,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     public Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
         CycleReport report, CancellationToken cancellationToken)
     {
-        _runtime.Measure("プランナー", "ロードマップ評価", _framework,
+        _runtime.Measure(AgentCallKind.PlannerRoadmapEvaluation, _framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Planner));
         var roadmap = _framework.Roadmap;
         if (roadmap is null)
@@ -148,7 +148,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     public Task<ProposalsResult> ProposeShortTermGoalsAsync(
         CancellationToken cancellationToken)
     {
-        _runtime.Measure("プランナー", "提案", _framework,
+        _runtime.Measure(AgentCallKind.PlannerProposal, _framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Planner));
         var goalTitle = _framework.Goal.Title;
         // ロードマップがある場合は、候補をステップへ位置順に紐づける
@@ -196,7 +196,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     public Task<TokenUsage> ReportCycleResultAsync(
         CycleReport report, CancellationToken cancellationToken)
     {
-        _runtime.Measure("プランナー", "結果報告", _framework);
+        _runtime.Measure(AgentCallKind.PlannerCycleReport, _framework);
         // ダミーは継続文脈を持たないため、報告の投入は行わない（決定的な再現を保つ）
         return Task.FromResult(TokenUsage.Zero);
     }
@@ -212,7 +212,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
         IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken)
     {
-        _runtime.Measure("プランナー", "実現可能性判断", _framework,
+        _runtime.Measure(AgentCallKind.PlannerFeasibility, _framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Planner));
         var markerText = goal.Title + "／" + goal.ExpectedArtifact;
         if (markerText.Contains("（申告を退ける）")
@@ -240,7 +240,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     public Task<TokenUsage> ReportSupervisorInstructionAsync(
         SupervisorInstruction instruction, CancellationToken cancellationToken)
     {
-        _runtime.Measure("プランナー", "上司指示の投入", _framework,
+        _runtime.Measure(AgentCallKind.PlannerSupervisorInstruction, _framework,
             otherChars: instruction.Text.Length);
         // ダミーは継続文脈を持たないため、プランナーへの投入は行わない（状態には記録済み）
         return Task.FromResult(TokenUsage.Zero);

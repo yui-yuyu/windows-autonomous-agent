@@ -31,7 +31,7 @@ internal sealed class DummyAgentRuntime
     /// 合計に一致させる。計測ログの追記も本物と同じ経路を通る。
     /// </summary>
     internal void Measure(
-        string role, string operation, GoalFramework? framework = null,
+        AgentCallKind callKind, GoalFramework? framework = null,
         long knowledgeChars = 0, long otherChars = 0)
     {
         try
@@ -56,10 +56,11 @@ internal sealed class DummyAgentRuntime
             {
                 Add("今回のプロンプト（その他）", 1);
             }
+            var observation = callKind.Observation();
             var timing = new ApiCallTiming
             {
-                Role = role,
-                Operation = operation,
+                Role = observation.TimingRole,
+                Operation = observation.TimingOperation,
                 StartedAt = DateTimeOffset.Now,
                 DurationMilliseconds = 0,
                 RequestChars = breakdown.Sum(p => p.Chars),

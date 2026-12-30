@@ -30,12 +30,12 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
 
     /// <summary>
     /// 窓口の継続セッションで1ターン実行し、応答テキストとトークン使用量を返す。
-    /// 実行後はセッションを保存する。セッションログの種別は front-chat とする。
+    /// 実行後はセッションを保存する。
     /// </summary>
     private async Task<(string Text, TokenUsage Usage)> RunFrontAsync(
         string prompt, ConversationContext conversation,
         CancellationToken cancellationToken,
-        AIAgent? agentOverride = null, string logKind = "front-chat",
+        AIAgent? agentOverride = null, AgentCallKind callKind = AgentCallKind.FrontDeskChat,
         bool ephemeralSession = false)
     {
         using var lease = await _sessions.AcquireAsync(cancellationToken);
@@ -49,7 +49,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
             : await lease.EnsureAsync(conversation, cancellationToken);
         var agent = agentOverride ?? sessionAgent;
         var run = await _runtime.Executor.RunObservedAsync(
-            agent, session, prompt, logKind, "FrontDesk",
+            agent, session, prompt, callKind,
             FrontDeskPrompts.FrontCompactionMarker,
             // 使い捨てセッションでは圧縮検出を通知しない（従来どおり）
             ephemeralSession ? null : CompactionRole.FrontDesk,
@@ -80,7 +80,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         ConversationContext conversation,
         CancellationToken cancellationToken)
     {
-        using var timingScope = TimingScope.Begin("窓口", "窓口チャット");
+        using var timingScope = AgentCallKind.FrontDeskChat.BeginTimingScope();
         // 窓口は指示役兼任のため目次を配るが、本文は配布せず knowledge_read で
         // 引く形にする（継続セッションでは変更が無ければ短い注記になる）
         string BuildPrompt(string knowledgeSection)
@@ -140,7 +140,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
     public async Task<FrontDeskReply?> ComposeFrontReportAsync(
         FrontReportRequest request, CancellationToken cancellationToken)
     {
-        using var timingScope = TimingScope.Begin("窓口", "報告配達文生成");
+        using var timingScope = AgentCallKind.FrontDeskReport.BeginTimingScope();
         var kindNote = request.Kind switch
         {
             ReportDeliveryKind.Completed =>
@@ -184,7 +184,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
             var agent = _sessions.CreateAgent(request.Conversation.Channel, includeTools: false);
             var (text, usage) = await RunFrontAsync(
                 prompt, request.Conversation, cancellationToken,
-                agentOverride: agent, logKind: "front-report",
+                agentOverride: agent, callKind: AgentCallKind.FrontDeskReport,
                 ephemeralSession: true);
             var reply = ParseFrontReply(text, usage);
             return string.IsNullOrWhiteSpace(reply.Text) ? null : reply;

@@ -31,7 +31,7 @@ internal sealed class DummyWorkerRunner : IWorkerRunner
         ShortTermGoal goal, string? feasibilityDirective,
         CancellationToken cancellationToken)
     {
-        _runtime.Measure("ワーカー", "実行", _framework,
+        _runtime.Measure(AgentCallKind.WorkerExecuteNew, _framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Worker),
             goal.Title.Length + goal.ExpectedArtifact.Length);
         var contextLabel = _session.TrackContext(goal);

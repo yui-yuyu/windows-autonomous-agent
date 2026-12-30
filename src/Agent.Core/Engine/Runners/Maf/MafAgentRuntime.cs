@@ -289,13 +289,15 @@ internal sealed class MafAgentRuntime
     /// tools が指定された場合、そのセッションにだけそのツール群を渡す（Execute 専用）。
     /// </summary>
     internal async Task<(string Text, TokenUsage Usage)> RunOnceAsync(
-        string sessionKind, string name, string instructions, string prompt,
+        AgentCallKind callKind, string instructions, string prompt,
         CancellationToken cancellationToken, string reasoningEffort, IList<AITool>? tools = null)
     {
-        AIAgent agent = CreateAgent(name, instructions, tools, reasoningEffort);
+        // エージェント名は観測側の役割名をそのまま使う（従来どおり）
+        AIAgent agent = CreateAgent(
+            callKind.Observation().RoleName, instructions, tools, reasoningEffort);
         var session = await agent.CreateSessionAsync(cancellationToken);
         var run = await Executor.RunObservedAsync(
-            agent, session, prompt, sessionKind, name,
+            agent, session, prompt, callKind,
             compactionMarker: null, compactionRole: null,
             includeScopeTotal: false, cancellationToken);
         return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);

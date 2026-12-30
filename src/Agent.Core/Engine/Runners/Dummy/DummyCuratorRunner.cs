@@ -17,7 +17,7 @@ internal sealed class DummyCuratorRunner : ICuratorRunner
     /// </summary>
     public Task<KnowledgeCurationResult> CurateKnowledgeAsync(CancellationToken cancellationToken)
     {
-        _runtime.Measure("整理役", "ナレッジ整理");
+        _runtime.Measure(AgentCallKind.CuratorKnowledgeCuration);
         if (_runtime.Knowledge is null)
         {
             return Task.FromResult(new KnowledgeCurationResult(

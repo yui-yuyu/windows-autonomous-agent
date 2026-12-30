@@ -23,7 +23,7 @@ internal sealed class CuratorRunner : ICuratorRunner
     public async Task<KnowledgeCurationResult> CurateKnowledgeAsync(
         CancellationToken cancellationToken)
     {
-        using var timingScope = TimingScope.Begin("整理役", "ナレッジ整理");
+        using var timingScope = AgentCallKind.CuratorKnowledgeCuration.BeginTimingScope();
         var categories = _runtime.Knowledge.ListCategories();
         var sections = new List<string>();
         foreach (var category in categories)
@@ -53,7 +53,7 @@ internal sealed class CuratorRunner : ICuratorRunner
             {string.Join("\n\n", sections)}
             """;
         var (text, usage) = await _runtime.RunOnceAsync(
-            "knowledge-curate", "KnowledgeCurator", CuratorPrompts.CuratorInstructions, prompt,
+            AgentCallKind.CuratorKnowledgeCuration, CuratorPrompts.CuratorInstructions, prompt,
             cancellationToken, _runtime.Settings.ResolvedReasoningEffortPlanner,
             KnowledgeToolBuilder.BuildForCurator(_runtime.Knowledge));
         var summary = string.IsNullOrWhiteSpace(text)

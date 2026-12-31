@@ -7,8 +7,7 @@ namespace Agent.Core.Engine.Runners.Dummy;
 /// ワーカーのダミー実装（決定的な再現ルールは DummyAgentRunner 参照）。
 /// 本物と同じく枠組みごとのインスタンスで、生成時に GoalFramework 実体が固定される。
 /// 文脈の継続状態は所有者である組み立て側（レジストリ）が作った
-/// DummyWorkerSession が保存済みの状態として持ち、実行ごとに
-/// 読み込み→実行→保存の形で回す（Issue #53 続き）。
+/// DummyWorkerSession が管理し、ここから１ターンの実行と保存後の通知を渡す。
 /// </summary>
 internal sealed class DummyWorkerRunner : IWorkerRunner
 {
@@ -35,23 +34,26 @@ internal sealed class DummyWorkerRunner : IWorkerRunner
     public async Task<ExecutionResult> ExecuteAsync(
         ShortTermGoal goal, string? feasibilityDirective,
         CancellationToken cancellationToken) =>
-        await _session.RunSerializedAsync(() =>
-        {
-            // 中止時は保存しないため、最後に保存できた継続状態が残る
-            cancellationToken.ThrowIfCancellationRequested();
-            var (kind, contextLabel) = _session.LoadContext(goal);
-            var knowledgeSection = _distributor.KnowledgeSectionFor(
-                KnowledgeRole.Worker, _session.Distribution, _framework.Goal.Version);
-            var result = _turnExecutor.Execute(
-                goal, feasibilityDirective, kind, contextLabel, knowledgeSection.Length);
-            _session.SaveContext(goal);
-            // 作業を始めず申告だけを返した場合は完了通知を出さない
-            if (result.GoalInfeasibility is null)
+        await _session.RunTurnAsync(
+            goal,
+            (prepared, distribution, _) =>
             {
-                NotifyCompleted();
-            }
-            return Task.FromResult(result);
-        }, cancellationToken);
+                var knowledgeSection = _distributor.KnowledgeSectionFor(
+                    KnowledgeRole.Worker, distribution, _framework.Goal.Version);
+                return Task.FromResult(_turnExecutor.Execute(
+                    goal, feasibilityDirective, prepared.Kind, prepared.ContextLabel,
+                    knowledgeSection.Length));
+            },
+            (_, result) =>
+            {
+                // 作業を始めず申告だけを返した場合は完了通知を出さない
+                if (result.GoalInfeasibility is null)
+                {
+                    NotifyCompleted();
+                }
+                return result;
+            },
+            cancellationToken);
 
     private void NotifyCompleted()
     {

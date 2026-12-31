@@ -10,12 +10,10 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// 作られ、生成時に GoalFramework 実体が固定される（Issue #53 続き）。
 /// セッション履歴の保存・復元・破棄は所有者である組み立て側
 /// （レジストリ）が作った WorkerSession が担い、ここへ注入される。
-/// 準備→WorkerTurnExecutor による実行→保存→応答の解釈を
-/// 同じ直列化区間で行う。
+/// WorkerSession に１ターンの実行と応答の解釈を渡す。
 /// </summary>
 internal sealed class WorkerRunner : IWorkerRunner
 {
-    private readonly IAgentCallObserver _observer;
     private readonly WorkerTurnExecutor _turnExecutor;
     private readonly KnowledgeDistributor _distributor;
     private readonly WorkerSession _session;
@@ -23,10 +21,9 @@ internal sealed class WorkerRunner : IWorkerRunner
     public string FrameworkId => _session.FrameworkId;
 
     internal WorkerRunner(
-        IAgentCallObserver observer, WorkerTurnExecutor turnExecutor,
+        WorkerTurnExecutor turnExecutor,
         KnowledgeDistributor distributor, WorkerSession session)
     {
-        _observer = observer;
         _turnExecutor = turnExecutor;
         _distributor = distributor;
         _session = session;
@@ -38,7 +35,7 @@ internal sealed class WorkerRunner : IWorkerRunner
     /// 引き継いで再開する（Issue #29）。feasibilityDirective はゴールの実現可能性の
     /// 申告への判断（却下理由・修正後のゴールなど）を添える指示で、プロンプトへ
     /// そのまま載せる（Issue #27、#30 で再定義）。
-    /// エラーが出たら、単発セッションで無理に続けず、履歴を保存せずに
+    /// 実行中にエラーが出たら、単発セッションで無理に続けず、履歴を保存せずに
     /// 例外を上へ返す（エンジンのエラー停止・報告に委ねる。副作用のある
     /// 実行を最初からやり直すと二重書き込みになるため。Issue #53 続き）。
     /// </summary>
@@ -47,36 +44,23 @@ internal sealed class WorkerRunner : IWorkerRunner
         CancellationToken cancellationToken)
     {
         using var timingScope = AgentCallKind.WorkerExecuteNew.BeginTimingScope();
-        return await _session.RunSerializedAsync(async () =>
-        {
-            try
+        return await _session.RunTurnAsync(
+            goal,
+            (prepared, distribution, token) =>
             {
-                return await ExecuteWithSessionAsync(
-                    goal, feasibilityDirective, cancellationToken);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                // 履歴は保存しないため、次回は最後に保存できた状態から再開する。
-                // ナレッジは次回に全文を配り直す
-                _observer.OnDiagnosticLog(
-                    $"ワーカーの実行でエラーのため、実行を止めます: {ex.Message}");
-                throw;
-            }
-        }, cancellationToken);
+                var knowledgeSection = _distributor.KnowledgeSectionFor(
+                    KnowledgeRole.Worker, distribution, prepared.GoalVersion);
+                return _turnExecutor.ExecuteAsync(
+                    prepared, goal, feasibilityDirective, knowledgeSection,
+                    distribution.Forget, token);
+            },
+            ProjectResult,
+            cancellationToken);
     }
 
-    private async Task<ExecutionResult> ExecuteWithSessionAsync(
-        ShortTermGoal goal, string? feasibilityDirective,
-        CancellationToken cancellationToken)
+    private static ExecutionResult ProjectResult(
+        WorkerSession.PreparedSession prepared, ObservedAgentRun run)
     {
-        var prepared = await _session.LoadAsync(goal, cancellationToken);
-        prepared.Recorder.BeginNewAttempt();
-        var knowledgeSection = _distributor.KnowledgeSectionFor(
-            KnowledgeRole.Worker, _session.Distribution, prepared.GoalVersion);
-        var run = await _turnExecutor.ExecuteAsync(
-            prepared, goal, feasibilityDirective, knowledgeSection,
-            _session.Distribution.Forget, cancellationToken);
-        await _session.SaveAsync(prepared, goal, cancellationToken);
         var steps = prepared.Recorder.Steps.ToList();
         if (run.CompactionDetected)
         {

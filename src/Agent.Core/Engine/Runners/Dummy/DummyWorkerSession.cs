@@ -26,27 +26,41 @@ internal sealed class DummyWorkerSession : IWorkerSessionLifecycle
     private int _savedGoalVersion;
     private string? _savedGoalId;
 
-    /// <summary>実行区間（読み込み→実行→保存）を枠組み単位で直列化する。</summary>
-    internal Task<T> RunSerializedAsync<T>(
-        Func<Task<T>> action, CancellationToken cancellationToken) =>
-        _gate.RunAsync(action, cancellationToken);
+    internal sealed record PreparedSession(AgentCallKind Kind, string ContextLabel);
 
-    internal KnowledgeDistributionState Distribution => _gate.Distribution;
+    /// <summary>
+    /// 継続状態の読み込みから保存後の結果の組み立てまでを枠組み単位で直列化する。
+    /// ダミーのステップは実行ごとに作るため、記録器の初期化は要らない。
+    /// </summary>
+    internal Task<ExecutionResult> RunTurnAsync(
+        ShortTermGoal goal,
+        Func<PreparedSession, KnowledgeDistributionState, CancellationToken, Task<ExecutionResult>> execute,
+        Func<PreparedSession, ExecutionResult, ExecutionResult> projectResult,
+        CancellationToken cancellationToken) =>
+        _gate.RunAsync(async () =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var prepared = LoadContext(goal);
+            var result = await execute(prepared, _gate.Distribution, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            SaveContext(goal);
+            return projectResult(prepared, result);
+        }, cancellationToken);
 
     /// <summary>
     /// 保存済みの継続状態から呼び出し種別と表示用ラベルを判定する（Issue #29）。
     /// 版上げでは前ゴールの文脈を引き継ぎ、巻き戻しでは新規。
     /// 読み込みだけでは保存済みの状態は書き換えない。
     /// </summary>
-    internal (AgentCallKind Kind, string Label) LoadContext(ShortTermGoal goal) =>
+    private PreparedSession LoadContext(ShortTermGoal goal) =>
         _savedHasContext && _savedGoalVersion <= _framework.Goal.Version
             ? _savedGoalVersion == _framework.Goal.Version && _savedGoalId == goal.Id
-                ? (AgentCallKind.WorkerExecuteSameGoal, "同一ゴールの文脈継続")
-                : (AgentCallKind.WorkerExecuteNextGoal, "前ゴールから文脈引き継ぎ")
-            : (AgentCallKind.WorkerExecuteNew, "新規文脈");
+                ? new(AgentCallKind.WorkerExecuteSameGoal, "同一ゴールの文脈継続")
+                : new(AgentCallKind.WorkerExecuteNextGoal, "前ゴールから文脈引き継ぎ")
+            : new(AgentCallKind.WorkerExecuteNew, "新規文脈");
 
     /// <summary>実行後の継続状態を保存する（本物の履歴保存に相当）。</summary>
-    internal void SaveContext(ShortTermGoal goal)
+    private void SaveContext(ShortTermGoal goal)
     {
         _savedHasContext = true;
         _savedGoalVersion = _framework.Goal.Version;
@@ -56,7 +70,7 @@ internal sealed class DummyWorkerSession : IWorkerSessionLifecycle
     public Task DiscardAsync(CancellationToken cancellationToken = default) =>
         _gate.RunAsync(() =>
         {
-            Distribution.Forget();
+            _gate.Distribution.Forget();
             _savedHasContext = false;
             _savedGoalVersion = 0;
             _savedGoalId = null;

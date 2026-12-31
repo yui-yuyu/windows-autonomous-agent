@@ -16,8 +16,9 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// クライアント側方式に統一する。
 ///
 /// 役割ごとにクラスを分け（Issue #53）、このクラスは組み立てと委譲だけを担う:
-/// - MafAgentRuntime: クライアント生成、エージェント生成、単発実行、
-///   共有ナレッジ配布などの共有基盤（全インスタンスで共有）。
+/// - MafChatClientFactory / MafAgentFactory: クライアントとエージェントの生成
+/// - MafOneShotRunner: 新規セッションでの単発実行
+/// - KnowledgeDistributor: 共有ナレッジ配布
 ///   計測の段取りは AgentCallExecutor、途中経過の通知先は組み立て側から
 ///   注入される IAgentCallObserver（既定は RunnerEventHub）が担う
 /// - PlannerRunner / WorkerRunner: 枠組みごとのインスタンス。
@@ -35,7 +36,6 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner
 {
-    private readonly MafAgentRuntime _runtime;
     private readonly FrameworkRunnerRegistry<
         PlannerRunner, PlannerSession, WorkerRunner, WorkerSession> _frameworkRunners;
     private readonly FrontDeskSessions _frontSessions;
@@ -48,33 +48,41 @@ public sealed class MafAgentRunner : IAgentRunner
         PipelineTransport? transport = null, ToolSetup? toolSetup = null,
         KnowledgeStore? knowledgeStore = null)
     {
-        _runtime = new MafAgentRuntime(settings, observer, transport, toolSetup, knowledgeStore);
+        ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(observer);
+        var safeObserver = new SafeAgentCallObserver(observer);
+        var knowledge = knowledgeStore ?? new KnowledgeStore(settings.ResolvedKnowledgeRoot);
+        var executor = new AgentCallExecutor(settings, safeObserver);
+        var distributor = new KnowledgeDistributor(knowledge, safeObserver);
+        var chatClients = new MafChatClientFactory(settings, transport);
+        var agents = new MafAgentFactory(settings, chatClients);
+        var oneShot = new MafOneShotRunner(agents, executor);
         _frameworkRunners = new FrameworkRunnerRegistry<
             PlannerRunner, PlannerSession, WorkerRunner, WorkerSession>(
             framework =>
             {
-                var session = new PlannerSession(_runtime, framework);
-                return (new PlannerRunner(_runtime, framework, session), session);
+                var session = new PlannerSession(settings, knowledge, safeObserver, agents, framework);
+                return (new PlannerRunner(settings, toolSetup, safeObserver, executor, distributor, oneShot, framework, session), session);
             },
             framework =>
             {
-                var agentFactory = new WorkerAgentFactory(_runtime, framework);
-                var session = new WorkerSession(_runtime, framework, agentFactory);
-                return (new WorkerRunner(_runtime, framework, session), session);
+                var agentFactory = new WorkerAgentFactory(settings, toolSetup, knowledge, agents, framework);
+                var session = new WorkerSession(settings, safeObserver, framework, agentFactory);
+                return (new WorkerRunner(settings, safeObserver, executor, distributor, framework, session), session);
             },
             // インスタンスが無い枠組みのアーカイブでは、ランナーを作らず
             // ワーカーセッションの保存ファイルだけを消す
             (frameworkId, _) =>
             {
                 WorkerSessionFiles.Delete(
-                    _runtime.Settings, frameworkId,
-                    _runtime.Observer.OnDiagnosticLog);
+                    settings, frameworkId,
+                    safeObserver.OnDiagnosticLog);
                 return Task.CompletedTask;
             });
-        _frontSessions = new FrontDeskSessions(_runtime);
-        _frontDesk = new FrontDeskRunner(_runtime, _frontSessions);
-        _verifier = new VerifierRunner(_runtime);
-        _curator = new CuratorRunner(_runtime);
+        _frontSessions = new FrontDeskSessions(settings, knowledge, safeObserver, agents);
+        _frontDesk = new FrontDeskRunner(settings, safeObserver, executor, distributor, _frontSessions);
+        _verifier = new VerifierRunner(settings, distributor, oneShot);
+        _curator = new CuratorRunner(settings, knowledge, distributor, oneShot);
     }
 
     // 枠組みごとのプランナー／ワーカー（レジストリへ委譲）

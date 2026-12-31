@@ -2,15 +2,23 @@ using Agent.Core.Engine.Runners.Prompts;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
+using Agent.Core.Settings;
 
 namespace Agent.Core.Engine.Runners.Maf;
 
 /// <summary>検証者（方向確認専任）の MAF 実装。</summary>
 internal sealed class VerifierRunner : IVerifierRunner
 {
-    private readonly MafAgentRuntime _runtime;
+    private readonly AgentSettings _settings;
+    private readonly KnowledgeDistributor _distributor;
+    private readonly MafOneShotRunner _oneShot;
 
-    internal VerifierRunner(MafAgentRuntime runtime) => _runtime = runtime;
+    internal VerifierRunner(AgentSettings settings, KnowledgeDistributor distributor, MafOneShotRunner oneShot)
+    {
+        _settings = settings;
+        _distributor = distributor;
+        _oneShot = oneShot;
+    }
 
     /// <summary>
     /// 検証者による方向確認（Issue #30）。実行とは独立のセッションで、目的・
@@ -41,7 +49,7 @@ internal sealed class VerifierRunner : IVerifierRunner
             合否は判定しないでください。
             - 長期ゴール: 『{framework.Goal.Title}』（v{framework.Goal.Version}）
             - 長期ゴールの説明: {framework.Goal.Description}
-            {MafPromptSections.PurposeSection(_runtime.Settings, framework)}
+            {MafPromptSections.PurposeSection(_settings, framework)}
             - 現在のロードマップステップ: {(step is null ? "（なし）" : $"ステップ{step.Order}『{step.Title}』（完了条件: {string.Join(" / ", step.CompletionCriteria)}）")}
             - 短期ゴール: {goal.Title}
             - 狙い: {goal.Rationale}
@@ -53,10 +61,10 @@ internal sealed class VerifierRunner : IVerifierRunner
             """;
         // 検証者へ渡る共有ナレッジは環境系のみ（タグで絞られる）。
         // 作業者の自己評価・推論過程はナレッジ経由でも渡らない。
-        var (text, usage) = await _runtime.RunOnceAsync(
+        var (text, usage) = await _oneShot.RunOnceAsync(
             AgentCallKind.VerifierDirectionCheck, VerifierPrompts.DirectionCheckInstructions,
-            MafAgentRuntime.WithKnowledge(prompt, _runtime.KnowledgeSectionFor(KnowledgeRole.Verifier, MafAgentRuntime.OneShotKnowledgeKey())),
-            cancellationToken, _runtime.Settings.ResolvedReasoningEffortVerify);
+            KnowledgeDistributor.WithKnowledge(prompt, _distributor.KnowledgeSectionFor(KnowledgeRole.Verifier)),
+            cancellationToken, _settings.ResolvedReasoningEffortVerify);
         var dto = MafJson.Parse<DirectionCheckDto>(text);
         if (dto is null)
         {

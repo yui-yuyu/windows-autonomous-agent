@@ -1,0 +1,44 @@
+namespace Agent.Core.Engine.Runners;
+
+/// <summary>履歴の復元から保存までを直列化し、失敗したターンの配布状態を破棄する。</summary>
+internal sealed class SessionGate
+{
+    private readonly SemaphoreSlim _lock = new(1, 1);
+    internal KnowledgeDistributionState Distribution { get; } = new();
+
+    internal Task RunAsync(Func<Task> action, CancellationToken cancellationToken) =>
+        RunAsync(async () =>
+        {
+            await action();
+            return true;
+        }, cancellationToken);
+
+    internal async Task<T> RunAsync<T>(
+        Func<Task<T>> action, CancellationToken cancellationToken, bool ephemeral = false)
+    {
+        await _lock.WaitAsync(cancellationToken);
+        try
+        {
+            var result = await action();
+            if (!ephemeral)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                // 保存失敗を診断だけで処理するセッションは、保存側で候補を破棄済み。
+                Distribution.Commit();
+            }
+            return result;
+        }
+        catch
+        {
+            if (!ephemeral)
+            {
+                Distribution.Forget();
+            }
+            throw;
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+}

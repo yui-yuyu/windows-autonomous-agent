@@ -22,8 +22,8 @@ namespace Agent.Core.Engine.Runners.Dummy;
 ///   「（申告を退ける）」は申告が却下され、そのまま実行して完了する。
 ///   「（往復上限）」は修正後もマーカーが残るため申告が繰り返され、往復上限で
 ///   確認待ちになる。
-/// - 共有ナレッジ（Issue #25）: KnowledgeStore が渡された場合、各役割の呼び出しで
-///   配布タグに合う分類の配布イベントを発火する（検証者は環境系のみ。フェーズ記録と
+/// - 共有ナレッジ（Issue #25）: KnowledgeStore が渡された場合、MAF と同じ対象・文面で
+///   配布イベントを発火する（窓口は目次のみ、整理役は全分類。フェーズ記録と
 ///   画面の可視化の配線確認用）。窓口キーワード「ナレッジ追記: 分類 | 内容」で追記、
 ///   「ナレッジ一覧」で目次を返す。整理役は重複行の除去を決定的に行う。
 ///   ストアが渡されない場合はナレッジ関連の動作を一切しない。
@@ -35,18 +35,17 @@ namespace Agent.Core.Engine.Runners.Dummy;
 ///   framework_note_append のステップとして残す（作業ログファイルは作らない）。
 /// - ワーカー文脈の維持（Issue #29）: 実際の文脈は持たないが、枠組み＋長期ゴールの
 ///   版に紐づく継続状態（新規／同一ゴール継続／前ゴールから引き継ぎ）を追跡し、
-///   実行サマリーに明記する。版上げ・破棄（アーカイブ）で新規に戻り、
+///   実行サマリーに明記する。版上げは次ゴール扱い、破棄後は新規に戻り、
 ///   中止時は保存しないため最後に保存できた継続状態が残る。
 /// </summary>
 /// 役割ごとにクラスを分け（Issue #53）、このクラスは組み立てと委譲だけを担う。
-/// 共有基盤は DummyAgentRuntime、役割別実装は DummyPlannerRunner /
+/// 計測は DummyCallMeasurement、役割別実装は DummyPlannerRunner /
 /// DummyWorkerRunner（枠組みごとのインスタンス。文脈管理は
 /// DummyPlannerSession / DummyWorkerSession が担い、レジストリが
 /// セッションと Runner の組を生成・保持して注入する）/
 /// DummyFrontDeskRunner / DummyVerifierRunner / DummyCuratorRunner。
 public sealed class DummyAgentRunner : IAgentRunner
 {
-    private readonly DummyAgentRuntime _runtime;
     private readonly FrameworkRunnerRegistry<
         DummyPlannerRunner, DummyPlannerSession,
         DummyWorkerRunner, DummyWorkerSession> _frameworkRunners;
@@ -57,7 +56,10 @@ public sealed class DummyAgentRunner : IAgentRunner
     public DummyAgentRunner(
         IAgentCallObserver observer, KnowledgeStore? knowledgeStore = null)
     {
-        _runtime = new DummyAgentRuntime(knowledgeStore, observer);
+        ArgumentNullException.ThrowIfNull(observer);
+        var safeObserver = new SafeAgentCallObserver(observer);
+        var measurement = new DummyCallMeasurement(safeObserver);
+        var distributor = new KnowledgeDistributor(knowledgeStore, safeObserver);
         // ダミーはセッション保存ファイルを持たないため、アーカイブ時の
         // ファイル削除コールバックは不要（インスタンスを外すだけ）
         _frameworkRunners = new FrameworkRunnerRegistry<
@@ -66,16 +68,16 @@ public sealed class DummyAgentRunner : IAgentRunner
             framework =>
             {
                 var session = new DummyPlannerSession(framework);
-                return (new DummyPlannerRunner(_runtime, framework, session), session);
+                return (new DummyPlannerRunner(distributor, measurement, framework, session), session);
             },
             framework =>
             {
                 var session = new DummyWorkerSession(framework);
-                return (new DummyWorkerRunner(_runtime, framework, session), session);
+                return (new DummyWorkerRunner(safeObserver, distributor, measurement, framework, session), session);
             });
-        _frontDesk = new DummyFrontDeskRunner(_runtime);
-        _verifier = new DummyVerifierRunner(_runtime);
-        _curator = new DummyCuratorRunner(_runtime);
+        _frontDesk = new DummyFrontDeskRunner(knowledgeStore, safeObserver, distributor, measurement);
+        _verifier = new DummyVerifierRunner(distributor, measurement);
+        _curator = new DummyCuratorRunner(knowledgeStore, distributor, measurement);
     }
 
     // 枠組みごとのプランナー／ワーカー（レジストリへ委譲）

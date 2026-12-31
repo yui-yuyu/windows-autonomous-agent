@@ -2,6 +2,7 @@ using Agent.Core.Engine.Runners.Prompts;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
+using Agent.Core.Settings;
 using Agent.Core.Skills;
 using Agent.Core.Tools;
 using Microsoft.Agents.AI;
@@ -18,12 +19,20 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// </summary>
 internal sealed class WorkerAgentFactory
 {
-    private readonly MafAgentRuntime _runtime;
+    private readonly AgentSettings _settings;
+    private readonly ToolSetup? _toolSetup;
+    private readonly KnowledgeStore _knowledge;
+    private readonly MafAgentFactory _agents;
     private readonly GoalFramework _framework;
 
-    internal WorkerAgentFactory(MafAgentRuntime runtime, GoalFramework framework)
+    internal WorkerAgentFactory(
+        AgentSettings settings, ToolSetup? toolSetup, KnowledgeStore knowledge,
+        MafAgentFactory agents, GoalFramework framework)
     {
-        _runtime = runtime;
+        _settings = settings;
+        _toolSetup = toolSetup;
+        _knowledge = knowledge;
+        _agents = agents;
         _framework = framework;
     }
 
@@ -33,7 +42,7 @@ internal sealed class WorkerAgentFactory
         {
             return null;
         }
-        return SkillLoader.Scan(_runtime.Settings.ResolvedSkillsRoot)
+        return SkillLoader.Scan(_settings.ResolvedSkillsRoot)
             .FirstOrDefault(s => s.Name.Equals(skillName, StringComparison.OrdinalIgnoreCase));
     }
 
@@ -47,37 +56,22 @@ internal sealed class WorkerAgentFactory
     {
         var (instructions, tools, toolNotes) = await BuildPartsAsync(
             goal, stepRecorder, cancellationToken);
-        var chatClient = _runtime.CreateStoreDisabledChatClient();
-        var options = new ChatClientAgentOptions
-        {
-            Name = AgentNames.Worker,
-            ChatOptions = new ChatOptions
-            {
-                Instructions = instructions,
-                Tools = tools,
-                RawRepresentationFactory = MafAgentRuntime.CreateReasoningFactory(
-                    _runtime.Settings.ResolvedReasoningEffortWorker),
-            },
-            ChatHistoryProvider = new InMemoryChatHistoryProvider(),
-            AIContextProviders = new AIContextProvider[]
-            {
-                _runtime.CreateCompactionProvider(chatClient, WorkerPrompts.SummarizationPrompt),
-            },
-        };
-        return (chatClient.AsAIAgent(options), toolNotes);
+        var agent = _agents.CreateAgent(
+            AgentNames.Worker, instructions, tools,
+            _settings.ResolvedReasoningEffortWorker, WorkerPrompts.SummarizationPrompt);
+        return (agent, toolNotes);
     }
 
     /// <summary>
     /// ワーカーの指示とツール一式を組み立てる。
-    /// 構成はゴールから決定的に決まる（スキル名はゴールに付き、ツール台帳は
-    /// 起動時に確定）ため、継続セッションではゴールごとに1回だけ組み立てる。
+    /// 継続セッションでも実行ごとに組み立てる。
     /// </summary>
     private async Task<(string Instructions, IList<AITool>? Tools, IReadOnlyList<string> ToolNotes)>
         BuildPartsAsync(
             ShortTermGoal goal, StepRecorder stepRecorder,
             CancellationToken cancellationToken)
     {
-        var workRoot = _runtime.Settings.ResolvedWorkRoot;
+        var workRoot = _settings.ResolvedWorkRoot;
         IList<AITool>? tools = null;
         var toolNotes = new List<string>();
 
@@ -86,17 +80,17 @@ internal sealed class WorkerAgentFactory
         // ツール呼び出しは StepRecorder でトレースし、実行結果に載せて試行記録へ残す。
         var skill = FindSkill(goal.SkillName);
         var fileTools = FrameworkWorkspace.CreateScopedFileTools(
-            _runtime.Settings.ResolvedWorkFolders, workRoot,
-            _runtime.Settings.ResolvedFrameworksRoot, _framework);
+            _settings.ResolvedWorkFolders, workRoot,
+            _settings.ResolvedFrameworksRoot, _framework);
         var includedCliToolIds = new List<string>();
         var built = ExecuteToolBuilder.Build(
-            skill?.Tools ?? Array.Empty<string>(), fileTools, _runtime.ToolSetup, toolNotes,
+            skill?.Tools ?? Array.Empty<string>(), fileTools, _toolSetup, toolNotes,
             includedCliToolIds, stepRecorder);
         // 共有ナレッジの書き込みツールは常備装備として渡す（気付いた環境の事実や
         // 一般化できる教訓を残すため。ステップトレースにも記録される）
         var toolList = built.ToList();
         toolList.AddRange(KnowledgeToolBuilder.Build(
-            _runtime.Knowledge, KnowledgeRole.Worker, stepRecorder));
+            _knowledge, KnowledgeRole.Worker, stepRecorder));
         // 枠組みメモの追記ツールも常備装備として渡す（記録目的の作業ログ・
         // 中間メモをファイル量産せず枠組みの状態へ残すため。Issue #44）
         toolList.AddRange(FrameworkNoteToolBuilder.Build(
@@ -123,7 +117,7 @@ internal sealed class WorkerAgentFactory
         foreach (var toolId in includedCliToolIds)
         {
             var toolSkillBody = await ToolSkillLoader.LoadBodyOnlyAsync(
-                _runtime.Settings.ResolvedSkillsRoot, toolId, cancellationToken);
+                _settings.ResolvedSkillsRoot, toolId, cancellationToken);
             if (toolSkillBody is not null)
             {
                 TimingScope.AddInstructionPart("ツールスキル本文", toolSkillBody.Length);

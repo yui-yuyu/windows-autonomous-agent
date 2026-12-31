@@ -3,6 +3,7 @@ using Agent.Core.Engine.Runners.Prompts;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
+using Agent.Core.Settings;
 using Agent.Core.Skills;
 using Agent.Core.Tools;
 
@@ -15,21 +16,32 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// セッション履歴の保存・復元は所有者である組み立て側（レジストリ）が
 /// 作った PlannerSession が担い、ここへ注入される。エージェントは
 /// 呼び出しごとに組み立て、Runner は履歴の読み込み→実行→保存の区間を
-/// 直列化して回し、プロンプト組み立て・結果解釈だけを行う。共有基盤（クライアント、
-/// 計測、ナレッジ配布）は MafAgentRuntime を全インスタンスで共有する。
+/// 直列化して回し、プロンプト組み立て・結果解釈だけを行う。
 /// </summary>
 internal sealed class PlannerRunner : IPlannerRunner
 {
-    private readonly MafAgentRuntime _runtime;
+    private readonly AgentSettings _settings;
+    private readonly ToolSetup? _toolSetup;
+    private readonly IAgentCallObserver _observer;
+    private readonly AgentCallExecutor _executor;
+    private readonly KnowledgeDistributor _distributor;
+    private readonly MafOneShotRunner _oneShot;
     private readonly GoalFramework _framework;
     private readonly PlannerSession _session;
 
     public string FrameworkId => _framework.Id;
 
     internal PlannerRunner(
-        MafAgentRuntime runtime, GoalFramework framework, PlannerSession session)
+        AgentSettings settings, ToolSetup? toolSetup, IAgentCallObserver observer,
+        AgentCallExecutor executor, KnowledgeDistributor distributor,
+        MafOneShotRunner oneShot, GoalFramework framework, PlannerSession session)
     {
-        _runtime = runtime;
+        _settings = settings;
+        _toolSetup = toolSetup;
+        _observer = observer;
+        _executor = executor;
+        _distributor = distributor;
+        _oneShot = oneShot;
         _framework = framework;
         _session = session;
     }
@@ -41,18 +53,25 @@ internal sealed class PlannerRunner : IPlannerRunner
     /// 応答解釈失敗時の単発再試行とログ上で区別できるようにする。
     /// </summary>
     private async Task<(string Text, TokenUsage Usage)> RunPlannerAsync(
-        AgentCallKind callKind, string prompt, CancellationToken cancellationToken)
+        AgentCallKind callKind, string prompt, CancellationToken cancellationToken,
+        bool includeKnowledge = false)
     {
         return await _session.RunSerializedAsync(async () =>
         {
             var prepared = await _session.LoadAsync(cancellationToken);
-            var run = await _runtime.Executor.RunObservedAsync(
+            if (includeKnowledge)
+            {
+                prompt = KnowledgeDistributor.WithKnowledge(prompt,
+                    _distributor.KnowledgeSectionFor(
+                        KnowledgeRole.Planner, _session.Distribution, prepared.GoalVersion));
+            }
+            var run = await _executor.RunObservedAsync(
                 prepared.Agent, prepared.Session, prompt,
                 callKind,
                 PlannerPrompts.PlannerCompactionMarker, CompactionRole.Planner,
                 includeScopeTotal: true, cancellationToken,
                 // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
-                onCompactionDetected: _ => _session.ForgetKnowledgeDistribution());
+                onCompactionDetected: _ => _session.Distribution.Forget());
             await _session.SaveAsync(prepared, cancellationToken);
             return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
         }, cancellationToken);
@@ -98,7 +117,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     /// <summary>CLIツール1件の説明と使用可否（検証結果つき）を1行にする。</summary>
     private string DescribeCliToolAvailability(string toolId)
     {
-        if (_runtime.ToolSetup is null || !_runtime.ToolSetup.Registry.TryGet(toolId, out var def))
+        if (_toolSetup is null || !_toolSetup.Registry.TryGet(toolId, out var def))
         {
             return $"{toolId}（台帳に未登録のため使用不可）";
         }
@@ -107,11 +126,11 @@ internal sealed class PlannerRunner : IPlannerRunner
         var description = string.IsNullOrWhiteSpace(def.Description)
             ? def.DisplayName
             : MafJson.Truncate(def.Description.ReplaceLineEndings(" "));
-        if (_runtime.ToolSetup.IsUsable(toolId))
+        if (_toolSetup.IsUsable(toolId))
         {
             return $"{toolId}（{description}／使用可）";
         }
-        var status = _runtime.ToolSetup.GetStatus(toolId);
+        var status = _toolSetup.GetStatus(toolId);
         return $"{toolId}（{description}／検証NGのため使用不可: {status.Status}）";
     }
 
@@ -124,9 +143,9 @@ internal sealed class PlannerRunner : IPlannerRunner
             次の長期ゴールを、達成までのロードマップに分解してください。
             - 長期ゴール: 『{goal.Title}』（v{goal.Version}）
             - 長期ゴールの説明: {goal.Description}
-            {MafPromptSections.PurposeSection(_runtime.Settings, _framework)}
+            {MafPromptSections.PurposeSection(_settings, _framework)}
             {MafPromptSections.FrameworkNotesSection(_framework)}
-            {_runtime.Settings.ResolvedWorkFolders.PromptLine()}
+            {_settings.ResolvedWorkFolders.PromptLine()}
             ステップと完了条件は目的に沿って定め、非ゴールに踏み込むステップは作らないでください。
             """;
         // プランナーの継続セッションで生成する。エラーが出たら単発で無理に
@@ -139,27 +158,25 @@ internal sealed class PlannerRunner : IPlannerRunner
         {
             (text, usage) = await RunPlannerAsync(
                 AgentCallKind.PlannerRoadmap,
-                "【依頼種別: ロードマップ生成】\n" + MafAgentRuntime.WithKnowledge(body,
-                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, _session.KnowledgeKey)),
-                cancellationToken);
+                "【依頼種別: ロードマップ生成】\n" + body,
+                cancellationToken, includeKnowledge: true);
             dto = MafJson.Parse<RoadmapDto>(text);
             if (dto is null)
             {
-                _runtime.Observer.OnDiagnosticLog("プランナーのロードマップ生成応答を解釈できなかったため、この回は単発セッションで再試行します。");
+                _observer.OnDiagnosticLog("プランナーのロードマップ生成応答を解釈できなかったため、この回は単発セッションで再試行します。");
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _session.ForgetKnowledgeDistribution();
-            _runtime.Observer.OnDiagnosticLog($"プランナーの実行でエラーのため、ロードマップ生成を止めます: {ex.Message}");
+            _observer.OnDiagnosticLog($"プランナーの実行でエラーのため、ロードマップ生成を止めます: {ex.Message}");
             throw;
         }
         if (dto is null)
         {
-            (text, usage) = await _runtime.RunOnceAsync(
+            (text, usage) = await _oneShot.RunOnceAsync(
                 AgentCallKind.PlannerRoadmapOneShot, PlannerPrompts.RoadmapInstructions,
-                MafAgentRuntime.WithKnowledge(body, _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, MafAgentRuntime.OneShotKnowledgeKey())),
-                cancellationToken, _runtime.Settings.ResolvedReasoningEffortPlanner);
+                KnowledgeDistributor.WithKnowledge(body, _distributor.KnowledgeSectionFor(KnowledgeRole.Planner)),
+                cancellationToken, _settings.ResolvedReasoningEffortPlanner);
             dto = MafJson.Parse<RoadmapDto>(text)
                 ?? throw new InvalidOperationException(
                     $"ロードマップの応答をJSONとして解釈できませんでした: {MafJson.Truncate(text)}");
@@ -201,7 +218,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         var body = $"""
             ロードマップの進捗を評価してください。
             - 長期ゴール: 『{goal.Title}』（v{goal.Version}）
-            {MafPromptSections.PurposeSection(_runtime.Settings, _framework)}
+            {MafPromptSections.PurposeSection(_settings, _framework)}
             {MafPromptSections.FrameworkNotesSection(_framework)}
             - 長期ゴールの完了条件:
             {(goal.CompletionCriteria.Count == 0 ? "（未設定）" : string.Join("\n", goal.CompletionCriteria.Select(c => $"  - {c}")))}
@@ -225,27 +242,25 @@ internal sealed class PlannerRunner : IPlannerRunner
         {
             (text, usage) = await RunPlannerAsync(
                 AgentCallKind.PlannerRoadmapEvaluation,
-                "【依頼種別: ロードマップ評価】\n" + MafAgentRuntime.WithKnowledge(body,
-                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, _session.KnowledgeKey)),
-                cancellationToken);
+                "【依頼種別: ロードマップ評価】\n" + body,
+                cancellationToken, includeKnowledge: true);
             dto = MafJson.Parse<RoadmapEvaluationDto>(text);
             if (dto is null)
             {
-                _runtime.Observer.OnDiagnosticLog("プランナーのロードマップ評価応答を解釈できなかったため、この回は単発セッションで再試行します。");
+                _observer.OnDiagnosticLog("プランナーのロードマップ評価応答を解釈できなかったため、この回は単発セッションで再試行します。");
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _session.ForgetKnowledgeDistribution();
-            _runtime.Observer.OnDiagnosticLog($"プランナーの実行でエラーのため、ロードマップ評価を止めます: {ex.Message}");
+            _observer.OnDiagnosticLog($"プランナーの実行でエラーのため、ロードマップ評価を止めます: {ex.Message}");
             throw;
         }
         if (dto is null)
         {
-            (text, usage) = await _runtime.RunOnceAsync(
+            (text, usage) = await _oneShot.RunOnceAsync(
                 AgentCallKind.PlannerRoadmapEvaluationOneShot, PlannerPrompts.RoadmapEvaluationInstructions,
-                MafAgentRuntime.WithKnowledge(body, _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, MafAgentRuntime.OneShotKnowledgeKey())),
-                cancellationToken, _runtime.Settings.ResolvedReasoningEffortPlanner);
+                KnowledgeDistributor.WithKnowledge(body, _distributor.KnowledgeSectionFor(KnowledgeRole.Planner)),
+                cancellationToken, _settings.ResolvedReasoningEffortPlanner);
             dto = MafJson.Parse<RoadmapEvaluationDto>(text)
                 ?? throw new InvalidOperationException(
                     $"ロードマップ評価の応答をJSONとして解釈できませんでした: {MafJson.Truncate(text)}");
@@ -274,7 +289,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             .OrderBy(i => i.Priority)
             .Select(i => $"- {i.Title}")
             .ToList();
-        var skills = SkillLoader.Scan(_runtime.Settings.ResolvedSkillsRoot);
+        var skills = SkillLoader.Scan(_settings.ResolvedSkillsRoot);
         // ゴールの実現可能性（Issue #27、#30 で再定義）: ゴールを立てるプランナーへ、
         // ワーカーに実際に渡る道具（スキルごとのCLIツールの使用可否まで）を見せる。
         // 道具では実現できないゴールを立てさせないための前提情報。
@@ -300,9 +315,9 @@ internal sealed class PlannerRunner : IPlannerRunner
             現在の状態:
             - 長期ゴール: 『{_framework.Goal.Title}』（v{_framework.Goal.Version}）
             - 長期ゴールの説明: {_framework.Goal.Description}
-            {MafPromptSections.PurposeSection(_runtime.Settings, _framework)}
+            {MafPromptSections.PurposeSection(_settings, _framework)}
             - 完了サイクル数: {_framework.CycleCount}
-            {_runtime.Settings.ResolvedWorkFolders.PromptLine()}
+            {_settings.ResolvedWorkFolders.PromptLine()}
             - ロードマップ:
             {roadmapSection}
             - 直近のサイクル:
@@ -328,9 +343,8 @@ internal sealed class PlannerRunner : IPlannerRunner
         {
             var (plannerText, plannerUsage) = await RunPlannerAsync(
                 AgentCallKind.PlannerProposal,
-                "【依頼種別: 短期ゴール提案】\n" + MafAgentRuntime.WithKnowledge(body,
-                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, _session.KnowledgeKey)),
-                cancellationToken);
+                "【依頼種別: 短期ゴール提案】\n" + body,
+                cancellationToken, includeKnowledge: true);
             if (TryParseProposals(plannerText) is { } parsed)
             {
                 return new ProposalsResult(
@@ -340,18 +354,17 @@ internal sealed class PlannerRunner : IPlannerRunner
                     parsed.ProposedGoalDescription,
                     parsed.RoadmapRevision);
             }
-            _runtime.Observer.OnDiagnosticLog("プランナーの提案応答を解釈できなかったため、この回は単発セッションで再試行します。");
+            _observer.OnDiagnosticLog("プランナーの提案応答を解釈できなかったため、この回は単発セッションで再試行します。");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _session.ForgetKnowledgeDistribution();
-            _runtime.Observer.OnDiagnosticLog($"プランナーの実行でエラーのため、短期ゴール提案を止めます: {ex.Message}");
+            _observer.OnDiagnosticLog($"プランナーの実行でエラーのため、短期ゴール提案を止めます: {ex.Message}");
             throw;
         }
-        var (text, usage) = await _runtime.RunOnceAsync(
+        var (text, usage) = await _oneShot.RunOnceAsync(
             AgentCallKind.PlannerProposalOneShot, PlannerPrompts.ProposeInstructions,
-            MafAgentRuntime.WithKnowledge(body, _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, MafAgentRuntime.OneShotKnowledgeKey())),
-            cancellationToken, _runtime.Settings.ResolvedReasoningEffortPlanner);
+            KnowledgeDistributor.WithKnowledge(body, _distributor.KnowledgeSectionFor(KnowledgeRole.Planner)),
+            cancellationToken, _settings.ResolvedReasoningEffortPlanner);
         var parsedProposals = TryParseProposals(text)
             ?? throw new InvalidOperationException(
                 $"短期ゴール候補の応答をJSONとして解釈できませんでした: {MafJson.Truncate(text)}");
@@ -459,8 +472,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _session.ForgetKnowledgeDistribution();
-            _runtime.Observer.OnDiagnosticLog(
+            _observer.OnDiagnosticLog(
                 $"サイクル結果のプランナーへの報告に失敗したため、この回の文脈蓄積はスキップします: {ex.Message}");
             return TokenUsage.Zero;
         }
@@ -488,8 +500,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _session.ForgetKnowledgeDistribution();
-            _runtime.Observer.OnDiagnosticLog(
+            _observer.OnDiagnosticLog(
                 $"上司指示のプランナーへの投入に失敗したため、この回の文脈蓄積はスキップします: {ex.Message}");
             return TokenUsage.Zero;
         }
@@ -509,7 +520,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         CancellationToken cancellationToken)
     {
         using var timingScope = AgentCallKind.PlannerFeasibility.BeginTimingScope();
-        var skills = SkillLoader.Scan(_runtime.Settings.ResolvedSkillsRoot);
+        var skills = SkillLoader.Scan(_settings.ResolvedSkillsRoot);
         var body = $"""
             短期ゴールの実行冒頭に、実行担当から「与えられたツールではゴール自体を
             実現できない」という申告がありました。作業はまだ始まっていません。
@@ -519,7 +530,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             - change_skill: 別のスキル（使えるCLIツール）に替えれば実現できる場合
             - reject: 作業の工夫で実現できる、または申告の根拠が弱い場合。そのまま実行させる
             - 長期ゴール: 『{_framework.Goal.Title}』
-            {MafPromptSections.PurposeSection(_runtime.Settings, _framework)}
+            {MafPromptSections.PurposeSection(_settings, _framework)}
             - 短期ゴール: {goal.Title}（狙い: {goal.Rationale}／期待する成果物: {goal.ExpectedArtifact}）
             - 現在のスキル: {goal.SkillName ?? "（指定なし。ファイル基本ツールのみ）"}
             - 実行担当の申告:
@@ -532,9 +543,8 @@ internal sealed class PlannerRunner : IPlannerRunner
         {
             var (plannerText, plannerUsage) = await RunPlannerAsync(
                 AgentCallKind.PlannerFeasibility,
-                "【依頼種別: ゴールの実現可能性判断】\n" + MafAgentRuntime.WithKnowledge(body,
-                    _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, _session.KnowledgeKey)),
-                cancellationToken);
+                "【依頼種別: ゴールの実現可能性判断】\n" + body,
+                cancellationToken, includeKnowledge: true);
             if (TryParseFeasibilityJudgment(plannerText) is { } parsed)
             {
                 return new GoalFeasibilityJudgment(
@@ -543,19 +553,18 @@ internal sealed class PlannerRunner : IPlannerRunner
                     parsed.RevisedRationale,
                     parsed.NewSkillName);
             }
-            _runtime.Observer.OnDiagnosticLog("プランナーの実現可能性判断の応答を解釈できなかったため、この回は単発セッションで再試行します。");
+            _observer.OnDiagnosticLog("プランナーの実現可能性判断の応答を解釈できなかったため、この回は単発セッションで再試行します。");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _session.ForgetKnowledgeDistribution();
-            _runtime.Observer.OnDiagnosticLog(
+            _observer.OnDiagnosticLog(
                 $"プランナーの実行でエラーのため、実現可能性の判断を止めます: {ex.Message}");
             throw;
         }
-        var (text, usage) = await _runtime.RunOnceAsync(
+        var (text, usage) = await _oneShot.RunOnceAsync(
             AgentCallKind.PlannerFeasibilityOneShot, PlannerPrompts.FeasibilityInstructions,
-            MafAgentRuntime.WithKnowledge(body, _runtime.KnowledgeSectionFor(KnowledgeRole.Planner, MafAgentRuntime.OneShotKnowledgeKey())),
-            cancellationToken, _runtime.Settings.ResolvedReasoningEffortPlanner);
+            KnowledgeDistributor.WithKnowledge(body, _distributor.KnowledgeSectionFor(KnowledgeRole.Planner)),
+            cancellationToken, _settings.ResolvedReasoningEffortPlanner);
         var parsedJudgment = TryParseFeasibilityJudgment(text);
         return parsedJudgment is null
             ? new GoalFeasibilityJudgment(

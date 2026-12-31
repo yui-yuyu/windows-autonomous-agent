@@ -5,6 +5,7 @@ using Agent.Core.Engine.Runners.Prompts;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
+using Agent.Core.Settings;
 using Microsoft.Agents.AI;
 
 namespace Agent.Core.Engine.Runners.Maf;
@@ -18,12 +19,20 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// </summary>
 internal sealed class FrontDeskRunner : IFrontDeskRunner
 {
-    private readonly MafAgentRuntime _runtime;
+    private readonly AgentSettings _settings;
+    private readonly IAgentCallObserver _observer;
+    private readonly AgentCallExecutor _executor;
+    private readonly KnowledgeDistributor _distributor;
     private readonly FrontDeskSessions _sessions;
 
-    internal FrontDeskRunner(MafAgentRuntime runtime, FrontDeskSessions sessions)
+    internal FrontDeskRunner(
+        AgentSettings settings, IAgentCallObserver observer, AgentCallExecutor executor,
+        KnowledgeDistributor distributor, FrontDeskSessions sessions)
     {
-        _runtime = runtime;
+        _settings = settings;
+        _observer = observer;
+        _executor = executor;
+        _distributor = distributor;
         _sessions = sessions;
     }
 
@@ -32,13 +41,13 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
     /// 応答テキストとトークン使用量を返す。実行後は履歴を保存する。
     /// </summary>
     private async Task<(string Text, TokenUsage Usage)> RunFrontAsync(
-        string prompt, ConversationContext conversation,
+        Func<string, string> buildPrompt, ConversationContext conversation,
         CancellationToken cancellationToken,
         AIAgent? agentOverride = null, AgentCallKind callKind = AgentCallKind.FrontDeskChat,
         bool ephemeralSession = false)
     {
         return await _sessions.RunSerializedAsync(
-            conversation.ConversationKey, async () =>
+            conversation.ConversationKey, async distribution =>
         {
             // 配達文生成（Issue #38）は使い捨てセッションで回す。報告文を書く
             // 往復を通常会話のセッション履歴に残すと、窓口が状況報告モードに
@@ -47,23 +56,24 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
             // 追加されるため、報告済みであることはそちらで担保される
             var (sessionAgent, session) = ephemeralSession
                 ? (agentOverride!, await agentOverride!.CreateSessionAsync(cancellationToken))
-                : await _sessions.LoadAsync(conversation, cancellationToken);
+                : await _sessions.LoadAsync(conversation, distribution, cancellationToken);
+            var prompt = buildPrompt(ephemeralSession ? string.Empty :
+                _distributor.KnowledgeSectionFor(KnowledgeRole.Front, distribution));
             var agent = agentOverride ?? sessionAgent;
-            var run = await _runtime.Executor.RunObservedAsync(
+            var run = await _executor.RunObservedAsync(
                 agent, session, prompt, callKind,
                 FrontDeskPrompts.FrontCompactionMarker,
                 // 使い捨てセッションでは圧縮検出を通知しない（従来どおり）
                 ephemeralSession ? null : CompactionRole.FrontDesk,
                 includeScopeTotal: true, cancellationToken,
-                onCompactionDetected: _ => _sessions.ForgetKnowledgeDistribution(
-                    conversation.ConversationKey));
+                onCompactionDetected: _ => distribution.Forget());
             if (!ephemeralSession)
             {
                 await _sessions.SaveAsync(
-                    conversation.ConversationKey, agent, session, cancellationToken);
+                    conversation.ConversationKey, agent, session, distribution, cancellationToken);
             }
             return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
-        }, cancellationToken);
+        }, cancellationToken, ephemeralSession);
     }
 
     /// <summary>
@@ -95,19 +105,15 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
                 ? $"{userMessage}\n\n{note}"
                 : $"{userMessage}\n\n{note}\n{knowledgeSection}";
         }
-        var prompt = BuildPrompt(_runtime.KnowledgeSectionFor(
-            KnowledgeRole.Front, $"front:{conversation.ConversationKey}",
-            includeIndex: true, indexOnly: true));
         try
         {
             var (text, usage) = await RunFrontAsync(
-                prompt, conversation, cancellationToken);
+                BuildPrompt, conversation, cancellationToken);
             return new FrontDeskReply(ParseFrontReplyText(text), usage);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _sessions.ForgetKnowledgeDistribution(conversation.ConversationKey);
-            _runtime.Observer.OnDiagnosticLog(
+            _observer.OnDiagnosticLog(
                 $"窓口の実行でエラーのため、応答を止めます: " +
                 $"{ex.GetType().Name}: {ex.Message}");
             // 汎用メッセージだけでは切り分けられないため、プロバイダ・モデル・
@@ -125,7 +131,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
                 .Take(8);
             throw new InvalidOperationException(
                 $"窓口応答の取得に失敗しました" +
-                $"（{_runtime.Settings.ResolvedModelProvider} / {_runtime.Settings.ResolvedModelName}）: " +
+                $"（{_settings.ResolvedModelProvider} / {_settings.ResolvedModelName}）: " +
                 $"{ex.GetType().Name}: {ex.Message}" +
                 $" [最内: {innermost.GetType().Name}: {innermost.Message}]" +
                 $" [{string.Join(" <- ", frames)}]",
@@ -186,7 +192,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         {
             var agent = _sessions.CreateAgent(request.Conversation.Channel, includeTools: false);
             var (text, usage) = await RunFrontAsync(
-                prompt, request.Conversation, cancellationToken,
+                _ => prompt, request.Conversation, cancellationToken,
                 agentOverride: agent, callKind: AgentCallKind.FrontDeskReport,
                 ephemeralSession: true);
             var reply = new FrontDeskReply(ParseFrontReplyText(text), usage);
@@ -195,7 +201,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // 使い捨てセッションのため、通常会話の履歴には触らない
-            _runtime.Observer.OnDiagnosticLog(
+            _observer.OnDiagnosticLog(
                 $"配達文の生成に失敗したため、決定的な報告文へフォールバックします: {ex.Message}");
             return null;
         }

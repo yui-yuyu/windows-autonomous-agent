@@ -13,17 +13,22 @@ namespace Agent.Core.Engine.Runners.Dummy;
 /// </summary>
 internal sealed class DummyWorkerRunner : IWorkerRunner
 {
-    private readonly DummyAgentRuntime _runtime;
+    private readonly IAgentCallObserver _observer;
+    private readonly KnowledgeDistributor _distributor;
+    private readonly DummyCallMeasurement _measurement;
     private readonly GoalFramework _framework;
     private readonly DummyWorkerSession _session;
 
     public string FrameworkId => _framework.Id;
 
     internal DummyWorkerRunner(
-        DummyAgentRuntime runtime, GoalFramework framework,
+        IAgentCallObserver observer, KnowledgeDistributor distributor,
+        DummyCallMeasurement measurement, GoalFramework framework,
         DummyWorkerSession session)
     {
-        _runtime = runtime;
+        _observer = observer;
+        _distributor = distributor;
+        _measurement = measurement;
         _framework = framework;
         _session = session;
     }
@@ -41,10 +46,11 @@ internal sealed class DummyWorkerRunner : IWorkerRunner
     private Task<ExecutionResult> ExecuteCoreAsync(
         ShortTermGoal goal, string? feasibilityDirective)
     {
-        _runtime.Measure(AgentCallKind.WorkerExecuteNew, _framework,
-            _runtime.DistributeKnowledge(KnowledgeRole.Worker),
+        var (kind, contextLabel) = _session.LoadContext(goal);
+        _measurement.Measure(kind, _framework,
+            _distributor.KnowledgeSectionFor(KnowledgeRole.Worker,
+                _session.Distribution, _framework.Goal.Version).Length,
             goal.Title.Length + goal.ExpectedArtifact.Length);
-        var contextLabel = _session.LoadContextLabel(goal);
         // ゴールの実現可能性の申告の決定的再現（Issue #27、#30 で再定義）:
         // 実行冒頭に、タイトル／期待成果物へマーカー付きのゴールがあれば作業を
         // 始めず申告だけを返す。却下の指示が付いた再実行では「（申告を退ける）」の
@@ -90,13 +96,13 @@ internal sealed class DummyWorkerRunner : IWorkerRunner
                     noteResult)));
         foreach (var step in result.Steps!)
         {
-            _runtime.Observer.OnStepRecorded(step);
+            _observer.OnStepRecorded(step);
         }
         _session.SaveContext(goal);
         // ダミーは API を呼ばない（使用量 0）。ライブ更新の配線確認のため完了通知だけ出す
         try
         {
-            _runtime.Observer.OnApiCallCompleted(TokenUsage.Zero);
+            _observer.OnApiCallCompleted(TokenUsage.Zero);
         }
         catch
         {

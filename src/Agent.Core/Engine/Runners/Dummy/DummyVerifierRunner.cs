@@ -6,9 +6,14 @@ namespace Agent.Core.Engine.Runners.Dummy;
 /// <summary>検証者（方向確認）のダミー実装。</summary>
 internal sealed class DummyVerifierRunner : IVerifierRunner
 {
-    private readonly DummyAgentRuntime _runtime;
+    private readonly KnowledgeDistributor _distributor;
+    private readonly DummyCallMeasurement _measurement;
 
-    internal DummyVerifierRunner(DummyAgentRuntime runtime) => _runtime = runtime;
+    internal DummyVerifierRunner(KnowledgeDistributor distributor, DummyCallMeasurement measurement)
+    {
+        _distributor = distributor;
+        _measurement = measurement;
+    }
 
     /// <summary>
     /// 方向確認のダミー実装（決定的。Issue #30）。短期ゴールのタイトル／期待成果物に
@@ -20,8 +25,8 @@ internal sealed class DummyVerifierRunner : IVerifierRunner
         CancellationToken cancellationToken)
     {
         // 検証者へ渡るのは環境系のみ（タグで絞られる）
-        _runtime.Measure(AgentCallKind.VerifierDirectionCheck, framework,
-            _runtime.DistributeKnowledge(KnowledgeRole.Verifier),
+        _measurement.Measure(AgentCallKind.VerifierDirectionCheck, framework,
+            _distributor.KnowledgeSectionFor(KnowledgeRole.Verifier).Length,
             result.Summary.Length);
         var markerText = goal.Title + "／" + goal.ExpectedArtifact;
         if (markerText.Contains("（重大な逸脱）"))

@@ -3,9 +3,9 @@ using Agent.Core.Engine.Runners.Prompts;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
+using Agent.Core.Settings;
 using Agent.Core.Tools;
 using Microsoft.Agents.AI;
-using Microsoft.Extensions.AI;
 
 namespace Agent.Core.Engine.Runners.Maf.Sessions;
 
@@ -28,51 +28,37 @@ namespace Agent.Core.Engine.Runners.Maf.Sessions;
 /// </summary>
 internal sealed class PlannerSession
 {
-    private readonly MafAgentRuntime _runtime;
+    private readonly AgentSettings _settings;
+    private readonly KnowledgeStore _knowledge;
+    private readonly IAgentCallObserver _observer;
+    private readonly MafAgentFactory _agents;
     private readonly GoalFramework _framework;
     private readonly string _sessionFilePath;
-    private readonly SemaphoreSlim _lock = new(1, 1);
+    private readonly SessionGate _gate = new();
 
     internal string FrameworkId => _framework.Id;
 
-    internal PlannerSession(MafAgentRuntime runtime, GoalFramework framework)
+    internal PlannerSession(
+        AgentSettings settings, KnowledgeStore knowledge, IAgentCallObserver observer,
+        MafAgentFactory agents, GoalFramework framework)
     {
-        _runtime = runtime;
+        _settings = settings;
+        _knowledge = knowledge;
+        _observer = observer;
+        _agents = agents;
         _framework = framework;
-        _sessionFilePath = runtime.Settings.PlannerSessionFilePathFor(framework.Id);
+        _sessionFilePath = settings.PlannerSessionFilePathFor(framework.Id);
     }
 
-    /// <summary>継続セッションに対応する配布キー（枠組み＋ゴールの版）。</summary>
-    internal string KnowledgeKey => $"planner:{FrameworkId}:{_framework.Goal.Version}";
-
-    /// <summary>この枠組みの配布済み指紋だけを破棄する接頭辞。</summary>
-    private string KnowledgeKeyPrefix => $"planner:{FrameworkId}:";
-
-    /// <summary>
-    /// 圧縮でナレッジ本文が失われた可能性があるため、配布済み指紋を
-    /// 破棄して次回は全文を配り直す（実行側のコールバックから呼ばれる）。
-    /// 中止・エラーで履歴を保存しなかった場合も、次回に全文を配るため呼ぶ。
-    /// </summary>
-    internal void ForgetKnowledgeDistribution() =>
-        _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix);
+    internal KnowledgeDistributionState Distribution => _gate.Distribution;
 
     /// <summary>
     /// 実行区間（読み込み→実行→保存）を枠組み単位で直列化する。
     /// エンジンの呼び出しは逐次だが、念のためセマフォで直列化する。
     /// </summary>
-    internal async Task<T> RunSerializedAsync<T>(
-        Func<Task<T>> action, CancellationToken cancellationToken)
-    {
-        await _lock.WaitAsync(cancellationToken);
-        try
-        {
-            return await action();
-        }
-        finally
-        {
-            _lock.Release();
-        }
-    }
+    internal Task<T> RunSerializedAsync<T>(
+        Func<Task<T>> action, CancellationToken cancellationToken) =>
+        _gate.RunAsync(action, cancellationToken);
 
     /// <summary>
     /// 1回の呼び出し分として組み立てたエージェントと、読み込んだセッション
@@ -83,35 +69,22 @@ internal sealed class PlannerSession
         AIAgent Agent, AgentSession Session, int GoalVersion);
 
     /// <summary>
-    /// プランナー用エージェントを作る。store=false 構成＋読み取り専用ツール
-    /// （file_list / file_read）＋CompactionProvider（要約圧縮）付き。
+    /// プランナー用エージェントを作る。store=false 構成＋枠組み用のファイル・ナレッジ・メモツール
+    /// ＋CompactionProvider（要約圧縮）付き。
     /// 指示は生成・提案・評価・報告受領を1つに統合した PlannerPrompts.PlannerInstructions を使う。
     /// </summary>
     private AIAgent CreateAgent()
     {
-        var chatClient = _runtime.CreateStoreDisabledChatClient();
-        var options = new ChatClientAgentOptions
-        {
-            Name = AgentNames.Planner,
-            ChatOptions = new ChatOptions
-            {
-                Instructions = PlannerPrompts.PlannerInstructions,
-                Tools = PlannerToolBuilder.Build(FrameworkWorkspace.CreateScopedFileTools(
-                        _runtime.Settings.ResolvedWorkFolders, _runtime.Settings.ResolvedWorkRoot,
-                        _runtime.Settings.ResolvedFrameworksRoot, _framework))
-                    .Concat(KnowledgeToolBuilder.Build(_runtime.Knowledge, KnowledgeRole.Planner))
-                    .Concat(FrameworkNoteToolBuilder.Build(_framework, "プランナー"))
-                    .ToList(),
-                RawRepresentationFactory = MafAgentRuntime.CreateReasoningFactory(
-                    _runtime.Settings.ResolvedReasoningEffortPlanner),
-            },
-            ChatHistoryProvider = new InMemoryChatHistoryProvider(),
-            AIContextProviders = new AIContextProvider[]
-            {
-                _runtime.CreateCompactionProvider(chatClient, PlannerPrompts.PlannerSummarizationPrompt),
-            },
-        };
-        return chatClient.AsAIAgent(options);
+        var instructions = PlannerPrompts.PlannerInstructions;
+        var tools = PlannerToolBuilder.Build(FrameworkWorkspace.CreateScopedFileTools(
+                _settings.ResolvedWorkFolders, _settings.ResolvedWorkRoot,
+                _settings.ResolvedFrameworksRoot, _framework))
+            .Concat(KnowledgeToolBuilder.Build(_knowledge, KnowledgeRole.Planner))
+            .Concat(FrameworkNoteToolBuilder.Build(_framework, "プランナー"))
+            .ToList();
+        return _agents.CreateAgent(
+            AgentNames.Planner, instructions, tools,
+            _settings.ResolvedReasoningEffortPlanner, PlannerPrompts.PlannerSummarizationPrompt);
     }
 
     /// <summary>
@@ -124,8 +97,12 @@ internal sealed class PlannerSession
         var agent = CreateAgent();
         var goalVersion = _framework.Goal.Version;
         var session = await TryRestoreAsync(
-                          agent, _framework.Goal.Id, goalVersion, cancellationToken)
-                      ?? await agent.CreateSessionAsync(cancellationToken);
+            agent, _framework.Goal.Id, goalVersion, cancellationToken);
+        if (session is null)
+        {
+            Distribution.Forget();
+            session = await agent.CreateSessionAsync(cancellationToken);
+        }
         return new PreparedSession(agent, session, goalVersion);
     }
 
@@ -143,7 +120,7 @@ internal sealed class PlannerSession
         foreach (var path in new[]
                  {
                      _sessionFilePath,
-                     _runtime.Settings.PlannerSessionFilePath,
+                     _settings.PlannerSessionFilePath,
                  })
         {
             try
@@ -172,7 +149,7 @@ internal sealed class PlannerSession
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _runtime.Observer.OnDiagnosticLog(
+                _observer.OnDiagnosticLog(
                     $"プランナーセッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
                 return null;
             }
@@ -206,7 +183,8 @@ internal sealed class PlannerSession
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _runtime.Observer.OnDiagnosticLog(
+            Distribution.Forget();
+            _observer.OnDiagnosticLog(
                 $"プランナーセッションの保存に失敗しました（次回は最後に保存できた状態から再開します）: {ex.Message}");
         }
     }

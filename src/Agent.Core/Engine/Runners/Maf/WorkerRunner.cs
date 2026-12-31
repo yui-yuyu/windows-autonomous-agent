@@ -3,6 +3,7 @@ using Agent.Core.Engine.Runners.Prompts;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
+using Agent.Core.Settings;
 
 namespace Agent.Core.Engine.Runners.Maf;
 
@@ -16,22 +17,26 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// Runner は履歴の読み込み→実行→保存の区間を直列化して回し、材料を
 /// WorkerPrompts へ渡してターンプロンプトを受け取り、実行・結果解釈
 /// だけを行う。
-/// 共有基盤（クライアント、計測、ナレッジ配布）は MafAgentRuntime を
-/// 全インスタンスで共有する。
 /// </summary>
 internal sealed class WorkerRunner : IWorkerRunner
 {
-    private readonly MafAgentRuntime _runtime;
+    private readonly AgentSettings _settings;
+    private readonly IAgentCallObserver _observer;
+    private readonly AgentCallExecutor _executor;
+    private readonly KnowledgeDistributor _distributor;
     private readonly GoalFramework _framework;
     private readonly WorkerSession _session;
 
     public string FrameworkId => _framework.Id;
 
     internal WorkerRunner(
-        MafAgentRuntime runtime, GoalFramework framework,
-        WorkerSession session)
+        AgentSettings settings, IAgentCallObserver observer, AgentCallExecutor executor,
+        KnowledgeDistributor distributor, GoalFramework framework, WorkerSession session)
     {
-        _runtime = runtime;
+        _settings = settings;
+        _observer = observer;
+        _executor = executor;
+        _distributor = distributor;
         _framework = framework;
         _session = session;
     }
@@ -62,8 +67,7 @@ internal sealed class WorkerRunner : IWorkerRunner
             {
                 // 履歴は保存しないため、次回は最後に保存できた状態から再開する。
                 // ナレッジは次回に全文を配り直す
-                _session.ForgetKnowledgeDistribution();
-                _runtime.Observer.OnDiagnosticLog(
+                _observer.OnDiagnosticLog(
                     $"ワーカーの実行でエラーのため、実行を止めます: {ex.Message}");
                 throw;
             }
@@ -86,11 +90,11 @@ internal sealed class WorkerRunner : IWorkerRunner
         var kind = prepared.Kind;
         var recorder = prepared.Recorder;
         recorder.BeginNewAttempt();
-        var knowledgeSection = _runtime.KnowledgeSectionFor(
-            KnowledgeRole.Worker, _session.KnowledgeKey);
+        var knowledgeSection = _distributor.KnowledgeSectionFor(
+            KnowledgeRole.Worker, _session.Distribution, prepared.GoalVersion);
         var purposeSection = MafPromptSections.PurposeSection(
-            _runtime.Settings, _framework);
-        var workFoldersLine = _runtime.Settings.ResolvedWorkFolders.PromptLine();
+            _settings, _framework);
+        var workFoldersLine = _settings.ResolvedWorkFolders.PromptLine();
         var prompt = kind switch
         {
             WorkerSessionKind.New => WorkerPrompts.BuildFullTurnPrompt(
@@ -102,25 +106,13 @@ internal sealed class WorkerRunner : IWorkerRunner
                 _framework, goal, prepared.ToolNotes, purposeSection,
                 workFoldersLine, knowledgeSection, feasibilityDirective),
         };
-        ObservedAgentRun run;
-        try
-        {
-            run = await _runtime.Executor.RunObservedAsync(
-                prepared.Agent, prepared.Session, prompt,
-                kind.ToAgentCallKind(),
-                WorkerPrompts.CompactionMarker, CompactionRole.Worker,
-                includeScopeTotal: true, cancellationToken,
-                // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
-                onCompactionDetected: _ => _session.ForgetKnowledgeDistribution());
-        }
-        catch (OperationCanceledException)
-        {
-            // 中断されたターンは履歴が中途半端になりうるため保存せず、
-            // 次回は最後に保存できた状態から読み込み直す。
-            // ナレッジは次回に全文を配り直す
-            _session.ForgetKnowledgeDistribution();
-            throw;
-        }
+        var run = await _executor.RunObservedAsync(
+            prepared.Agent, prepared.Session, prompt,
+            kind.ToAgentCallKind(),
+            WorkerPrompts.CompactionMarker, CompactionRole.Worker,
+            includeScopeTotal: true, cancellationToken,
+            // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
+            onCompactionDetected: _ => _session.Distribution.Forget());
         await _session.SaveAsync(prepared, goal, cancellationToken);
         var steps = recorder.Steps.ToList();
         if (run.CompactionDetected)

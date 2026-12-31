@@ -5,6 +5,7 @@ using Agent.Core.Engine.Runners.Prompts;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
+using Agent.Core.Settings;
 using Agent.Core.Tools;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
@@ -34,14 +35,22 @@ namespace Agent.Core.Engine.Runners.Maf.Sessions;
 /// </summary>
 internal sealed class FrontDeskSessions
 {
-    private readonly MafAgentRuntime _runtime;
+    private readonly AgentSettings _settings;
+    private readonly KnowledgeStore _knowledge;
+    private readonly IAgentCallObserver _observer;
+    private readonly MafAgentFactory _agents;
 
-    internal FrontDeskSessions(MafAgentRuntime runtime) => _runtime = runtime;
+    internal FrontDeskSessions(
+        AgentSettings settings, KnowledgeStore knowledge, IAgentCallObserver observer,
+        MafAgentFactory agents)
+    {
+        _settings = settings;
+        _knowledge = knowledge;
+        _observer = observer;
+        _agents = agents;
+    }
 
-    // 会話キーごとの直列化ロック。ロック自体だけを保持し、
-    // エージェントやセッションは保持しない
-    private readonly Dictionary<string, SemaphoreSlim> _locks = new();
-    private readonly object _locksGate = new();
+    private readonly ConversationSessions _conversations = new();
 
     /// <summary>
     /// 窓口セッション保存形式の版。指示文やプロンプト構成を大きく変えたら
@@ -63,37 +72,10 @@ internal sealed class FrontDeskSessions
     /// 実行区間（読み込み→実行→保存）を会話単位で直列化する。
     /// 別会話の実行は妨げない。
     /// </summary>
-    internal async Task<T> RunSerializedAsync<T>(
-        string conversationKey, Func<Task<T>> action,
-        CancellationToken cancellationToken)
-    {
-        SemaphoreSlim gate;
-        lock (_locksGate)
-        {
-            if (!_locks.TryGetValue(conversationKey, out gate!))
-            {
-                gate = new SemaphoreSlim(1, 1);
-                _locks[conversationKey] = gate;
-            }
-        }
-        await gate.WaitAsync(cancellationToken);
-        try
-        {
-            return await action();
-        }
-        finally
-        {
-            gate.Release();
-        }
-    }
-
-    /// <summary>
-    /// 圧縮でナレッジ本文が失われた可能性があるため、その会話の配布済み
-    /// 指紋を破棄して次回は全文を配り直す。中止・エラーで履歴を保存
-    /// しなかった場合も、次回に全文を配るため呼ぶ。
-    /// </summary>
-    internal void ForgetKnowledgeDistribution(string conversationKey) =>
-        _runtime.ForgetKnowledgeDistribution($"front:{conversationKey}");
+    internal Task<T> RunSerializedAsync<T>(
+        string conversationKey, Func<KnowledgeDistributionState, Task<T>> action,
+        CancellationToken cancellationToken, bool ephemeral) =>
+        _conversations.RunSerializedAsync(conversationKey, action, cancellationToken, ephemeral);
 
     /// <summary>
     /// 会話ごとにエージェントを組み立て、保存ファイルからセッション履歴を
@@ -101,12 +83,17 @@ internal sealed class FrontDeskSessions
     /// できない場合は新規セッションを作る。枠組みを切り替えても会話は消えない。
     /// </summary>
     internal async Task<(AIAgent Agent, AgentSession Session)> LoadAsync(
-        ConversationContext conversation, CancellationToken cancellationToken)
+        ConversationContext conversation, KnowledgeDistributionState distribution,
+        CancellationToken cancellationToken)
     {
         var agent = CreateAgent(conversation.Channel);
         var session = await TryRestoreAsync(
-                          agent, conversation.ConversationKey, cancellationToken)
-                      ?? await agent.CreateSessionAsync(cancellationToken);
+            agent, conversation.ConversationKey, cancellationToken);
+        if (session is null)
+        {
+            distribution.Forget();
+            session = await agent.CreateSessionAsync(cancellationToken);
+        }
         return (agent, session);
     }
 
@@ -122,44 +109,31 @@ internal sealed class FrontDeskSessions
     internal AIAgent CreateAgent(
         ConversationChannelConfig channel, bool includeTools = true)
     {
-        var chatClient = _runtime.CreateStoreDisabledChatClient();
-        var options = new ChatClientAgentOptions
-        {
-            Name = AgentNames.FrontDesk,
-            ChatOptions = new ChatOptions
-            {
-                Instructions = FrontDeskPrompts.ComposeInstructions(_runtime.Settings.ResolvedFrontPersona.Text),
-                // 入口ごとに使えるツールを絞る（Issue #33 の安全面）
-                // 配達文生成（Issue #38）ではツールを持たせない。報告を書く
-                // ターンで状態への作用が起きないようにするため
-                Tools = !includeTools
+        var instructions = FrontDeskPrompts.ComposeInstructions(_settings.ResolvedFrontPersona.Text);
+        // 入口ごとに使えるツールを絞る（Issue #33 の安全面）
+        // 配達文生成（Issue #38）ではツールを持たせない。報告を書く
+        // ターンで状態への作用が起きないようにするため
+        var tools = !includeTools
+            ? new List<AITool>()
+            : (FrontDeskActions is null
                     ? new List<AITool>()
-                    : (FrontDeskActions is null
-                            ? new List<AITool>()
-                            : FrontDeskToolBuilder.Build(
-                                FrontDeskActions,
-                                toolName => _runtime.Observer.OnFrontDeskToolCalled(
-                                    new FrontDeskToolCallInfo(toolName)), channel))
-                        .Concat(KnowledgeToolBuilder.Build(
-                                _runtime.Knowledge, KnowledgeRole.Front,
-                                onToolCalled: toolName => _runtime.Observer.OnFrontDeskToolCalled(
-                                    new FrontDeskToolCallInfo(toolName)),
-                                // 本文は毎ターン配布せず目次だけ渡すため、
-                                // 必要な分類は knowledge_read で引けるようにする
-                                includeRead: true)
-                            .Where(t => t is AIFunction function
-                                        && channel.IsToolAllowed(function.Name)))
-                        .ToList(),
-                RawRepresentationFactory = MafAgentRuntime.CreateReasoningFactory(
-                    _runtime.Settings.ResolvedReasoningEffortFront),
-            },
-            ChatHistoryProvider = new InMemoryChatHistoryProvider(),
-            AIContextProviders = new AIContextProvider[]
-            {
-                _runtime.CreateCompactionProvider(chatClient, FrontDeskPrompts.FrontSummarizationPrompt),
-            },
-        };
-        return chatClient.AsAIAgent(options);
+                    : FrontDeskToolBuilder.Build(
+                        FrontDeskActions,
+                        toolName => _observer.OnFrontDeskToolCalled(
+                            new FrontDeskToolCallInfo(toolName)), channel))
+                .Concat(KnowledgeToolBuilder.Build(
+                        _knowledge, KnowledgeRole.Front,
+                        onToolCalled: toolName => _observer.OnFrontDeskToolCalled(
+                            new FrontDeskToolCallInfo(toolName)),
+                        // 本文は毎ターン配布せず目次だけ渡すため、
+                        // 必要な分類は knowledge_read で引けるようにする
+                        includeRead: true)
+                    .Where(t => t is AIFunction function
+                                && channel.IsToolAllowed(function.Name)))
+                .ToList();
+        return _agents.CreateAgent(
+            AgentNames.FrontDesk, instructions, tools,
+            _settings.ResolvedReasoningEffortFront, FrontDeskPrompts.FrontSummarizationPrompt);
     }
 
     /// <summary>
@@ -170,7 +144,7 @@ internal sealed class FrontDeskSessions
     private async Task<AgentSession?> TryRestoreAsync(
         AIAgent agent, string conversationKey, CancellationToken cancellationToken)
     {
-        var path = _runtime.Settings.FrontSessionFilePathFor(conversationKey);
+        var path = _settings.FrontSessionFilePathFor(conversationKey);
         try
         {
             var wrapper = await AgentSessionFileStore.ReadWrapperAsync(
@@ -195,7 +169,7 @@ internal sealed class FrontDeskSessions
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _runtime.Observer.OnDiagnosticLog(
+            _observer.OnDiagnosticLog(
                 $"窓口セッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
             return null;
         }
@@ -208,6 +182,7 @@ internal sealed class FrontDeskSessions
     /// </summary>
     internal async Task SaveAsync(
         string conversationKey, AIAgent agent, AgentSession session,
+        KnowledgeDistributionState distribution,
         CancellationToken cancellationToken)
     {
         try
@@ -220,13 +195,14 @@ internal sealed class FrontDeskSessions
                 ["savedAt"] = DateTimeOffset.Now.ToString("o"),
                 ["session"] = JsonFormatting.ToFreshNode(sessionJson),
             };
-            var path = _runtime.Settings.FrontSessionFilePathFor(conversationKey);
+            var path = _settings.FrontSessionFilePathFor(conversationKey);
             await AgentSessionFileStore.WriteWrapperAsync(
                 path, wrapper, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _runtime.Observer.OnDiagnosticLog(
+            distribution.Forget();
+            _observer.OnDiagnosticLog(
                 $"窓口セッションの保存に失敗しました（次回は最後に保存できた状態から再開します）: {ex.Message}");
         }
     }

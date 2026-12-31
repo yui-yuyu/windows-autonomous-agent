@@ -22,7 +22,7 @@ internal sealed record ObservedAgentRun(
 /// プロンプト文字数の申告、実行、計測記録の通知、usage の確定と通知、
 /// 圧縮検出の通知という計測の段取りをここに集約し、役割別ランナーは
 /// プロンプト組み立てと結果解釈だけを行う。継承ではなく合成で、
-/// MafAgentRuntime が保持して全ランナーが共有する。
+/// MafAgentRunner が生成し、全ランナーが共有する。
 /// 通知先は IAgentCallObserver として注入され、例外は安全化ラッパーで
 /// 飲み込むため、計測・通知の失敗で実行は止まらない。
 /// </summary>

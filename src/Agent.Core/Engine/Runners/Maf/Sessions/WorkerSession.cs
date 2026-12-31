@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Models;
+using Agent.Core.Settings;
 using Agent.Core.Tools;
 using Microsoft.Agents.AI;
 
@@ -50,59 +51,35 @@ internal static class WorkerSessionKindExtensions
 /// </summary>
 internal sealed class WorkerSession : IWorkerSessionLifecycle
 {
-    private readonly MafAgentRuntime _runtime;
+    private readonly AgentSettings _settings;
+    private readonly IAgentCallObserver _observer;
     private readonly GoalFramework _framework;
     private readonly WorkerAgentFactory _agentFactory;
     private readonly string _sessionFilePath;
-    private readonly SemaphoreSlim _lock = new(1, 1);
+    private readonly SessionGate _gate = new();
 
     internal string FrameworkId => _framework.Id;
 
     internal WorkerSession(
-        MafAgentRuntime runtime, GoalFramework framework,
+        AgentSettings settings, IAgentCallObserver observer, GoalFramework framework,
         WorkerAgentFactory agentFactory)
     {
-        _runtime = runtime;
+        _settings = settings;
+        _observer = observer;
         _framework = framework;
         _agentFactory = agentFactory;
-        _sessionFilePath = runtime.Settings.WorkerSessionFilePathFor(framework.Id);
+        _sessionFilePath = settings.WorkerSessionFilePathFor(framework.Id);
     }
 
-    /// <summary>
-    /// 継続セッションに対応する配布キー（枠組み＋長期ゴールの版）。
-    /// 文脈は短期ゴールをまたいで維持されるため、ゴール単位では分けない
-    /// （変更の無いナレッジをゴールごとに全文配り直さない。Issue #29）。
-    /// </summary>
-    internal string KnowledgeKey => $"worker:{FrameworkId}:{_framework.Goal.Version}";
-
-    /// <summary>この枠組みの配布済み指紋だけを破棄する接頭辞。</summary>
-    private string KnowledgeKeyPrefix => $"worker:{FrameworkId}:";
-
-    /// <summary>
-    /// 圧縮でナレッジ本文が失われた可能性があるため、配布済み指紋を
-    /// 破棄して次回は全文を配り直す（実行側のコールバックから呼ばれる）。
-    /// 中止・エラーで履歴を保存しなかった場合も、次回に全文を配るため呼ぶ。
-    /// </summary>
-    internal void ForgetKnowledgeDistribution() =>
-        _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix);
+    internal KnowledgeDistributionState Distribution => _gate.Distribution;
 
     /// <summary>
     /// 実行区間（読み込み→実行→保存）を枠組み単位で直列化する。
     /// 破棄も同じロックで待つため、実行中を横から消せない。
     /// </summary>
-    internal async Task<T> RunSerializedAsync<T>(
-        Func<Task<T>> action, CancellationToken cancellationToken)
-    {
-        await _lock.WaitAsync(cancellationToken);
-        try
-        {
-            return await action();
-        }
-        finally
-        {
-            _lock.Release();
-        }
-    }
+    internal Task<T> RunSerializedAsync<T>(
+        Func<Task<T>> action, CancellationToken cancellationToken) =>
+        _gate.RunAsync(action, cancellationToken);
 
     /// <summary>
     /// 1回の実行分として組み立てたエージェントと、読み込んだセッション履歴。
@@ -123,21 +100,15 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
     /// アーカイブ時にレジストリ経由で呼ばれる（Issue #29）。
     /// 実行中ならロックで待ち、終わってから破棄する。
     /// </summary>
-    public async Task DiscardAsync(CancellationToken cancellationToken = default)
-    {
-        await _lock.WaitAsync(cancellationToken);
-        try
+    public Task DiscardAsync(CancellationToken cancellationToken = default) =>
+        _gate.RunAsync(() =>
         {
-            ForgetKnowledgeDistribution();
+            Distribution.Forget();
             WorkerSessionFiles.Delete(
-                _runtime.Settings, FrameworkId,
-                _runtime.Observer.OnDiagnosticLog);
-        }
-        finally
-        {
-            _lock.Release();
-        }
-    }
+                _settings, FrameworkId,
+                _observer.OnDiagnosticLog);
+            return Task.CompletedTask;
+        }, cancellationToken);
 
     /// <summary>
     /// 実行ごとにエージェントを組み立て、保存ファイルからセッション履歴を
@@ -152,7 +123,7 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
     {
         var recorder = new StepRecorder();
         // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
-        recorder.StepRecorded = _runtime.Observer.OnStepRecorded;
+        recorder.StepRecorded = _observer.OnStepRecorded;
         var (agent, toolNotes) = await _agentFactory.CreateAsync(goal, recorder, cancellationToken);
         var goalVersion = _framework.Goal.Version;
         var restored = await TryRestoreAsync(agent, goal, cancellationToken);
@@ -160,7 +131,7 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
         {
             var session = await agent.CreateSessionAsync(cancellationToken);
             // 新規文脈には共有ナレッジを全文配り直す
-            _runtime.ForgetKnowledgeDistribution(KnowledgeKey);
+            Distribution.Forget();
             return new PreparedSession(
                 agent, session, WorkerSessionKind.New, recorder, toolNotes, goalVersion);
         }
@@ -191,7 +162,7 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
         foreach (var path in new[]
                  {
                      _sessionFilePath,
-                     _runtime.Settings.WorkerSessionFilePath,
+                     _settings.WorkerSessionFilePath,
                  })
         {
             try
@@ -237,7 +208,7 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _runtime.Observer.OnDiagnosticLog(
+                _observer.OnDiagnosticLog(
                     $"ワーカーセッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
                 return null;
             }
@@ -273,7 +244,8 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _runtime.Observer.OnDiagnosticLog(
+            Distribution.Forget();
+            _observer.OnDiagnosticLog(
                 $"ワーカーセッションの保存に失敗しました（次回は最後に保存できた状態から再開します）: {ex.Message}");
         }
     }

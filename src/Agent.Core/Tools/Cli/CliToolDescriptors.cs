@@ -7,27 +7,26 @@ internal static class CliToolDescriptors
 {
     public const string FileToolId = "file";
 
+    public static IReadOnlyList<KnowledgeRole> AllowedRoles { get; } = [KnowledgeRole.Worker];
+
     public static IEnumerable<ToolDescriptor> Create(
         IReadOnlyCollection<string> allowedToolIds, ToolSetup? toolSetup,
         ICollection<string> notes, ICollection<string> includedCliToolIds)
     {
-        var allowed = new HashSet<string>(allowedToolIds, StringComparer.OrdinalIgnoreCase);
-
-        foreach (var id in allowed.Where(id => !id.Equals(FileToolId, StringComparison.OrdinalIgnoreCase)))
+        var resolution = AdditionalToolResolver.Resolve(null, allowedToolIds, KnowledgeRole.Worker, toolSetup);
+        foreach (var reason in resolution.Rejections.Values)
         {
-            if (toolSetup is null || !toolSetup.Registry.TryGet(id, out var def))
-            {
-                notes.Add($"ツール '{id}' は台帳に登録されていないため使用できません。");
-                continue;
-            }
-            if (!toolSetup.IsUsable(id))
-            {
-                var status = toolSetup.GetStatus(id);
-                notes.Add($"ツール '{id}' は検証NG（{status.Status}: {status.Detail}）のため使用できません。このツールが必要な形式はスキップ扱いにしてください。");
-                continue;
-            }
+            notes.Add(reason);
+        }
+        if (toolSetup is null)
+        {
+            yield break;
+        }
+        foreach (var id in resolution.AcceptedIds)
+        {
+            var def = toolSetup.Registry.GetRequired(id);
             var functionName = $"tool_{SanitizeFunctionName(def.Id)}";
-            yield return new ToolDescriptor(functionName, ToolCatalogBuilder.DescribeCliFunction(def), [KnowledgeRole.Worker],
+            yield return new ToolDescriptor(functionName, ToolCatalogBuilder.DescribeCliFunction(def), AllowedRoles,
                 [], c => new CliToolFunction(toolSetup.CreateRunner(c.Files!.WorkRoot),
                     def.Id, c.Recorder, functionName).RunAsync);
             includedCliToolIds.Add(def.Id);

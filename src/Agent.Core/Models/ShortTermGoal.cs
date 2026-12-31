@@ -34,6 +34,8 @@ public sealed class ShortTermGoal
     public TimeSpan BudgetTime { get; set; } = TimeSpan.FromMinutes(30);
     /// <summary>使うスキルの名前（SKILL.md の name）。未指定なら null。</summary>
     public string? SkillName { get; set; }
+    /// <summary>追加ツールID。null は旧データ互換でスキル宣言から解決、空なら既定のみ、要素ありなら計画で選定したID。</summary>
+    public List<string>? ToolIds { get; set; }
     /// <summary>
     /// 紐づくロードマップステップの Id。この短期ゴールがどのステップを前進させるか。
     /// ロードマップが無い、または旧 state.json のゴールでは null。

@@ -55,6 +55,6 @@ internal static class StaticToolRegistry
         var overrides = typeof(T).GetCustomAttributes<ToolDescriptionAttribute>()
             .ToDictionary(a => a.Role, a => a.Description);
         return new(tool.Id, tool.Description, tool.AllowedRoles, tool.DefaultRoles,
-            context => bind(create(context)), overrides);
+            context => bind(create(context)), overrides, tool.CatalogSummary);
     }
 }

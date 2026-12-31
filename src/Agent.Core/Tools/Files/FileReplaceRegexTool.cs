@@ -6,6 +6,7 @@ namespace Agent.Core.Tools;
 [Tool("file_replace_regex",
     "ファイル内を正規表現で置換する。",
     KnowledgeRole.Worker,
+    CatalogSummary = "正規表現置換",
     DefaultRoles = [KnowledgeRole.Worker])]
 internal sealed class FileReplaceRegexTool(FileTools files, StepRecorder? recorder)
 {

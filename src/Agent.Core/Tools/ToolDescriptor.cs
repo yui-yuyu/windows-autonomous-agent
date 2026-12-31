@@ -8,6 +8,7 @@ internal sealed class ToolAttribute(string id, string description, params Knowle
     public string Id { get; } = id;
     public string Description { get; } = description;
     public KnowledgeRole[] AllowedRoles { get; } = allowedRoles;
+    public string? CatalogSummary { get; set; }
     // 省略時は常設せず、明示的に選択された場合のみ公開する。
     public KnowledgeRole[] DefaultRoles { get; set; } = [];
 }
@@ -25,4 +26,12 @@ internal sealed record ToolDescriptor(
     IReadOnlyList<KnowledgeRole> AllowedRoles,
     IReadOnlyList<KnowledgeRole> DefaultRoles,
     Func<ToolExecutionContext, Delegate> Bind,
-    IReadOnlyDictionary<KnowledgeRole, string>? Overrides = null);
+    IReadOnlyDictionary<KnowledgeRole, string>? Overrides = null,
+    string? CatalogSummary = null)
+{
+    public bool IsDefaultFor(KnowledgeRole role) =>
+        AllowedRoles.Contains(role) && DefaultRoles.Contains(role);
+
+    public string DescriptionFor(KnowledgeRole role) =>
+        Overrides?.GetValueOrDefault(role) ?? Description;
+}

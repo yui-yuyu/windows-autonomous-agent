@@ -6,6 +6,7 @@ namespace Agent.Core.Tools;
 [Tool("knowledge_append",
     "共有ナレッジの分類（環境／人間関係・上司／共通教訓／手続きの知恵）へ追記する。会話で得た人間関係・上司の情報や環境について分かったことはここへ残すこと。推測は「推測:」と分かる書き方にし、出どころは本文に書かない（更新履歴に自動記録される）。",
     KnowledgeRole.Worker, KnowledgeRole.Planner, KnowledgeRole.Front, KnowledgeRole.Curator,
+    CatalogSummary = "共有ナレッジに追記",
     DefaultRoles = [KnowledgeRole.Worker, KnowledgeRole.Planner, KnowledgeRole.Front, KnowledgeRole.Curator])]
 [ToolDescription(KnowledgeRole.Curator, "共有ナレッジの分類へ内容を追記する。")]
 internal sealed class KnowledgeAppendTool(

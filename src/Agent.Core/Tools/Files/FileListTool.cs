@@ -6,6 +6,7 @@ namespace Agent.Core.Tools;
 [Tool("file_list",
     "ファイル一覧を返す。棚卸しに使う。",
     KnowledgeRole.Worker, KnowledgeRole.Planner,
+    CatalogSummary = "ファイル一覧",
     DefaultRoles = [KnowledgeRole.Worker, KnowledgeRole.Planner])]
 [ToolDescription(KnowledgeRole.Planner, "ファイル一覧を返す。成果物の棚卸しに使う。")]
 internal sealed class FileListTool(FileTools files, StepRecorder? recorder)

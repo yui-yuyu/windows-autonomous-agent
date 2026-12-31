@@ -6,6 +6,7 @@ namespace Agent.Core.Tools;
 [Tool("file_read",
     "テキストファイルを読む（行範囲の部分読み込み可）。",
     KnowledgeRole.Worker, KnowledgeRole.Planner,
+    CatalogSummary = "テキスト読み、行範囲指定可",
     DefaultRoles = [KnowledgeRole.Worker, KnowledgeRole.Planner])]
 [ToolDescription(KnowledgeRole.Planner, "テキストファイルを読む（行範囲の部分読み込み可）。過去の成果物の実物確認に使う。")]
 internal sealed class FileReadTool(FileTools files, StepRecorder? recorder)

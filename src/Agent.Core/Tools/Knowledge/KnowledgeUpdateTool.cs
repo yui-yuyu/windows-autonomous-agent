@@ -6,6 +6,7 @@ namespace Agent.Core.Tools;
 [Tool("knowledge_update",
     "共有ナレッジの分類の本文を置き換える（訂正・統合・失効用。変更前後は更新履歴に残る）。",
     KnowledgeRole.Worker, KnowledgeRole.Planner, KnowledgeRole.Front, KnowledgeRole.Curator,
+    CatalogSummary = "共有ナレッジの分類の本文を置き換え",
     DefaultRoles = [KnowledgeRole.Worker, KnowledgeRole.Planner, KnowledgeRole.Front, KnowledgeRole.Curator])]
 [ToolDescription(KnowledgeRole.Curator, "共有ナレッジの分類の本文を置き換える（重複統合・失効用。変更前後は更新履歴に残る）。")]
 internal sealed class KnowledgeUpdateTool(

@@ -6,6 +6,7 @@ namespace Agent.Core.Tools;
 [Tool("file_write",
     "専用の作業フォルダへテキストファイルを書き出す。抽出結果やレポートの保存に使う。",
     KnowledgeRole.Worker,
+    CatalogSummary = "テキスト書き出し",
     DefaultRoles = [KnowledgeRole.Worker])]
 internal sealed class FileWriteTool(FileTools files, StepRecorder? recorder)
 {

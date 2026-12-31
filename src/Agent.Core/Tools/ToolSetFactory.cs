@@ -18,8 +18,7 @@ internal static class ToolSetFactory
         {
             foreach (var tool in descriptors)
             {
-                if (!tool.AllowedRoles.Contains(context.Role)
-                    || (!selected && !tool.DefaultRoles.Contains(context.Role))
+                if (!(selected ? tool.AllowedRoles.Contains(context.Role) : tool.IsDefaultFor(context.Role))
                     || context.Channel?.IsToolAllowed(tool.Id) == false)
                 {
                     continue;

@@ -27,14 +27,7 @@ internal static class CliToolDescriptors
                 continue;
             }
             var functionName = $"tool_{SanitizeFunctionName(def.Id)}";
-            var description = string.IsNullOrWhiteSpace(def.Description)
-                ? $"CLIツール '{def.DisplayName}' を実行する。"
-                : def.Description;
-            if (def.AllowedArguments.Count > 0)
-            {
-                description += $" 第1引数は次のいずれか: {string.Join(", ", def.AllowedArguments)}。";
-            }
-            yield return new ToolDescriptor(functionName, description, [KnowledgeRole.Worker],
+            yield return new ToolDescriptor(functionName, ToolCatalogBuilder.DescribeCliFunction(def), [KnowledgeRole.Worker],
                 [], c => new CliToolFunction(toolSetup.CreateRunner(c.Files!.WorkRoot),
                     def.Id, c.Recorder, functionName).RunAsync);
             includedCliToolIds.Add(def.Id);

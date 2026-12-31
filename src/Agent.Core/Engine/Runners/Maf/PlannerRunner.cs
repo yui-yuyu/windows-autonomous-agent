@@ -75,63 +75,6 @@ internal sealed class PlannerRunner : IPlannerRunner
             cancellationToken);
     }
 
-    /// <summary>
-    /// ワーカーに実際に渡る道具の一覧を、プランナー向けのテキストに組み立てる
-    /// （Issue #27）。ファイル基本ツールは常時、CLIツールはスキルが宣言したものだけが
-    /// 渡り、検証NG（未配置・エラー）のツールは渡らない。ゴールを立てる側が
-    /// 「その道具で作れる証拠か」を判断できるよう、使用可否と理由まで含める。
-    /// スキル未指定のゴールではファイル基本ツールのみになることも明示する。
-    /// </summary>
-    private string BuildWorkerToolCatalog(IReadOnlyList<SkillMetadata> skills)
-    {
-        var lines = new List<string>
-        {
-            "- ファイル基本ツール（スキル有無にかかわらず常時）: " +
-            "file_list（ファイル一覧）／file_read（テキスト読み、行範囲指定可）／" +
-            "file_write（テキスト書き出し）／file_replace_regex（正規表現置換）。" +
-            "対象は共有領域（作業ルート、読み取りのみ）と枠組み専用フォルダ（読み書き）で、" +
-            "バイナリ形式（Excel/PDF等）の中身は直接読めない",
-            "- 枠組みメモツール（常時）: framework_note_append（記録を枠組みの状態へ直接残す。" +
-            "作業ログ・中間メモはファイルではなくこちらへ書く）",
-            "- スキルを指定しないゴール: ファイル基本ツールのみ（CLIツールは使えない）",
-        };
-        if (skills.Count == 0)
-        {
-            lines.Add("- 利用可能なスキル: （なし）");
-            return string.Join("\n", lines);
-        }
-        foreach (var skill in skills)
-        {
-            var cliTools = skill.Tools
-                .Where(id => !id.Equals(CliToolDescriptors.FileToolId, StringComparison.OrdinalIgnoreCase))
-                .Select(DescribeCliToolAvailability)
-                .ToList();
-            lines.Add($"- スキル {skill.Name}: {skill.Description}" +
-                      $"（使えるCLIツール: {(cliTools.Count == 0 ? "なし（ファイル基本ツールのみ）" : string.Join("、", cliTools))}）");
-        }
-        return string.Join("\n", lines);
-    }
-
-    /// <summary>CLIツール1件の説明と使用可否（検証結果つき）を1行にする。</summary>
-    private string DescribeCliToolAvailability(string toolId)
-    {
-        if (_toolSetup is null || !_toolSetup.Registry.TryGet(toolId, out var def))
-        {
-            return $"{toolId}（台帳に未登録のため使用不可）";
-        }
-        // tools.json の説明には配置方法などの運用メモも含まれるため、
-        // プランナーへは先頭部分だけを渡す（実現可能性の判断には用途が分かれば足りる）
-        var description = string.IsNullOrWhiteSpace(def.Description)
-            ? def.DisplayName
-            : MafJson.Truncate(def.Description.ReplaceLineEndings(" "));
-        if (_toolSetup.IsUsable(toolId))
-        {
-            return $"{toolId}（{description}／使用可）";
-        }
-        var status = _toolSetup.GetStatus(toolId);
-        return $"{toolId}（{description}／検証NGのため使用不可: {status.Status}）";
-    }
-
     public async Task<RoadmapCreationResult> CreateRoadmapAsync(
         CancellationToken cancellationToken)
     {
@@ -291,7 +234,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         // ゴールの実現可能性（Issue #27、#30 で再定義）: ゴールを立てるプランナーへ、
         // ワーカーに実際に渡る道具（スキルごとのCLIツールの使用可否まで）を見せる。
         // 道具では実現できないゴールを立てさせないための前提情報。
-        var skillCatalog = BuildWorkerToolCatalog(skills);
+        var skillCatalog = ToolCatalogBuilder.BuildWorkerCatalog(skills, _toolSetup);
         // ロードマップがある場合は、その現在地を渡して候補を現在のステップへ寄せる
         var roadmap = _framework.Roadmap;
         var roadmapSection = roadmap is null
@@ -557,7 +500,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             - 実行担当の申告:
             {string.Join("\n", declarations.Select(d => $"- 「{d.Criterion}」: {d.Reason}"))}
             - ワーカーに渡る道具（スキルとツール）:
-            {BuildWorkerToolCatalog(skills)}
+            {ToolCatalogBuilder.BuildWorkerCatalog(skills, _toolSetup)}
             共有ナレッジ（手続きの知恵・共通教訓）に書かれたツールの制約も判断材料にしてください。
             """;
         try

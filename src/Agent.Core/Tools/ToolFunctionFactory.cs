@@ -10,7 +10,7 @@ internal static class ToolFunctionFactory
         return AIFunctionFactory.Create(function.Method, function.Target, new AIFunctionFactoryOptions
         {
             Name = descriptor.Id,
-            Description = descriptor.Overrides?.GetValueOrDefault(context.Role) ?? descriptor.Description,
+            Description = descriptor.DescriptionFor(context.Role),
         });
     }
 }

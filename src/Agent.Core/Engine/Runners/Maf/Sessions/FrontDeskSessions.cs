@@ -12,20 +12,25 @@ using Microsoft.Extensions.AI;
 namespace Agent.Core.Engine.Runners.Maf.Sessions;
 
 /// <summary>
-/// 窓口の継続セッション管理（Phase C / Issue #13、切り分けは Issue #53
-/// 続き）。所有者は組み立て側（MafAgentRunner）で、FrontDeskRunner へ
-/// 注入される。Runner は実行のたびにリース（<see cref="AcquireAsync"/>）
-/// を借りて「用意して」と頼み、プロンプト組み立て・応答解釈だけを行う。
-/// 保存・復元・無効化と、エージェント生成（人格・ツール絞り込み）は
-/// ここが担う。関数ツールの作用先（FrontDeskActions）も、エージェント
-/// 生成に使うためここで保持し、アプリ側は組み立て側経由で設定する。
+/// 窓口のセッション履歴の保存・復元（Phase C / Issue #13、切り分けは
+/// Issue #53 続き）。所有者は組み立て側（MafAgentRunner）で、
+/// FrontDeskRunner へ注入される。
+///
+/// エージェントは常駐させず、会話のたびに組み立てる（人格・ツール
+/// 絞り込みはその時点の材料で）。残るのはセッション履歴だけで、会話前に
+/// 保存ファイルから読み込み、実行後に保存する。メモリ上にエージェントや
+/// セッションを保持し続けないため、中止・エラー時は保存しないことで
+/// 最後に保存できた状態が残る（無効化という操作は無い）。
+/// 会話単位の直列化はこのクラスのロック（会話キーごと）が担い、実行区間
+/// （読み込み→実行→保存）を <see cref="RunSerializedAsync{T}"/> で囲む。
+/// 関数ツールの作用先（FrontDeskActions）は、エージェント生成に使うため
+/// ここで保持し、アプリ側は組み立て側経由で設定する。
 ///
 /// セッションは入口・相手（会話キー）ごとに分けて文脈を混ぜない
 /// （会話層の分離は Issue #33）。人格（persona.md、無ければ既定）と
 /// 共有ナレッジは入口によらず共通で、使えるツールだけ入口設定で絞る。
 /// 保存ファイルも会話ごとに分け、画面チャット分は従来の
-/// front-session.json を引き継ぐ。チャットはサイクル実行中にも
-/// 呼ばれるため、プランナーとは別のセマフォで直列化する。
+/// front-session.json を引き継ぐ。チャットはサイクル実行中にも呼ばれる。
 /// </summary>
 internal sealed class FrontDeskSessions
 {
@@ -33,8 +38,10 @@ internal sealed class FrontDeskSessions
 
     internal FrontDeskSessions(MafAgentRuntime runtime) => _runtime = runtime;
 
-    private readonly SemaphoreSlim _lock = new(1, 1);
-    private readonly Dictionary<string, (AIAgent Agent, AgentSession Session)> _sessions = new();
+    // 会話キーごとの直列化ロック。ロック自体だけを保持し、
+    // エージェントやセッションは保持しない
+    private readonly Dictionary<string, SemaphoreSlim> _locks = new();
+    private readonly object _locksGate = new();
 
     /// <summary>
     /// 窓口セッション保存形式の版。指示文やプロンプト構成を大きく変えたら
@@ -52,43 +59,56 @@ internal sealed class FrontDeskSessions
     /// </summary>
     internal IFrontDeskActions? FrontDeskActions { get; set; }
 
-    /// <summary>セッション集まりの排他リースを借りる。</summary>
-    internal async Task<Lease> AcquireAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// 実行区間（読み込み→実行→保存）を会話単位で直列化する。
+    /// 別会話の実行は妨げない。
+    /// </summary>
+    internal async Task<T> RunSerializedAsync<T>(
+        string conversationKey, Func<Task<T>> action,
+        CancellationToken cancellationToken)
     {
-        await _lock.WaitAsync(cancellationToken);
-        return new Lease(this);
-    }
-
-    /// <summary>セッション集まりの排他リース。Dispose でロックを返す。</summary>
-    internal sealed class Lease : IDisposable
-    {
-        private readonly FrontDeskSessions _owner;
-        private bool _disposed;
-
-        internal Lease(FrontDeskSessions owner) => _owner = owner;
-
-        /// <summary>その会話のセッションを用意する。</summary>
-        internal Task<(AIAgent Agent, AgentSession Session)> EnsureAsync(
-            ConversationContext conversation, CancellationToken cancellationToken) =>
-            _owner.EnsureAsync(conversation, cancellationToken);
-
-        /// <summary>実行後のセッションを保存する。</summary>
-        internal Task SaveAsync(
-            string conversationKey, CancellationToken cancellationToken) =>
-            _owner.SaveAsync(conversationKey, cancellationToken);
-
-        public void Dispose()
+        SemaphoreSlim gate;
+        lock (_locksGate)
         {
-            if (_disposed)
+            if (!_locks.TryGetValue(conversationKey, out gate!))
             {
-                return;
+                gate = new SemaphoreSlim(1, 1);
+                _locks[conversationKey] = gate;
             }
-            _disposed = true;
-            _owner._lock.Release();
+        }
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            return await action();
+        }
+        finally
+        {
+            gate.Release();
         }
     }
 
-    // ===== 窓口の継続セッション（Phase C / Issue #13） =====
+    /// <summary>
+    /// 圧縮でナレッジ本文が失われた可能性があるため、その会話の配布済み
+    /// 指紋を破棄して次回は全文を配り直す。中止・エラーで履歴を保存
+    /// しなかった場合も、次回に全文を配るため呼ぶ。
+    /// </summary>
+    internal void ForgetKnowledgeDistribution(string conversationKey) =>
+        _runtime.ForgetKnowledgeDistribution($"front:{conversationKey}");
+
+    /// <summary>
+    /// 会話ごとにエージェントを組み立て、保存ファイルからセッション履歴を
+    /// 読み込む。窓口は枠組み横断で1つのため、ゴールには紐づけず、復元
+    /// できない場合は新規セッションを作る。枠組みを切り替えても会話は消えない。
+    /// </summary>
+    internal async Task<(AIAgent Agent, AgentSession Session)> LoadAsync(
+        ConversationContext conversation, CancellationToken cancellationToken)
+    {
+        var agent = CreateAgent(conversation.Channel);
+        var session = await TryRestoreAsync(
+                          agent, conversation.ConversationKey, cancellationToken)
+                      ?? await agent.CreateSessionAsync(cancellationToken);
+        return (agent, session);
+    }
 
     /// <summary>
     /// 窓口用エージェントを作る。store=false 構成＋CompactionProvider（要約圧縮）付き。
@@ -143,27 +163,6 @@ internal sealed class FrontDeskSessions
     }
 
     /// <summary>
-    /// 窓口セッションを用意する。窓口は枠組み横断で1つのため、ゴールには紐づけず、
-    /// メモリ上にあればそれを使い、無ければ保存ファイルから復元する。
-    /// 枠組みを切り替えても会話は消えない。
-    /// </summary>
-    internal async Task<(AIAgent Agent, AgentSession Session)> EnsureAsync(
-        ConversationContext conversation, CancellationToken cancellationToken)
-    {
-        if (_sessions.TryGetValue(conversation.ConversationKey, out var existing))
-        {
-            return existing;
-        }
-        var agent = CreateAgent(conversation.Channel);
-        var session = await TryRestoreAsync(
-                          agent, conversation.ConversationKey, cancellationToken)
-                      ?? await agent.CreateSessionAsync(cancellationToken);
-        var entry = (agent, session);
-        _sessions[conversation.ConversationKey] = entry;
-        return entry;
-    }
-
-    /// <summary>
     /// 保存ファイルから窓口セッションを復元する。ファイルが無い、紐づけが違う、
     /// 壊れている場合は null を返し、呼び出し側が新規セッションで続行する（落とさない）。
     /// 会話の正本は状態ストアの会話履歴にあるため、復元できなくても業務は継続できる。
@@ -203,20 +202,18 @@ internal sealed class FrontDeskSessions
     }
 
     /// <summary>
-    /// 窓口セッションをシリアライズしてファイルへ保存する（ゴールへの紐づけ付き）。
-    /// 保存に失敗しても処理は止めず、診断として通知する（文脈はプロセス内では継続する）。
+    /// 実行後のセッション履歴をシリアライズしてファイルへ保存する。
+    /// 保存に失敗しても処理は止めず、診断として通知する（次回は最後に
+    /// 保存できた状態から再開する）。
     /// </summary>
     internal async Task SaveAsync(
-        string conversationKey, CancellationToken cancellationToken)
+        string conversationKey, AIAgent agent, AgentSession session,
+        CancellationToken cancellationToken)
     {
-        if (!_sessions.TryGetValue(conversationKey, out var entry))
-        {
-            return;
-        }
         try
         {
-            var sessionJson = await entry.Agent.SerializeSessionAsync(
-                entry.Session, null, cancellationToken);
+            var sessionJson = await agent.SerializeSessionAsync(
+                session, null, cancellationToken);
             var wrapper = new JsonObject
             {
                 ["version"] = FrontSessionVersion,
@@ -230,18 +227,7 @@ internal sealed class FrontDeskSessions
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _runtime.Observer.OnDiagnosticLog(
-                $"窓口セッションの保存に失敗しました（文脈はこのプロセス内でのみ継続します）: {ex.Message}");
+                $"窓口セッションの保存に失敗しました（次回は最後に保存できた状態から再開します）: {ex.Message}");
         }
     }
-
-    /// <summary>
-    /// 継続セッションを無効化する。保存ファイルは最後に成功した状態のまま残るため、
-    /// 次回はそこから復元して再開できる。
-    /// </summary>
-    internal void Invalidate(string conversationKey)
-    {
-        _runtime.ForgetKnowledgeDistribution($"front:{conversationKey}");
-        _sessions.Remove(conversationKey);
-    }
-
 }

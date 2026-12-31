@@ -9,12 +9,13 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// <summary>
 /// ワーカー（短期ゴールの実行）の MAF 実装。インスタンスは枠組みごとに
 /// 作られ、生成時に GoalFramework 実体が固定される（Issue #53 続き）。
-/// 継続セッションの管理（保存・復元・作り直し・破棄）は所有者である
-/// 組み立て側（レジストリ）が作った WorkerSession が担い、ここへ注入
-/// される。文面（エージェント指示文と kind で切り替わるターンプロンプト）
-/// は Prompts/WorkerPrompts が持つ。Runner は実行のたびに
-/// セッションのリースを借りて「用意して」と頼み、材料を WorkerPrompts へ
-/// 渡してターンプロンプトを受け取り、実行・結果解釈だけを行う。
+/// セッション履歴の保存・復元・破棄は所有者である組み立て側
+/// （レジストリ）が作った WorkerSession が担い、ここへ注入される。
+/// 文面（エージェント指示文と kind で切り替わるターンプロンプト）は
+/// Prompts/WorkerPrompts が持つ。エージェントは実行ごとに組み立て、
+/// Runner は履歴の読み込み→実行→保存の区間を直列化して回し、材料を
+/// WorkerPrompts へ渡してターンプロンプトを受け取り、実行・結果解釈
+/// だけを行う。
 /// 共有基盤（クライアント、計測、ナレッジ配布）は MafAgentRuntime を
 /// 全インスタンスで共有する。
 /// </summary>
@@ -41,45 +42,49 @@ internal sealed class WorkerRunner : IWorkerRunner
     /// 引き継いで再開する（Issue #29）。feasibilityDirective はゴールの実現可能性の
     /// 申告への判断（却下理由・修正後のゴールなど）を添える指示で、プロンプトへ
     /// そのまま載せる（Issue #27、#30 で再定義）。
-    /// 継続セッションでエラーが出たら、単発セッションで無理に続けず、
-    /// セッションを無効化して例外を上へ返す（エンジンのエラー停止・報告に
-    /// 委ねる。副作用のある実行を最初からやり直すと二重書き込みになるため。
-    /// Issue #53 続き）。
+    /// エラーが出たら、単発セッションで無理に続けず、履歴を保存せずに
+    /// 例外を上へ返す（エンジンのエラー停止・報告に委ねる。副作用のある
+    /// 実行を最初からやり直すと二重書き込みになるため。Issue #53 続き）。
     /// </summary>
     public async Task<ExecutionResult> ExecuteAsync(
         ShortTermGoal goal, string? feasibilityDirective,
         CancellationToken cancellationToken)
     {
         using var timingScope = AgentCallKind.WorkerExecuteNew.BeginTimingScope();
-        using var lease = await _session.AcquireAsync(cancellationToken);
-        try
+        return await _session.RunSerializedAsync(async () =>
         {
-            return await ExecuteWithSessionAsync(
-                lease, goal, feasibilityDirective, cancellationToken);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            lease.Invalidate();
-            _runtime.Observer.OnDiagnosticLog(
-                $"ワーカーの継続セッションでエラーのため、実行を止めます: {ex.Message}");
-            throw;
-        }
+            try
+            {
+                return await ExecuteWithSessionAsync(
+                    goal, feasibilityDirective, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // 履歴は保存しないため、次回は最後に保存できた状態から再開する。
+                // ナレッジは次回に全文を配り直す
+                _session.ForgetKnowledgeDistribution();
+                _runtime.Observer.OnDiagnosticLog(
+                    $"ワーカーの実行でエラーのため、実行を止めます: {ex.Message}");
+                throw;
+            }
+        }, cancellationToken);
     }
 
     /// <summary>
-    /// ワーカーの継続セッションで実行する。セッションが新規なら初回
-    /// ターンのフルプロンプト、同じゴールの継続ならやり直しや申告への判断を伝える
-    /// 継続メッセージ、次のゴールなら文脈引き継ぎを前提に新しいゴールを提示する
-    /// メッセージで再開する。実行後はセッションを保存する。セッション種別は
-    /// 呼び出し種別へ対応付けて観測側へ渡し、ログ上で区別できるようにする。
+    /// エージェントを組み立て、保存ファイルから履歴を読み込んで実行する。
+    /// 履歴が新規なら初回ターンのフルプロンプト、同じゴールの継続なら
+    /// やり直しや申告への判断を伝える継続メッセージ、次のゴールなら文脈
+    /// 引き継ぎを前提に新しいゴールを提示するメッセージで再開する。
+    /// 実行後は履歴を保存する。セッション種別は呼び出し種別へ対応付けて
+    /// 観測側へ渡し、ログ上で区別できるようにする。
     /// </summary>
     private async Task<ExecutionResult> ExecuteWithSessionAsync(
-        WorkerSession.Lease lease,
         ShortTermGoal goal, string? feasibilityDirective,
         CancellationToken cancellationToken)
     {
-        var kind = await lease.EnsureAsync(goal, cancellationToken);
-        var recorder = lease.Recorder;
+        var prepared = await _session.LoadAsync(goal, cancellationToken);
+        var kind = prepared.Kind;
+        var recorder = prepared.Recorder;
         recorder.BeginNewAttempt();
         var knowledgeSection = _runtime.KnowledgeSectionFor(
             KnowledgeRole.Worker, _session.KnowledgeKey);
@@ -89,19 +94,19 @@ internal sealed class WorkerRunner : IWorkerRunner
         var prompt = kind switch
         {
             WorkerSessionKind.New => WorkerPrompts.BuildFullTurnPrompt(
-                _framework, goal, lease.ToolNotes, purposeSection,
+                _framework, goal, prepared.ToolNotes, purposeSection,
                 workFoldersLine, knowledgeSection, feasibilityDirective),
             WorkerSessionKind.SameGoal => WorkerPrompts.BuildContinuationTurnPrompt(
                 goal, knowledgeSection, feasibilityDirective),
             _ => WorkerPrompts.BuildNextGoalTurnPrompt(
-                _framework, goal, lease.ToolNotes, purposeSection,
+                _framework, goal, prepared.ToolNotes, purposeSection,
                 workFoldersLine, knowledgeSection, feasibilityDirective),
         };
         ObservedAgentRun run;
         try
         {
             run = await _runtime.Executor.RunObservedAsync(
-                lease.Agent, lease.Session, prompt,
+                prepared.Agent, prepared.Session, prompt,
                 kind.ToAgentCallKind(),
                 WorkerPrompts.CompactionMarker, CompactionRole.Worker,
                 includeScopeTotal: true, cancellationToken,
@@ -110,12 +115,13 @@ internal sealed class WorkerRunner : IWorkerRunner
         }
         catch (OperationCanceledException)
         {
-            // 中断されたターンは履歴が中途半端になりうるため、メモリ上のセッションを
-            // 破棄して、次回は最後に保存できた状態から復元し直す（ファイルは残す）
-            lease.Invalidate();
+            // 中断されたターンは履歴が中途半端になりうるため保存せず、
+            // 次回は最後に保存できた状態から読み込み直す。
+            // ナレッジは次回に全文を配り直す
+            _session.ForgetKnowledgeDistribution();
             throw;
         }
-        await lease.SaveAsync(cancellationToken);
+        await _session.SaveAsync(prepared, goal, cancellationToken);
         var steps = recorder.Steps.ToList();
         if (run.CompactionDetected)
         {

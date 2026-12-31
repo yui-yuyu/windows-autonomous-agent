@@ -14,15 +14,12 @@ internal static class WorkerSessionFiles
 {
     /// <summary>
     /// その枠組みの保存ファイル（枠組み単位のファイルと、旧形式の単一
-    /// ファイル）を削除する。メモリ上にその枠組みのセッションがあった
-    /// （ownedInMemory）場合は枠組み単位のファイルを照合なしで消し、
-    /// 旧形式の単一ファイルは移行前の別枠組みのものかもしれないため、
-    /// 紐づけ（frameworkId）を確認してから消す。インスタンスが無い場合は
-    /// 両方とも紐づけを確認する。読み取り・削除の失敗は診断に留め、
+    /// ファイル）を削除する。どちらも紐づけ（frameworkId）を確認してから
+    /// 消し、別枠組みのものは残す。読み取り・削除の失敗は診断に留め、
     /// 処理は止めない。
     /// </summary>
     internal static void Delete(
-        AgentSettings settings, string frameworkId, bool ownedInMemory,
+        AgentSettings settings, string frameworkId,
         Action<string> diagnosticLog)
     {
         var frameworkPath = settings.WorkerSessionFilePathFor(frameworkId);
@@ -34,15 +31,12 @@ internal static class WorkerSessionFiles
                 {
                     continue;
                 }
-                if (!ownedInMemory || path == settings.WorkerSessionFilePath)
+                var wrapper = JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
+                var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
+                if (savedFrameworkId is not null && savedFrameworkId != frameworkId)
                 {
-                    var wrapper = JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
-                    var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
-                    if (savedFrameworkId is not null && savedFrameworkId != frameworkId)
-                    {
-                        // 別の枠組みのセッションファイルは消さない
-                        continue;
-                    }
+                    // 別の枠組みのセッションファイルは消さない
+                    continue;
                 }
                 File.Delete(path);
             }

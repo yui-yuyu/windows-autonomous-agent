@@ -106,8 +106,8 @@ internal sealed class MafAgentRuntime
             : body + "\n\n" + knowledgeSection;
 
     /// <summary>
-    /// 配布済み指紋を破棄し、次回は全文を配り直す。セッションの無効化や
-    /// 文脈圧縮（要約でナレッジ本文が失われうる）の後に呼ぶ。
+    /// 配布済み指紋を破棄し、次回は全文を配り直す。中止・エラーで履歴を
+    /// 保存しなかった場合や、文脈圧縮（要約でナレッジ本文が失われうる）の後に呼ぶ。
     /// </summary>
     internal void ForgetKnowledgeDistribution(string sessionKeyPrefix)
     {

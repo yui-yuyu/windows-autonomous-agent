@@ -8,7 +8,8 @@ namespace Agent.Core.Engine.Runners.Dummy;
 /// ワーカーのダミー実装（決定的な再現ルールは DummyAgentRunner 参照）。
 /// 本物と同じく枠組みごとのインスタンスで、生成時に GoalFramework 実体が固定される。
 /// 文脈の継続状態は所有者である組み立て側（レジストリ）が作った
-/// DummyWorkerSession が担い、ここへ注入される（Issue #53 続き）。
+/// DummyWorkerSession が保存済みの状態として持ち、実行ごとに
+/// 読み込み→実行→保存の形で回す（Issue #53 続き）。
 /// </summary>
 internal sealed class DummyWorkerRunner : IWorkerRunner
 {
@@ -27,14 +28,23 @@ internal sealed class DummyWorkerRunner : IWorkerRunner
         _session = session;
     }
 
-    public Task<ExecutionResult> ExecuteAsync(
+    public async Task<ExecutionResult> ExecuteAsync(
         ShortTermGoal goal, string? feasibilityDirective,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) =>
+        await _session.RunSerializedAsync(async () =>
+        {
+            // 中止時は保存しないため、最後に保存できた継続状態が残る
+            cancellationToken.ThrowIfCancellationRequested();
+            return await ExecuteCoreAsync(goal, feasibilityDirective);
+        }, cancellationToken);
+
+    private Task<ExecutionResult> ExecuteCoreAsync(
+        ShortTermGoal goal, string? feasibilityDirective)
     {
         _runtime.Measure(AgentCallKind.WorkerExecuteNew, _framework,
             _runtime.DistributeKnowledge(KnowledgeRole.Worker),
             goal.Title.Length + goal.ExpectedArtifact.Length);
-        var contextLabel = _session.TrackContext(goal);
+        var contextLabel = _session.LoadContextLabel(goal);
         // ゴールの実現可能性の申告の決定的再現（Issue #27、#30 で再定義）:
         // 実行冒頭に、タイトル／期待成果物へマーカー付きのゴールがあれば作業を
         // 始めず申告だけを返す。却下の指示が付いた再実行では「（申告を退ける）」の
@@ -55,6 +65,7 @@ internal sealed class DummyWorkerRunner : IWorkerRunner
                     Reason = "（ダミー申告）与えられたツールではこのゴールを実現できません。",
                 },
             };
+            _session.SaveContext(goal);
             return Task.FromResult(new ExecutionResult(
                 Succeeded: false,
                 Summary: "（ダミー実行）ゴールの実現可能性を申告しました（作業は未開始）。",
@@ -81,6 +92,7 @@ internal sealed class DummyWorkerRunner : IWorkerRunner
         {
             _runtime.Observer.OnStepRecorded(step);
         }
+        _session.SaveContext(goal);
         // ダミーは API を呼ばない（使用量 0）。ライブ更新の配線確認のため完了通知だけ出す
         try
         {

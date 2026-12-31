@@ -10,22 +10,28 @@ using Microsoft.Extensions.AI;
 namespace Agent.Core.Engine.Runners.Maf.Sessions;
 
 /// <summary>
-/// プランナーの継続セッション管理（Phase A / Issue #11、切り分けは
-/// Issue #53 続き）。所有者は組み立て側（レジストリ）で、PlannerRunner
-/// へ注入される。Runner は実行のたびにリース（<see cref="AcquireAsync"/>）
-/// を借りて「用意して」と頼み、プロンプト組み立て・結果解釈だけを行う。
-/// 保存・復元・無効化はここが担う。アーカイブ時はインスタンスを捨てる
-/// だけで、保存ファイルは従来どおり残す（レジストリ側の扱い）。
+/// プランナーのセッション履歴の保存・復元（Phase A / Issue #11、
+/// 切り分けは Issue #53 続き）。所有者は組み立て側（レジストリ）で、
+/// PlannerRunner へ注入される。
 ///
-/// エンジンの呼び出しは逐次だが、念のためセマフォで直列化する。
+/// エージェントは常駐させず、呼び出しごとに組み立てる。残るのは
+/// セッション履歴だけで、呼び出し前に保存ファイルから読み込み、実行後に
+/// 保存する。メモリ上にエージェントやセッションを保持し続けないため、
+/// 中止・エラー時は保存しないことで最後に保存できた状態が残る
+/// （無効化という操作は無い）。枠組み単位の直列化はこのクラスのロックが
+/// 担い、実行区間（読み込み→実行→保存）を
+/// <see cref="RunSerializedAsync{T}"/> で囲む。アーカイブ時はインスタンスを
+/// 捨てるだけで、保存ファイルは従来どおり残す（レジストリ側の扱い）。
+///
 /// セッションはこの枠組みのファイルで持ち、長期ゴールの版に紐づける。
-/// 別枠組みの文脈は別インスタンスが持つため混ざらない。
+/// 別枠組みの文脈は別ファイルのため混ざらない。
 /// </summary>
 internal sealed class PlannerSession
 {
     private readonly MafAgentRuntime _runtime;
     private readonly GoalFramework _framework;
     private readonly string _sessionFilePath;
+    private readonly SemaphoreSlim _lock = new(1, 1);
 
     internal string FrameworkId => _framework.Id;
 
@@ -36,11 +42,6 @@ internal sealed class PlannerSession
         _sessionFilePath = runtime.Settings.PlannerSessionFilePathFor(framework.Id);
     }
 
-    private readonly SemaphoreSlim _lock = new(1, 1);
-    private AIAgent? _agent;
-    private AgentSession? _session;
-    private int _goalVersion;
-
     /// <summary>継続セッションに対応する配布キー（枠組み＋ゴールの版）。</summary>
     internal string KnowledgeKey => $"planner:{FrameworkId}:{_framework.Goal.Version}";
 
@@ -50,46 +51,36 @@ internal sealed class PlannerSession
     /// <summary>
     /// 圧縮でナレッジ本文が失われた可能性があるため、配布済み指紋を
     /// 破棄して次回は全文を配り直す（実行側のコールバックから呼ばれる）。
+    /// 中止・エラーで履歴を保存しなかった場合も、次回に全文を配るため呼ぶ。
     /// </summary>
     internal void ForgetKnowledgeDistribution() =>
         _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix);
 
-    /// <summary>セッションの排他リースを借りる。</summary>
-    internal async Task<Lease> AcquireAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// 実行区間（読み込み→実行→保存）を枠組み単位で直列化する。
+    /// エンジンの呼び出しは逐次だが、念のためセマフォで直列化する。
+    /// </summary>
+    internal async Task<T> RunSerializedAsync<T>(
+        Func<Task<T>> action, CancellationToken cancellationToken)
     {
         await _lock.WaitAsync(cancellationToken);
-        return new Lease(this);
-    }
-
-    /// <summary>セッションの排他リース。Dispose でロックを返す。</summary>
-    internal sealed class Lease : IDisposable
-    {
-        private readonly PlannerSession _owner;
-        private bool _disposed;
-
-        internal Lease(PlannerSession owner) => _owner = owner;
-
-        /// <summary>用意済みエージェント（EnsureAsync の後に有効）。</summary>
-        internal AIAgent Agent => _owner._agent!;
-
-        /// <summary>セッションを用意する。</summary>
-        internal Task<AgentSession> EnsureAsync(CancellationToken cancellationToken) =>
-            _owner.EnsureAsync(cancellationToken);
-
-        /// <summary>実行後のセッションを保存する。</summary>
-        internal Task SaveAsync(CancellationToken cancellationToken) =>
-            _owner.SaveAsync(cancellationToken);
-
-        public void Dispose()
+        try
         {
-            if (_disposed)
-            {
-                return;
-            }
-            _disposed = true;
-            _owner._lock.Release();
+            return await action();
+        }
+        finally
+        {
+            _lock.Release();
         }
     }
+
+    /// <summary>
+    /// 1回の呼び出し分として組み立てたエージェントと、読み込んだセッション
+    /// 履歴。呼び出しが終われば捨てる（保持し続けない）。GoalVersion は
+    /// 読み込み時点の長期ゴールの版で、保存時の紐づけに使う。
+    /// </summary>
+    internal sealed record PreparedSession(
+        AIAgent Agent, AgentSession Session, int GoalVersion);
 
     /// <summary>
     /// プランナー用エージェントを作る。store=false 構成＋読み取り専用ツール
@@ -124,27 +115,18 @@ internal sealed class PlannerSession
     }
 
     /// <summary>
-    /// この枠組みのプランナーセッションを用意する。メモリ上にあればそれを
-    /// 使い、無ければこの枠組みの保存ファイルから復元し、復元できない
-    /// 場合は新規セッションを作る。
+    /// 呼び出しごとにエージェントを組み立て、この枠組みの保存ファイルから
+    /// セッション履歴を読み込む。復元できない場合は新規セッションを作る。
     /// </summary>
-    internal async Task<AgentSession> EnsureAsync(
+    internal async Task<PreparedSession> LoadAsync(
         CancellationToken cancellationToken)
     {
+        var agent = CreateAgent();
         var goalVersion = _framework.Goal.Version;
-        if (_session is not null && _agent is not null)
-        {
-            // 再開・版上げ（Issue #35）でも同じ枠組みの文脈を引き継ぐ
-            _goalVersion = goalVersion;
-            return _session;
-        }
-        // 初回／無効化後は、この枠組みの文脈を用意し直す
-        _agent = CreateAgent();
-        _goalVersion = goalVersion;
-        _session = await TryRestoreAsync(
-                              _framework.Goal.Id, goalVersion, cancellationToken)
-                          ?? await _agent.CreateSessionAsync(cancellationToken);
-        return _session;
+        var session = await TryRestoreAsync(
+                          agent, _framework.Goal.Id, goalVersion, cancellationToken)
+                      ?? await agent.CreateSessionAsync(cancellationToken);
+        return new PreparedSession(agent, session, goalVersion);
     }
 
     /// <summary>
@@ -152,7 +134,8 @@ internal sealed class PlannerSession
     /// 壊れている場合は null を返し、呼び出し側が新規セッションで続行する（落とさない）。
     /// </summary>
     private async Task<AgentSession?> TryRestoreAsync(
-        string goalId, int goalVersion, CancellationToken cancellationToken)
+        AIAgent agent, string goalId, int goalVersion,
+        CancellationToken cancellationToken)
     {
         // 枠組み単位のファイルを優先し、無ければ旧形式の単一ファイルを見る
         // （単一ゴール時代のセッションを、移行先の枠組みへ引き継ぐため。
@@ -184,7 +167,7 @@ internal sealed class PlannerSession
                 {
                     continue;
                 }
-                return await _agent!.DeserializeSessionAsync(
+                return await agent.DeserializeSessionAsync(
                     sessionJson, null, cancellationToken);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -198,49 +181,33 @@ internal sealed class PlannerSession
     }
 
     /// <summary>
-    /// プランナーセッションをシリアライズしてファイルへ保存する（ゴールへの紐づけ付き）。
-    /// 保存に失敗しても処理は止めず、診断として通知する（文脈はプロセス内では継続する）。
+    /// 実行後のセッション履歴をシリアライズしてファイルへ保存する（ゴールへの
+    /// 紐づけ付き）。保存に失敗しても処理は止めず、診断として通知する
+    /// （次回は最後に保存できた状態から再開する）。
     /// </summary>
-    internal async Task SaveAsync(CancellationToken cancellationToken)
+    internal async Task SaveAsync(
+        PreparedSession prepared, CancellationToken cancellationToken)
     {
-        if (_agent is null || _session is null)
-        {
-            return;
-        }
         try
         {
-            var sessionJson = await _agent.SerializeSessionAsync(
-                _session, null, cancellationToken);
-            var path = _sessionFilePath;
+            var sessionJson = await prepared.Agent.SerializeSessionAsync(
+                prepared.Session, null, cancellationToken);
             var wrapper = new JsonObject
             {
                 ["frameworkId"] = FrameworkId,
                 // 枠組み Id と長期ゴール Id は同じ値（移行時の紐づけ互換のため両方残す）
                 ["goalId"] = FrameworkId,
-                ["goalVersion"] = _goalVersion,
+                ["goalVersion"] = prepared.GoalVersion,
                 ["savedAt"] = DateTimeOffset.Now.ToString("o"),
                 ["session"] = JsonFormatting.ToFreshNode(sessionJson),
             };
             await AgentSessionFileStore.WriteWrapperAsync(
-                path, wrapper, cancellationToken);
+                _sessionFilePath, wrapper, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _runtime.Observer.OnDiagnosticLog(
-                $"プランナーセッションの保存に失敗しました（文脈はこのプロセス内でのみ継続します）: {ex.Message}");
+                $"プランナーセッションの保存に失敗しました（次回は最後に保存できた状態から再開します）: {ex.Message}");
         }
     }
-
-    /// <summary>
-    /// 継続セッションを無効化する。保存ファイルは最後に成功した状態のまま残るため、
-    /// 次回はそこから復元して再開できる。
-    /// </summary>
-    internal void Invalidate()
-    {
-        _runtime.ForgetKnowledgeDistribution(KnowledgeKeyPrefix);
-        _agent = null;
-        _session = null;
-        _goalVersion = 0;
-    }
-
 }

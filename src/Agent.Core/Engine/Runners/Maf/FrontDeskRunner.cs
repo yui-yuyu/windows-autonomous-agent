@@ -10,12 +10,11 @@ using Microsoft.Agents.AI;
 namespace Agent.Core.Engine.Runners.Maf;
 
 /// <summary>
-/// 窓口（会話と報告配達文生成）の MAF 実装。継続セッションの管理
-/// （会話ごとの保存・復元・無効化、エージェント生成）は所有者である
-/// 組み立て側（MafAgentRunner）が作った FrontDeskSessions が担い、
-/// ここへ注入される（Issue #53 続き）。Runner は実行のたびに
-/// セッション集まりのリースを借りて「用意して」と頼み、プロンプト
-/// 組み立て・応答解釈だけを行う。
+/// 窓口（会話と報告配達文生成）の MAF 実装。セッション履歴の保存・復元と
+/// エージェント生成は所有者である組み立て側（MafAgentRunner）が作った
+/// FrontDeskSessions が担い、ここへ注入される（Issue #53 続き）。
+/// エージェントは会話ごとに組み立て、Runner は履歴の読み込み→実行→保存の
+/// 区間を会話単位で直列化して回し、プロンプト組み立て・応答解釈だけを行う。
 /// </summary>
 internal sealed class FrontDeskRunner : IFrontDeskRunner
 {
@@ -29,8 +28,8 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
     }
 
     /// <summary>
-    /// 窓口の継続セッションで1ターン実行し、応答テキストとトークン使用量を返す。
-    /// 実行後はセッションを保存する。
+    /// エージェントを組み立て、保存ファイルから履歴を読み込んで1ターン実行し、
+    /// 応答テキストとトークン使用量を返す。実行後は履歴を保存する。
     /// </summary>
     private async Task<(string Text, TokenUsage Usage)> RunFrontAsync(
         string prompt, ConversationContext conversation,
@@ -38,29 +37,33 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         AIAgent? agentOverride = null, AgentCallKind callKind = AgentCallKind.FrontDeskChat,
         bool ephemeralSession = false)
     {
-        using var lease = await _sessions.AcquireAsync(cancellationToken);
-        // 配達文生成（Issue #38）は使い捨てセッションで回す。報告文を書く
-        // 往復を通常会話のセッション履歴に残すと、窓口が状況報告モードに
-        // 寄って依頼に応答しなくなるため（Issue #43）。依頼時の会話文脈は
-        // プロンプト内の直近履歴で渡し、配達文自体は状態側の会話履歴へ
-        // 追加されるため、報告済みであることはそちらで担保される
-        var (sessionAgent, session) = ephemeralSession
-            ? (agentOverride!, await agentOverride!.CreateSessionAsync(cancellationToken))
-            : await lease.EnsureAsync(conversation, cancellationToken);
-        var agent = agentOverride ?? sessionAgent;
-        var run = await _runtime.Executor.RunObservedAsync(
-            agent, session, prompt, callKind,
-            FrontDeskPrompts.FrontCompactionMarker,
-            // 使い捨てセッションでは圧縮検出を通知しない（従来どおり）
-            ephemeralSession ? null : CompactionRole.FrontDesk,
-            includeScopeTotal: true, cancellationToken,
-            onCompactionDetected: _ => _runtime.ForgetKnowledgeDistribution(
-                $"front:{conversation.ConversationKey}"));
-        if (!ephemeralSession)
+        return await _sessions.RunSerializedAsync(
+            conversation.ConversationKey, async () =>
         {
-            await lease.SaveAsync(conversation.ConversationKey, cancellationToken);
-        }
-        return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
+            // 配達文生成（Issue #38）は使い捨てセッションで回す。報告文を書く
+            // 往復を通常会話のセッション履歴に残すと、窓口が状況報告モードに
+            // 寄って依頼に応答しなくなるため（Issue #43）。依頼時の会話文脈は
+            // プロンプト内の直近履歴で渡し、配達文自体は状態側の会話履歴へ
+            // 追加されるため、報告済みであることはそちらで担保される
+            var (sessionAgent, session) = ephemeralSession
+                ? (agentOverride!, await agentOverride!.CreateSessionAsync(cancellationToken))
+                : await _sessions.LoadAsync(conversation, cancellationToken);
+            var agent = agentOverride ?? sessionAgent;
+            var run = await _runtime.Executor.RunObservedAsync(
+                agent, session, prompt, callKind,
+                FrontDeskPrompts.FrontCompactionMarker,
+                // 使い捨てセッションでは圧縮検出を通知しない（従来どおり）
+                ephemeralSession ? null : CompactionRole.FrontDesk,
+                includeScopeTotal: true, cancellationToken,
+                onCompactionDetected: _ => _sessions.ForgetKnowledgeDistribution(
+                    conversation.ConversationKey));
+            if (!ephemeralSession)
+            {
+                await _sessions.SaveAsync(
+                    conversation.ConversationKey, agent, session, cancellationToken);
+            }
+            return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
+        }, cancellationToken);
     }
 
     /// <summary>
@@ -70,9 +73,9 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
     /// ため、状態は get_status ツールで必要なときだけ引く形にした。
     /// 状態への作用は窓口セッションの関数ツール経由で行われるため、
     /// ここで返すのは返答文だけになる。
-    /// 継続セッションでエラーが出たら、ツール無しの単発セッションで
-    /// 無理に続けず（作業依頼を受けたふりをして何もしない応答になるため）、
-    /// セッションを無効化して診断情報付き例外で上へ返す（Issue #53 続き）。
+    /// エラーが出たら、ツール無しの単発セッションで無理に続けず
+    /// （作業依頼を受けたふりをして何もしない応答になるため）、履歴を
+    /// 保存せずに診断情報付き例外で上へ返す（Issue #53 続き）。
     /// </summary>
     public async Task<FrontDeskReply> ChatWithFrontDeskAsync(
         AgentState state, string userMessage, CyclePhase currentPhase,
@@ -103,9 +106,9 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _sessions.Invalidate(conversation.ConversationKey);
+            _sessions.ForgetKnowledgeDistribution(conversation.ConversationKey);
             _runtime.Observer.OnDiagnosticLog(
-                $"窓口の継続セッションでエラーのため、応答を止めます: " +
+                $"窓口の実行でエラーのため、応答を止めます: " +
                 $"{ex.GetType().Name}: {ex.Message}");
             // 汎用メッセージだけでは切り分けられないため、プロバイダ・モデル・
             // 例外の種類と発生箇所（内側例外のスタック先頭数フレーム）を
@@ -191,7 +194,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // 使い捨てセッションのため、通常会話のセッションは無効化しない
+            // 使い捨てセッションのため、通常会話の履歴には触らない
             _runtime.Observer.OnDiagnosticLog(
                 $"配達文の生成に失敗したため、決定的な報告文へフォールバックします: {ex.Message}");
             return null;

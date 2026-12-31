@@ -35,7 +35,8 @@ namespace Agent.Core.Engine.Runners.Dummy;
 ///   framework_note_append のステップとして残す（作業ログファイルは作らない）。
 /// - ワーカー文脈の維持（Issue #29）: 実際の文脈は持たないが、枠組み＋長期ゴールの
 ///   版に紐づく継続状態（新規／同一ゴール継続／前ゴールから引き継ぎ）を追跡し、
-///   実行サマリーに明記する。版上げ・破棄（アーカイブ）・無効化（中止）で新規に戻る。
+///   実行サマリーに明記する。版上げ・破棄（アーカイブ）で新規に戻り、
+///   中止時は保存しないため最後に保存できた継続状態が残る。
 /// </summary>
 /// 役割ごとにクラスを分け（Issue #53）、このクラスは組み立てと委譲だけを担う。
 /// 共有基盤は DummyAgentRuntime、役割別実装は DummyPlannerRunner /
@@ -83,10 +84,6 @@ public sealed class DummyAgentRunner : IAgentRunner
 
     public IWorkerRunner WorkerFor(GoalFramework framework) =>
         _frameworkRunners.WorkerFor(framework);
-
-    public Task<bool> InvalidateWorkerSessionAsync(
-        string frameworkId, CancellationToken cancellationToken = default) =>
-        _frameworkRunners.InvalidateWorkerSessionAsync(frameworkId, cancellationToken);
 
     public Task DiscardFrameworkAsync(
         GoalFramework framework, CancellationToken cancellationToken = default) =>

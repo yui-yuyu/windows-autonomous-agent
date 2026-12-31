@@ -728,17 +728,9 @@ public sealed class GoalCycleEngine
         catch (OperationCanceledException) when (
             _supervisorCancelReason is not null && !cancellationToken.IsCancellationRequested)
         {
-            var report = BuildSupervisorCancelledReport(_supervisorCancelReason);
-            if (_cycleFramework is not null)
-            {
-                // 中止時はワーカーセッションをメモリ上だけ無効化し、次回は最後に
-                // 保存できた状態から復元する（中断ターンの履歴を引き継がない。
-                // Issue #29。保存ファイルは消さない。セッション管理は
-                // レジストリが所有するため、無効化もレジストリ経由で届ける）
-                await _frameworkRunners.InvalidateWorkerSessionAsync(
-                    _cycleFramework.Id, CancellationToken.None);
-            }
-            return report;
+            // 中止時は中断ターンの履歴を保存しないため、次回は最後に保存できた
+            // 状態から再開する（中断ターンの履歴を引き継がない。Issue #29）
+            return BuildSupervisorCancelledReport(_supervisorCancelReason);
         }
         finally
         {

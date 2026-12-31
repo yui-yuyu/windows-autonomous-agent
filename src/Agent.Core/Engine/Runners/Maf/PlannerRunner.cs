@@ -12,10 +12,10 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// プランナー（ロードマップ生成・短期ゴール提案・評価・報告受領・
 /// 実現可能性判断）の MAF 実装。インスタンスは枠組みごとに作られ、
 /// 生成時に GoalFramework 実体が固定される（Issue #53 続き）。
-/// 継続セッションの管理（保存・復元・無効化）は所有者である組み立て側
-/// （レジストリ）が作った PlannerSession が担い、ここへ注入される。
-/// Runner は実行のたびにセッションのリースを借りて「用意して」と頼み、
-/// プロンプト組み立て・結果解釈だけを行う。共有基盤（クライアント、
+/// セッション履歴の保存・復元は所有者である組み立て側（レジストリ）が
+/// 作った PlannerSession が担い、ここへ注入される。エージェントは
+/// 呼び出しごとに組み立て、Runner は履歴の読み込み→実行→保存の区間を
+/// 直列化して回し、プロンプト組み立て・結果解釈だけを行う。共有基盤（クライアント、
 /// 計測、ナレッジ配布）は MafAgentRuntime を全インスタンスで共有する。
 /// </summary>
 internal sealed class PlannerRunner : IPlannerRunner
@@ -35,24 +35,27 @@ internal sealed class PlannerRunner : IPlannerRunner
     }
 
     /// <summary>
-    /// プランナーの継続セッションで1ターン実行し、応答テキストとトークン使用量を返す。
-    /// 実行後はセッションを保存する。呼び出し種別は継続セッション用を渡し、
+    /// エージェントを組み立て、保存ファイルから履歴を読み込んで1ターン実行し、
+    /// 応答テキストとトークン使用量を返す。実行後は履歴を保存する。
+    /// 呼び出し種別は継続セッション用を渡し、
     /// 応答解釈失敗時の単発再試行とログ上で区別できるようにする。
     /// </summary>
     private async Task<(string Text, TokenUsage Usage)> RunPlannerAsync(
         AgentCallKind callKind, string prompt, CancellationToken cancellationToken)
     {
-        using var lease = await _session.AcquireAsync(cancellationToken);
-        var session = await lease.EnsureAsync(cancellationToken);
-        var run = await _runtime.Executor.RunObservedAsync(
-            lease.Agent, session, prompt,
-            callKind,
-            PlannerPrompts.PlannerCompactionMarker, CompactionRole.Planner,
-            includeScopeTotal: true, cancellationToken,
-            // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
-            onCompactionDetected: _ => _session.ForgetKnowledgeDistribution());
-        await lease.SaveAsync(cancellationToken);
-        return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
+        return await _session.RunSerializedAsync(async () =>
+        {
+            var prepared = await _session.LoadAsync(cancellationToken);
+            var run = await _runtime.Executor.RunObservedAsync(
+                prepared.Agent, prepared.Session, prompt,
+                callKind,
+                PlannerPrompts.PlannerCompactionMarker, CompactionRole.Planner,
+                includeScopeTotal: true, cancellationToken,
+                // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
+                onCompactionDetected: _ => _session.ForgetKnowledgeDistribution());
+            await _session.SaveAsync(prepared, cancellationToken);
+            return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
+        }, cancellationToken);
     }
 
     /// <summary>
@@ -127,7 +130,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             ステップと完了条件は目的に沿って定め、非ゴールに踏み込むステップは作らないでください。
             """;
         // プランナーの継続セッションで生成する。エラーが出たら単発で無理に
-        // 続けず、無効化して例外を上へ返す（Issue #53 続き）。応答を解釈
+        // 続けず、履歴を保存せずに例外を上へ返す（Issue #53 続き）。応答を解釈
         // できない場合だけ、セッションのエラーではないため単発で再試行する。
         string text;
         TokenUsage usage;
@@ -147,8 +150,8 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _session.Invalidate();
-            _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、ロードマップ生成を止めます: {ex.Message}");
+            _session.ForgetKnowledgeDistribution();
+            _runtime.Observer.OnDiagnosticLog($"プランナーの実行でエラーのため、ロードマップ生成を止めます: {ex.Message}");
             throw;
         }
         if (dto is null)
@@ -214,7 +217,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             {(report.VerificationEvidence.Count == 0 ? "（証拠なし）" : string.Join("\n", report.VerificationEvidence.Select(e => $"    - {e}")))}
             """;
         // プランナーの継続セッションで評価する。エラー時の扱いは
-        // ロードマップ生成と同じ（無効化して止める。解釈失敗だけ単発再試行）。
+        // ロードマップ生成と同じ（履歴を保存せずに止める。解釈失敗だけ単発再試行）。
         string text;
         TokenUsage usage;
         RoadmapEvaluationDto? dto;
@@ -233,8 +236,8 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _session.Invalidate();
-            _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、ロードマップ評価を止めます: {ex.Message}");
+            _session.ForgetKnowledgeDistribution();
+            _runtime.Observer.OnDiagnosticLog($"プランナーの実行でエラーのため、ロードマップ評価を止めます: {ex.Message}");
             throw;
         }
         if (dto is null)
@@ -320,7 +323,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             改訂案を含めてください（不要なら null）。
             """;
         // プランナーの継続セッションで提案する。エラー時の扱いは
-        // ロードマップ生成と同じ（無効化して止める。解釈失敗だけ単発再試行）。
+        // ロードマップ生成と同じ（履歴を保存せずに止める。解釈失敗だけ単発再試行）。
         try
         {
             var (plannerText, plannerUsage) = await RunPlannerAsync(
@@ -341,8 +344,8 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _session.Invalidate();
-            _runtime.Observer.OnDiagnosticLog($"プランナーの継続セッションでエラーのため、短期ゴール提案を止めます: {ex.Message}");
+            _session.ForgetKnowledgeDistribution();
+            _runtime.Observer.OnDiagnosticLog($"プランナーの実行でエラーのため、短期ゴール提案を止めます: {ex.Message}");
             throw;
         }
         var (text, usage) = await _runtime.RunOnceAsync(
@@ -456,7 +459,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _session.Invalidate();
+            _session.ForgetKnowledgeDistribution();
             _runtime.Observer.OnDiagnosticLog(
                 $"サイクル結果のプランナーへの報告に失敗したため、この回の文脈蓄積はスキップします: {ex.Message}");
             return TokenUsage.Zero;
@@ -485,7 +488,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _session.Invalidate();
+            _session.ForgetKnowledgeDistribution();
             _runtime.Observer.OnDiagnosticLog(
                 $"上司指示のプランナーへの投入に失敗したため、この回の文脈蓄積はスキップします: {ex.Message}");
             return TokenUsage.Zero;
@@ -496,7 +499,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     /// ワーカーの実現可能性の申告について、プランナーが判断する
     /// （Issue #27、#30 で再定義）。提案と同じプランナー継続セッションで判断する
     /// （ゴールを立てた文脈と道具の一覧を踏まえられる）。エラーが出たら
-    /// 単発で無理に続けず、無効化して例外を上へ返す（Issue #53 続き）。
+    /// 単発で無理に続けず、履歴を保存せずに例外を上へ返す（Issue #53 続き）。
     /// 応答を解釈できない場合だけ単発で再試行し、それでも解釈できなければ
     /// 安全側（申告を退ける）に倒す。
     /// </summary>
@@ -544,9 +547,9 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _session.Invalidate();
+            _session.ForgetKnowledgeDistribution();
             _runtime.Observer.OnDiagnosticLog(
-                $"プランナーの継続セッションでエラーのため、実現可能性の判断を止めます: {ex.Message}");
+                $"プランナーの実行でエラーのため、実現可能性の判断を止めます: {ex.Message}");
             throw;
         }
         var (text, usage) = await _runtime.RunOnceAsync(

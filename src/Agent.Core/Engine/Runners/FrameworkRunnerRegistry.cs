@@ -11,7 +11,7 @@ namespace Agent.Core.Engine.Runners;
 /// 所有の形: セッション管理は Runner ではなくレジストリ（組み立て側）が
 /// 所有する。ファクトリは枠組みごとにセッション管理と Runner の組を作り、
 /// Runner へセッション管理を注入する。レジストリはその組を保持し、
-/// アーカイブ時の破棄・中止時の無効化をセッション側へ直接届ける。
+/// アーカイブ時の破棄をセッション側へ直接届ける。
 /// プランナーのセッションも同じ組で保持するが、アーカイブ時は
 /// インスタンスを捨てるだけで保存ファイルは従来どおり残す。
 ///
@@ -80,24 +80,6 @@ internal sealed class FrameworkRunnerRegistry<TPlanner, TPlannerSession, TWorker
             }
             return entry.Worker;
         }
-    }
-
-    public async Task<bool> InvalidateWorkerSessionAsync(
-        string frameworkId, CancellationToken cancellationToken = default)
-    {
-        TWorkerSession? session;
-        lock (_lock)
-        {
-            session = _workers.TryGetValue(frameworkId, out var entry)
-                ? entry.Session
-                : null;
-        }
-        if (session is null)
-        {
-            return false;
-        }
-        await session.InvalidateAsync(cancellationToken);
-        return true;
     }
 
     public async Task DiscardFrameworkAsync(

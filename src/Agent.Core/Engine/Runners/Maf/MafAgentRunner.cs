@@ -23,8 +23,9 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// - PlannerRunner / WorkerRunner: 枠組みごとのインスタンス。
 ///   継続セッションの管理（PlannerSession / WorkerSession）は Runner では
 ///   なく組み立て側（レジストリ）が所有し、セッションと Runner の組を
-///   生成して Runner へ注入する。アーカイブ時の破棄・中止時の無効化は
-///   レジストリ経由でセッション側へ届く
+///   生成して Runner へ注入する。アーカイブ時の破棄は
+///   レジストリ経由でセッション側へ届く。中止・エラー時は履歴を保存
+///   しないことで最後に保存できた状態が残る（無効化は無い）
 /// - FrontDeskRunner: 窓口会話と報告配達文生成。会話ごとの継続セッションは
 ///   FrontDeskSessions が所有し、ここ（組み立て側）で作って注入する
 /// - VerifierRunner: 方向確認（独立セッション、ツールなし）
@@ -66,7 +67,7 @@ public sealed class MafAgentRunner : IAgentRunner
             (frameworkId, _) =>
             {
                 WorkerSessionFiles.Delete(
-                    _runtime.Settings, frameworkId, ownedInMemory: false,
+                    _runtime.Settings, frameworkId,
                     _runtime.Observer.OnDiagnosticLog);
                 return Task.CompletedTask;
             });
@@ -82,10 +83,6 @@ public sealed class MafAgentRunner : IAgentRunner
 
     public IWorkerRunner WorkerFor(GoalFramework framework) =>
         _frameworkRunners.WorkerFor(framework);
-
-    public Task<bool> InvalidateWorkerSessionAsync(
-        string frameworkId, CancellationToken cancellationToken = default) =>
-        _frameworkRunners.InvalidateWorkerSessionAsync(frameworkId, cancellationToken);
 
     public Task DiscardFrameworkAsync(
         GoalFramework framework, CancellationToken cancellationToken = default) =>

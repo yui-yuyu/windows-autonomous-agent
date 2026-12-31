@@ -73,7 +73,8 @@ public sealed class DummyAgentRunner : IAgentRunner
             framework =>
             {
                 var session = new DummyWorkerSession(framework);
-                return (new DummyWorkerRunner(safeObserver, distributor, measurement, framework, session), session);
+                var turnExecutor = new DummyWorkerTurnExecutor(safeObserver, measurement, framework);
+                return (new DummyWorkerRunner(safeObserver, distributor, turnExecutor, framework, session), session);
             });
         _frontDesk = new DummyFrontDeskRunner(knowledgeStore, safeObserver, distributor, measurement);
         _verifier = new DummyVerifierRunner(distributor, measurement);

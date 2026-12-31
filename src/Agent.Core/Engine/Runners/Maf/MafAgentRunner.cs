@@ -68,7 +68,8 @@ public sealed class MafAgentRunner : IAgentRunner
             {
                 var agentFactory = new WorkerAgentFactory(settings, toolSetup, knowledge, agents, framework);
                 var session = new WorkerSession(settings, safeObserver, framework, agentFactory);
-                return (new WorkerRunner(settings, safeObserver, executor, distributor, framework, session), session);
+                var turnExecutor = new WorkerTurnExecutor(settings, executor, framework);
+                return (new WorkerRunner(safeObserver, turnExecutor, distributor, session), session);
             },
             // インスタンスが無い枠組みのアーカイブでは、ランナーを作らず
             // ワーカーセッションの保存ファイルだけを消す

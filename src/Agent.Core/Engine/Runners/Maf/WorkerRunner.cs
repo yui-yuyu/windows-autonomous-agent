@@ -1,9 +1,7 @@
 using Agent.Core.Engine.Runners.Maf.Sessions;
-using Agent.Core.Engine.Runners.Prompts;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
-using Agent.Core.Settings;
 
 namespace Agent.Core.Engine.Runners.Maf;
 
@@ -12,32 +10,25 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// 作られ、生成時に GoalFramework 実体が固定される（Issue #53 続き）。
 /// セッション履歴の保存・復元・破棄は所有者である組み立て側
 /// （レジストリ）が作った WorkerSession が担い、ここへ注入される。
-/// 文面（エージェント指示文と kind で切り替わるターンプロンプト）は
-/// Prompts/WorkerPrompts が持つ。エージェントは実行ごとに組み立て、
-/// Runner は履歴の読み込み→実行→保存の区間を直列化して回し、材料を
-/// WorkerPrompts へ渡してターンプロンプトを受け取り、実行・結果解釈
-/// だけを行う。
+/// 準備→WorkerTurnExecutor による実行→保存→応答の解釈を
+/// 同じ直列化区間で行う。
 /// </summary>
 internal sealed class WorkerRunner : IWorkerRunner
 {
-    private readonly AgentSettings _settings;
     private readonly IAgentCallObserver _observer;
-    private readonly AgentCallExecutor _executor;
+    private readonly WorkerTurnExecutor _turnExecutor;
     private readonly KnowledgeDistributor _distributor;
-    private readonly GoalFramework _framework;
     private readonly WorkerSession _session;
 
-    public string FrameworkId => _framework.Id;
+    public string FrameworkId => _session.FrameworkId;
 
     internal WorkerRunner(
-        AgentSettings settings, IAgentCallObserver observer, AgentCallExecutor executor,
-        KnowledgeDistributor distributor, GoalFramework framework, WorkerSession session)
+        IAgentCallObserver observer, WorkerTurnExecutor turnExecutor,
+        KnowledgeDistributor distributor, WorkerSession session)
     {
-        _settings = settings;
         _observer = observer;
-        _executor = executor;
+        _turnExecutor = turnExecutor;
         _distributor = distributor;
-        _framework = framework;
         _session = session;
     }
 
@@ -74,47 +65,19 @@ internal sealed class WorkerRunner : IWorkerRunner
         }, cancellationToken);
     }
 
-    /// <summary>
-    /// エージェントを組み立て、保存ファイルから履歴を読み込んで実行する。
-    /// 履歴が新規なら初回ターンのフルプロンプト、同じゴールの継続なら
-    /// やり直しや申告への判断を伝える継続メッセージ、次のゴールなら文脈
-    /// 引き継ぎを前提に新しいゴールを提示するメッセージで再開する。
-    /// 実行後は履歴を保存する。セッション種別は呼び出し種別へ対応付けて
-    /// 観測側へ渡し、ログ上で区別できるようにする。
-    /// </summary>
     private async Task<ExecutionResult> ExecuteWithSessionAsync(
         ShortTermGoal goal, string? feasibilityDirective,
         CancellationToken cancellationToken)
     {
         var prepared = await _session.LoadAsync(goal, cancellationToken);
-        var kind = prepared.Kind;
-        var recorder = prepared.Recorder;
-        recorder.BeginNewAttempt();
+        prepared.Recorder.BeginNewAttempt();
         var knowledgeSection = _distributor.KnowledgeSectionFor(
             KnowledgeRole.Worker, _session.Distribution, prepared.GoalVersion);
-        var purposeSection = MafPromptSections.PurposeSection(
-            _settings, _framework);
-        var workFoldersLine = _settings.ResolvedWorkFolders.PromptLine();
-        var prompt = kind switch
-        {
-            WorkerSessionKind.New => WorkerPrompts.BuildFullTurnPrompt(
-                _framework, goal, prepared.ToolNotes, purposeSection,
-                workFoldersLine, knowledgeSection, feasibilityDirective),
-            WorkerSessionKind.SameGoal => WorkerPrompts.BuildContinuationTurnPrompt(
-                goal, knowledgeSection, feasibilityDirective),
-            _ => WorkerPrompts.BuildNextGoalTurnPrompt(
-                _framework, goal, prepared.ToolNotes, purposeSection,
-                workFoldersLine, knowledgeSection, feasibilityDirective),
-        };
-        var run = await _executor.RunObservedAsync(
-            prepared.Agent, prepared.Session, prompt,
-            kind.ToAgentCallKind(),
-            WorkerPrompts.CompactionMarker, CompactionRole.Worker,
-            includeScopeTotal: true, cancellationToken,
-            // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
-            onCompactionDetected: _ => _session.Distribution.Forget());
+        var run = await _turnExecutor.ExecuteAsync(
+            prepared, goal, feasibilityDirective, knowledgeSection,
+            _session.Distribution.Forget, cancellationToken);
         await _session.SaveAsync(prepared, goal, cancellationToken);
-        var steps = recorder.Steps.ToList();
+        var steps = prepared.Recorder.Steps.ToList();
         if (run.CompactionDetected)
         {
             // 圧縮は呼び出しの冒頭で起きるため、ステップ列の先頭にマーカーを置く

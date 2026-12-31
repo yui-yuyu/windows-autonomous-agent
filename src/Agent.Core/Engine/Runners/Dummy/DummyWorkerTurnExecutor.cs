@@ -56,7 +56,7 @@ internal sealed class DummyWorkerTurnExecutor
         }
         // 記録は作業ログファイルではなく枠組みメモへ残す（Issue #44。
         // 本物のワーカーが framework_note_append を呼ぶ経路の決定的な再現）
-        var noteTool = new FrameworkNoteToolFunctions(_framework, "ワーカー");
+        var noteTool = new FrameworkNoteAppendTool(_framework, "ワーカー");
         var noteResult = noteTool.AppendFrameworkNote(
             $"（ダミーメモ）短期ゴール『{goal.Title}』の棚卸し: a.xlsx / b.pdf / c.docx の3件を確認。");
         var result = new ExecutionResult(

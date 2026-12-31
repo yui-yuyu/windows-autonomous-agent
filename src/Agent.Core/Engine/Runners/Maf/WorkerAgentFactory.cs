@@ -72,7 +72,6 @@ internal sealed class WorkerAgentFactory
             CancellationToken cancellationToken)
     {
         var workRoot = _settings.ResolvedWorkRoot;
-        IList<AITool>? tools = null;
         var toolNotes = new List<string>();
 
         // ファイル基本ツールは常備装備として、スキル有無にかかわらず常に渡す。
@@ -83,20 +82,11 @@ internal sealed class WorkerAgentFactory
             _settings.ResolvedWorkFolders, workRoot,
             _settings.ResolvedFrameworksRoot, _framework);
         var includedCliToolIds = new List<string>();
-        var built = ExecuteToolBuilder.Build(
-            skill?.Tools ?? Array.Empty<string>(), fileTools, _toolSetup, toolNotes,
-            includedCliToolIds, stepRecorder);
-        // 共有ナレッジの書き込みツールは常備装備として渡す（気付いた環境の事実や
-        // 一般化できる教訓を残すため。ステップトレースにも記録される）
-        var toolList = built.ToList();
-        toolList.AddRange(KnowledgeToolBuilder.Build(
-            _knowledge, KnowledgeRole.Worker, stepRecorder));
-        // 枠組みメモの追記ツールも常備装備として渡す（記録目的の作業ログ・
-        // 中間メモをファイル量産せず枠組みの状態へ残すため。Issue #44）
-        toolList.AddRange(FrameworkNoteToolBuilder.Build(
-            _framework, "ワーカー", stepRecorder));
-        tools = toolList;
-        var hasCliTools = toolList.OfType<AIFunction>()
+        var context = new ToolExecutionContext(
+            KnowledgeRole.Worker, _knowledge, fileTools, _framework, stepRecorder);
+        var tools = ToolSetFactory.Build(context, CliToolDescriptors.Create(
+            skill?.Tools ?? Array.Empty<string>(), _toolSetup, toolNotes, includedCliToolIds));
+        var hasCliTools = tools.OfType<AIFunction>()
             .Any(f => f.Name.StartsWith("tool_", StringComparison.Ordinal));
 
         // スキルが指定されていれば、そのスキル本文（手順）を指示に含める（段階的開示の2段目）。

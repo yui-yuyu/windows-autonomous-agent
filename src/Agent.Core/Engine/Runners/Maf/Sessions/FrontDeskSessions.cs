@@ -128,24 +128,11 @@ internal sealed class FrontDeskSessions
         // 入口ごとに使えるツールを絞る（Issue #33 の安全面）
         // 配達文生成（Issue #38）ではツールを持たせない。報告を書く
         // ターンで状態への作用が起きないようにするため
-        var tools = !includeTools
-            ? new List<AITool>()
-            : (FrontDeskActions is null
-                    ? new List<AITool>()
-                    : FrontDeskToolBuilder.Build(
-                        FrontDeskActions,
-                        toolName => _observer.OnFrontDeskToolCalled(
-                            new FrontDeskToolCallInfo(toolName)), channel))
-                .Concat(KnowledgeToolBuilder.Build(
-                        _knowledge, KnowledgeRole.Front,
-                        onToolCalled: toolName => _observer.OnFrontDeskToolCalled(
-                            new FrontDeskToolCallInfo(toolName)),
-                        // 本文は毎ターン配布せず目次だけ渡すため、
-                        // 必要な分類は knowledge_read で引けるようにする
-                        includeRead: true)
-                    .Where(t => t is AIFunction function
-                                && channel.IsToolAllowed(function.Name)))
-                .ToList();
+        var tools = ToolSetFactory.Build(new ToolExecutionContext(
+            KnowledgeRole.Front, _knowledge, Actions: FrontDeskActions,
+            OnToolCalled: toolName => _observer.OnFrontDeskToolCalled(
+                new FrontDeskToolCallInfo(toolName)),
+            Channel: channel, IncludeTools: includeTools));
         return _agents.CreateAgent(
             AgentNames.FrontDesk, instructions, tools,
             _settings.ResolvedReasoningEffortFront, FrontDeskPrompts.FrontSummarizationPrompt);

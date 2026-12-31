@@ -47,7 +47,7 @@ internal sealed class CuratorRunner : ICuratorRunner
         var (text, usage) = await _oneShot.RunOnceAsync(
             AgentCallKind.CuratorKnowledgeCuration, CuratorPrompts.CuratorInstructions, prompt,
             cancellationToken, _settings.ResolvedReasoningEffortPlanner,
-            KnowledgeToolBuilder.BuildForCurator(_knowledge));
+            ToolSetFactory.Build(new ToolExecutionContext(KnowledgeRole.Curator, _knowledge)));
         var summary = string.IsNullOrWhiteSpace(text)
             ? "整理役の応答が空でした。変更の有無は更新履歴を確認してください。"
             : text.Trim();

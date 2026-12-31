@@ -86,12 +86,11 @@ internal sealed class PlannerSession
     private AIAgent CreateAgent()
     {
         var instructions = PlannerPrompts.PlannerInstructions;
-        var tools = PlannerToolBuilder.Build(FrameworkWorkspace.CreateScopedFileTools(
-                _settings.ResolvedWorkFolders, _settings.ResolvedWorkRoot,
-                _settings.ResolvedFrameworksRoot, _framework))
-            .Concat(KnowledgeToolBuilder.Build(_knowledge, KnowledgeRole.Planner))
-            .Concat(FrameworkNoteToolBuilder.Build(_framework, "プランナー"))
-            .ToList();
+        var files = FrameworkWorkspace.CreateScopedFileTools(
+            _settings.ResolvedWorkFolders, _settings.ResolvedWorkRoot,
+            _settings.ResolvedFrameworksRoot, _framework);
+        var tools = ToolSetFactory.Build(new ToolExecutionContext(
+            KnowledgeRole.Planner, _knowledge, files, _framework));
         return _agents.CreateAgent(
             AgentNames.Planner, instructions, tools,
             _settings.ResolvedReasoningEffortPlanner, PlannerPrompts.PlannerSummarizationPrompt);

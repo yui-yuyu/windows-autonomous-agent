@@ -103,7 +103,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         foreach (var skill in skills)
         {
             var cliTools = skill.Tools
-                .Where(id => !id.Equals(ExecuteToolBuilder.FileToolId, StringComparison.OrdinalIgnoreCase))
+                .Where(id => !id.Equals(CliToolDescriptors.FileToolId, StringComparison.OrdinalIgnoreCase))
                 .Select(DescribeCliToolAvailability)
                 .ToList();
             lines.Add($"- スキル {skill.Name}: {skill.Description}" +

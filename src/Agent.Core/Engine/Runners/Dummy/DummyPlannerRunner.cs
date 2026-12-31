@@ -30,11 +30,11 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
 
     public Task<RoadmapCreationResult> CreateRoadmapAsync(
         CancellationToken cancellationToken) =>
-        _session.Gate.RunAsync(() =>
+        _session.RunTurnAsync(distribution =>
         {
             _measurement.Measure(AgentCallKind.PlannerRoadmap, _framework,
                 _distributor.KnowledgeSectionFor(KnowledgeRole.Planner,
-                    _session.Gate.Distribution, _framework.Goal.Version).Length);
+                    distribution, _framework.Goal.Version).Length);
             var goal = _framework.Goal;
             // 成果物ファイルが不要な目的では、完了条件にファイル作成を必須にしない（Issue #48）
             var artifactNeeded = _framework.Purpose.ArtifactFileNeeded;
@@ -87,11 +87,11 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
 
     public Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
         CycleReport report, CancellationToken cancellationToken) =>
-        _session.Gate.RunAsync(() =>
+        _session.RunTurnAsync(distribution =>
         {
             _measurement.Measure(AgentCallKind.PlannerRoadmapEvaluation, _framework,
                 _distributor.KnowledgeSectionFor(KnowledgeRole.Planner,
-                    _session.Gate.Distribution, _framework.Goal.Version).Length);
+                    distribution, _framework.Goal.Version).Length);
             var roadmap = _framework.Roadmap;
             if (roadmap is null)
             {
@@ -153,11 +153,11 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
 
     public Task<ProposalsResult> ProposeShortTermGoalsAsync(
         CancellationToken cancellationToken) =>
-        _session.Gate.RunAsync(() =>
+        _session.RunTurnAsync(distribution =>
         {
             _measurement.Measure(AgentCallKind.PlannerProposal, _framework,
                 _distributor.KnowledgeSectionFor(KnowledgeRole.Planner,
-                    _session.Gate.Distribution, _framework.Goal.Version).Length);
+                    distribution, _framework.Goal.Version).Length);
             var goalTitle = _framework.Goal.Title;
             // ロードマップがある場合は、候補をステップへ位置順に紐づける
             // （エンジン側で完了済みステップへのリンクは現在のステップへ倒される）。
@@ -203,7 +203,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
 
     public Task<TokenUsage> ReportCycleResultAsync(
         CycleReport report, CancellationToken cancellationToken) =>
-        _session.Gate.RunAsync(() =>
+        _session.RunTurnAsync(_ =>
         {
             _measurement.Measure(AgentCallKind.PlannerCycleReport, _framework);
             // ダミーは継続文脈を持たないため、報告の投入は行わない（決定的な再現を保つ）
@@ -220,11 +220,11 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
         ShortTermGoal goal,
         IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken) =>
-        _session.Gate.RunAsync(() =>
+        _session.RunTurnAsync(distribution =>
         {
             _measurement.Measure(AgentCallKind.PlannerFeasibility, _framework,
                 _distributor.KnowledgeSectionFor(KnowledgeRole.Planner,
-                    _session.Gate.Distribution, _framework.Goal.Version).Length);
+                    distribution, _framework.Goal.Version).Length);
             var markerText = goal.Title + "／" + goal.ExpectedArtifact;
             if (markerText.Contains("（申告を退ける）")
                 && !markerText.Contains("（ツールで実現不可能）")
@@ -250,7 +250,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
 
     public Task<TokenUsage> ReportSupervisorInstructionAsync(
         SupervisorInstruction instruction, CancellationToken cancellationToken) =>
-        _session.Gate.RunAsync(() =>
+        _session.RunTurnAsync(_ =>
         {
             _measurement.Measure(AgentCallKind.PlannerSupervisorInstruction, _framework,
                 otherChars: instruction.Text.Length);

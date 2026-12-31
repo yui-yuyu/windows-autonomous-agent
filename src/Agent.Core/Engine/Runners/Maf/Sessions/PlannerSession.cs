@@ -20,7 +20,7 @@ namespace Agent.Core.Engine.Runners.Maf.Sessions;
 /// 中止・エラー時は保存しないことで最後に保存できた状態が残る
 /// （無効化という操作は無い）。枠組み単位の直列化はこのクラスのロックが
 /// 担い、実行区間（読み込み→実行→保存）を
-/// <see cref="RunSerializedAsync{T}"/> で囲む。アーカイブ時はインスタンスを
+/// <see cref="RunTurnAsync{T}"/> で囲む。アーカイブ時はインスタンスを
 /// 捨てるだけで、保存ファイルは従来どおり残す（レジストリ側の扱い）。
 ///
 /// セッションはこの枠組みのファイルで持ち、長期ゴールの版に紐づける。
@@ -50,15 +50,24 @@ internal sealed class PlannerSession
         _sessionFilePath = settings.PlannerSessionFilePathFor(framework.Id);
     }
 
-    internal KnowledgeDistributionState Distribution => _gate.Distribution;
+    private KnowledgeDistributionState Distribution => _gate.Distribution;
 
     /// <summary>
     /// 実行区間（読み込み→実行→保存）を枠組み単位で直列化する。
     /// エンジンの呼び出しは逐次だが、念のためセマフォで直列化する。
     /// </summary>
-    internal Task<T> RunSerializedAsync<T>(
-        Func<Task<T>> action, CancellationToken cancellationToken) =>
-        _gate.RunAsync(action, cancellationToken);
+    internal Task<T> RunTurnAsync<T>(
+        Func<PreparedSession, KnowledgeDistributionState, CancellationToken, Task<ObservedAgentRun>> execute,
+        Func<ObservedAgentRun, T> projectResult,
+        CancellationToken cancellationToken) =>
+        _gate.RunAsync(async () =>
+        {
+            var prepared = await LoadAsync(cancellationToken);
+            var run = await execute(prepared, Distribution, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            await SaveAsync(prepared, cancellationToken);
+            return projectResult(run);
+        }, cancellationToken);
 
     /// <summary>
     /// 1回の呼び出し分として組み立てたエージェントと、読み込んだセッション
@@ -91,7 +100,7 @@ internal sealed class PlannerSession
     /// 呼び出しごとにエージェントを組み立て、この枠組みの保存ファイルから
     /// セッション履歴を読み込む。復元できない場合は新規セッションを作る。
     /// </summary>
-    internal async Task<PreparedSession> LoadAsync(
+    private async Task<PreparedSession> LoadAsync(
         CancellationToken cancellationToken)
     {
         var agent = CreateAgent();
@@ -162,7 +171,7 @@ internal sealed class PlannerSession
     /// 紐づけ付き）。保存に失敗しても処理は止めず、診断として通知する
     /// （次回は最後に保存できた状態から再開する）。
     /// </summary>
-    internal async Task SaveAsync(
+    private async Task SaveAsync(
         PreparedSession prepared, CancellationToken cancellationToken)
     {
         try

@@ -15,8 +15,7 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// 生成時に GoalFramework 実体が固定される（Issue #53 続き）。
 /// セッション履歴の保存・復元は所有者である組み立て側（レジストリ）が
 /// 作った PlannerSession が担い、ここへ注入される。エージェントは
-/// 呼び出しごとに組み立て、Runner は履歴の読み込み→実行→保存の区間を
-/// 直列化して回し、プロンプト組み立て・結果解釈だけを行う。
+/// 呼び出しごとに組み立て、Runner は実行と応答解釈をセッションに渡す。
 /// </summary>
 internal sealed class PlannerRunner : IPlannerRunner
 {
@@ -56,25 +55,24 @@ internal sealed class PlannerRunner : IPlannerRunner
         AgentCallKind callKind, string prompt, CancellationToken cancellationToken,
         bool includeKnowledge = false)
     {
-        return await _session.RunSerializedAsync(async () =>
-        {
-            var prepared = await _session.LoadAsync(cancellationToken);
-            if (includeKnowledge)
+        return await _session.RunTurnAsync(
+            (prepared, distribution, token) =>
             {
-                prompt = KnowledgeDistributor.WithKnowledge(prompt,
-                    _distributor.KnowledgeSectionFor(
-                        KnowledgeRole.Planner, _session.Distribution, prepared.GoalVersion));
-            }
-            var run = await _executor.RunObservedAsync(
-                prepared.Agent, prepared.Session, prompt,
-                callKind,
-                PlannerPrompts.PlannerCompactionMarker, CompactionRole.Planner,
-                includeScopeTotal: true, cancellationToken,
-                // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
-                onCompactionDetected: _ => _session.Distribution.Forget());
-            await _session.SaveAsync(prepared, cancellationToken);
-            return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
-        }, cancellationToken);
+                if (includeKnowledge)
+                {
+                    prompt = KnowledgeDistributor.WithKnowledge(prompt,
+                        _distributor.KnowledgeSectionFor(
+                            KnowledgeRole.Planner, distribution, prepared.GoalVersion));
+                }
+                return _executor.RunObservedAsync(
+                    prepared.Agent, prepared.Session, prompt, callKind,
+                    PlannerPrompts.PlannerCompactionMarker, CompactionRole.Planner,
+                    includeScopeTotal: true, token,
+                    // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
+                    onCompactionDetected: _ => distribution.Forget());
+            },
+            run => (AgentResponseText.ExtractFinalText(run.Response), run.Usage),
+            cancellationToken);
     }
 
     /// <summary>

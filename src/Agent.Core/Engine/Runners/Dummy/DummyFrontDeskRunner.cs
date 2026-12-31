@@ -8,7 +8,7 @@ namespace Agent.Core.Engine.Runners.Dummy;
 /// <summary>窓口のダミー実装（決定的キーワード判定）。</summary>
 internal sealed class DummyFrontDeskRunner : IFrontDeskRunner
 {
-    private readonly ConversationSessions _sessions = new();
+    private readonly ConversationSessions _sessions;
     private readonly KnowledgeStore? _knowledge;
     private readonly IAgentCallObserver _observer;
     private readonly KnowledgeDistributor _distributor;
@@ -16,12 +16,14 @@ internal sealed class DummyFrontDeskRunner : IFrontDeskRunner
 
     internal DummyFrontDeskRunner(
         KnowledgeStore? knowledge, IAgentCallObserver observer,
-        KnowledgeDistributor distributor, DummyCallMeasurement measurement)
+        KnowledgeDistributor distributor, DummyCallMeasurement measurement,
+        ConversationSessions sessions)
     {
         _knowledge = knowledge;
         _observer = observer;
         _distributor = distributor;
         _measurement = measurement;
+        _sessions = sessions;
     }
 
     /// <summary>
@@ -78,7 +80,7 @@ internal sealed class DummyFrontDeskRunner : IFrontDeskRunner
         EngineRunState runState, string? loopError,
         ConversationContext conversation,
         CancellationToken cancellationToken) =>
-        _sessions.RunSerializedAsync(conversation.ConversationKey,
+        _sessions.RunTurnAsync(conversation.ConversationKey,
             distribution => ChatAsync(state, userMessage, currentPhase, runState, loopError,
                 conversation, distribution, cancellationToken), cancellationToken);
 

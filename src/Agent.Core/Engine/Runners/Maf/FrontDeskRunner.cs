@@ -6,7 +6,6 @@ using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 using Agent.Core.Settings;
-using Microsoft.Agents.AI;
 
 namespace Agent.Core.Engine.Runners.Maf;
 
@@ -14,8 +13,7 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// 窓口（会話と報告配達文生成）の MAF 実装。セッション履歴の保存・復元と
 /// エージェント生成は所有者である組み立て側（MafAgentRunner）が作った
 /// FrontDeskSessions が担い、ここへ注入される（Issue #53 続き）。
-/// エージェントは会話ごとに組み立て、Runner は履歴の読み込み→実行→保存の
-/// 区間を会話単位で直列化して回し、プロンプト組み立て・応答解釈だけを行う。
+/// Runner はプロンプトの組み立てと実行、応答解釈をセッションに渡す。
 /// </summary>
 internal sealed class FrontDeskRunner : IFrontDeskRunner
 {
@@ -36,44 +34,28 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         _sessions = sessions;
     }
 
-    /// <summary>
-    /// エージェントを組み立て、保存ファイルから履歴を読み込んで1ターン実行し、
-    /// 応答テキストとトークン使用量を返す。実行後は履歴を保存する。
-    /// </summary>
-    private async Task<(string Text, TokenUsage Usage)> RunFrontAsync(
+    private Task<(string Text, TokenUsage Usage)> RunFrontAsync(
         Func<string, string> buildPrompt, ConversationContext conversation,
         CancellationToken cancellationToken,
-        AIAgent? agentOverride = null, AgentCallKind callKind = AgentCallKind.FrontDeskChat,
-        bool ephemeralSession = false)
+        AgentCallKind callKind = AgentCallKind.FrontDeskChat)
     {
-        return await _sessions.RunSerializedAsync(
-            conversation.ConversationKey, async distribution =>
-        {
-            // 配達文生成（Issue #38）は使い捨てセッションで回す。報告文を書く
-            // 往復を通常会話のセッション履歴に残すと、窓口が状況報告モードに
-            // 寄って依頼に応答しなくなるため（Issue #43）。依頼時の会話文脈は
-            // プロンプト内の直近履歴で渡し、配達文自体は状態側の会話履歴へ
-            // 追加されるため、報告済みであることはそちらで担保される
-            var (sessionAgent, session) = ephemeralSession
-                ? (agentOverride!, await agentOverride!.CreateSessionAsync(cancellationToken))
-                : await _sessions.LoadAsync(conversation, distribution, cancellationToken);
-            var prompt = buildPrompt(ephemeralSession ? string.Empty :
-                _distributor.KnowledgeSectionFor(KnowledgeRole.Front, distribution));
-            var agent = agentOverride ?? sessionAgent;
-            var run = await _executor.RunObservedAsync(
-                agent, session, prompt, callKind,
-                FrontDeskPrompts.FrontCompactionMarker,
-                // 使い捨てセッションでは圧縮検出を通知しない（従来どおり）
-                ephemeralSession ? null : CompactionRole.FrontDesk,
-                includeScopeTotal: true, cancellationToken,
-                onCompactionDetected: _ => distribution.Forget());
-            if (!ephemeralSession)
+        var ephemeral = callKind == AgentCallKind.FrontDeskReport;
+        return _sessions.RunTurnAsync(
+            conversation,
+            (agent, session, distribution, token) =>
             {
-                await _sessions.SaveAsync(
-                    conversation.ConversationKey, agent, session, distribution, cancellationToken);
-            }
-            return (AgentResponseText.ExtractFinalText(run.Response), run.Usage);
-        }, cancellationToken, ephemeralSession);
+                var prompt = buildPrompt(ephemeral ? string.Empty :
+                    _distributor.KnowledgeSectionFor(KnowledgeRole.Front, distribution));
+                return _executor.RunObservedAsync(
+                    agent, session, prompt, callKind,
+                    FrontDeskPrompts.FrontCompactionMarker,
+                    // 使い捨てセッションでは圧縮検出を通知しない
+                    ephemeral ? null : CompactionRole.FrontDesk,
+                    includeScopeTotal: true, token,
+                    onCompactionDetected: _ => distribution.Forget());
+            },
+            run => (AgentResponseText.ExtractFinalText(run.Response), run.Usage),
+            cancellationToken, ephemeral);
     }
 
     /// <summary>
@@ -190,11 +172,8 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
             """;
         try
         {
-            var agent = _sessions.CreateAgent(request.Conversation.Channel, includeTools: false);
             var (text, usage) = await RunFrontAsync(
-                _ => prompt, request.Conversation, cancellationToken,
-                agentOverride: agent, callKind: AgentCallKind.FrontDeskReport,
-                ephemeralSession: true);
+                _ => prompt, request.Conversation, cancellationToken, AgentCallKind.FrontDeskReport);
             var reply = new FrontDeskReply(ParseFrontReplyText(text), usage);
             return string.IsNullOrWhiteSpace(reply.Text) ? null : reply;
         }

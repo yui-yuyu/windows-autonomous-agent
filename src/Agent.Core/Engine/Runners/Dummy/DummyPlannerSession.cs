@@ -9,9 +9,13 @@ namespace Agent.Core.Engine.Runners.Dummy;
 /// </summary>
 internal sealed class DummyPlannerSession
 {
-    internal SessionGate Gate { get; } = new();
+    private readonly SessionGate _gate = new();
     internal string FrameworkId { get; }
 
     internal DummyPlannerSession(GoalFramework framework) =>
         FrameworkId = framework.Id;
+
+    internal Task<T> RunTurnAsync<T>(
+        Func<KnowledgeDistributionState, Task<T>> execute, CancellationToken cancellationToken) =>
+        _gate.RunAsync(() => execute(_gate.Distribution), cancellationToken);
 }

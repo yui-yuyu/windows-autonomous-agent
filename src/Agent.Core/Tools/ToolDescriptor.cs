@@ -8,8 +8,8 @@ internal sealed class ToolAttribute(string id, string description, params Knowle
     public string Id { get; } = id;
     public string Description { get; } = description;
     public KnowledgeRole[] AllowedRoles { get; } = allowedRoles;
-    // 現行の静的ツールは許可された役割すべてに常設する。
-    public KnowledgeRole[] DefaultRoles { get; set; } = allowedRoles;
+    // 省略時は常設せず、明示的に選択された場合のみ公開する。
+    public KnowledgeRole[] DefaultRoles { get; set; } = [];
 }
 
 [AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]

@@ -6,7 +6,8 @@ namespace Agent.Core.Tools;
 
 [Tool("derive_goal",
     "親枠組みから派生した新しい枠組みを登録する（目的は別・素材は共通）。親の直近報告要約が文脈へ入り、親の作業フォルダを読み取り専用で参照できる。目的を省略すると親の目的を引き継ぐ。",
-    KnowledgeRole.Front)]
+    KnowledgeRole.Front,
+    DefaultRoles = [KnowledgeRole.Front])]
 internal sealed class DeriveGoalTool(IFrontDeskActions actions, Action<string>? onToolCalled)
 {
     [Description("親枠組みから派生した新しい枠組みを登録する。目的は別だが素材（対象ファイル・調査結果）が共通する依頼で使う。親の直近報告要約と成果物の所在が文脈へ入り、親の作業フォルダを読み取り専用で参照できるため、同じ抽出・調査を繰り返さずに済む。目的を省略すると親の目的を引き継ぐ。")]

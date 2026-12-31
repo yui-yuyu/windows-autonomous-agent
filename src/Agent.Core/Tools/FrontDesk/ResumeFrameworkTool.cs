@@ -6,7 +6,8 @@ namespace Agent.Core.Tools;
 
 [Tool("resume_framework",
     "一時停止を解除して再開する。エラー停止からの復帰もこれで行う。",
-    KnowledgeRole.Front)]
+    KnowledgeRole.Front,
+    DefaultRoles = [KnowledgeRole.Front])]
 internal sealed class ResumeFrameworkTool(
     IFrontDeskActions actions, Action<string>? onToolCalled)
 {

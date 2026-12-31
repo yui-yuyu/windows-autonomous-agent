@@ -6,7 +6,8 @@ namespace Agent.Core.Tools;
 
 [Tool("list_schedules",
     "定時実行スケジュール一覧と実行キュー（次回発火時刻・実行待ち）を見る（読み取り専用）。",
-    KnowledgeRole.Front)]
+    KnowledgeRole.Front,
+    DefaultRoles = [KnowledgeRole.Front])]
 internal sealed class ListSchedulesTool(
     IFrontDeskActions actions, Action<string>? onToolCalled)
 {

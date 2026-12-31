@@ -6,7 +6,8 @@ namespace Agent.Core.Tools;
 
 [Tool("update_goal_purpose",
     "既存の枠組みの目的を部分更新する（聞き取れた項目だけ。空で渡した項目は既存の記録が保持される）。対象を省略するとアクティブな枠組み。",
-    KnowledgeRole.Front)]
+    KnowledgeRole.Front,
+    DefaultRoles = [KnowledgeRole.Front])]
 internal sealed class UpdateGoalPurposeTool(
     IFrontDeskActions actions, Action<string>? onToolCalled)
 {

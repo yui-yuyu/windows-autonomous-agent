@@ -6,7 +6,8 @@ namespace Agent.Core.Tools;
 
 [Tool("pause_framework",
     "一時停止する。現在のサイクルが終わったところで止まり、再起動後も維持される。",
-    KnowledgeRole.Front)]
+    KnowledgeRole.Front,
+    DefaultRoles = [KnowledgeRole.Front])]
 internal sealed class PauseFrameworkTool(
     IFrontDeskActions actions, Action<string>? onToolCalled)
 {

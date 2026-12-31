@@ -13,6 +13,7 @@ internal static class ToolSetFactory
             return tools;
         }
 
+        // 役割ごとの既定ツールに、明示的に選択されたツールを追加する。役割とチャネルの制限は両方に適用する。
         void Add(IEnumerable<ToolDescriptor> descriptors, bool selected = false)
         {
             foreach (var tool in descriptors)

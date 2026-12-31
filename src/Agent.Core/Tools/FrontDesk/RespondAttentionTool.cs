@@ -6,7 +6,8 @@ namespace Agent.Core.Tools;
 
 [Tool("respond_attention",
     "確認待ちへの応答を適用する。action は approve（承認）／redirect（方向修正、note に修正内容）／retry（やり直し）／update_goal（ゴール更新、変更提案がある場合のみ）。上司役の発話が明確に解釈できるときだけ呼ぶこと。",
-    KnowledgeRole.Front)]
+    KnowledgeRole.Front,
+    DefaultRoles = [KnowledgeRole.Front])]
 internal sealed class RespondAttentionTool(
     IFrontDeskActions actions, Action<string>? onToolCalled)
 {

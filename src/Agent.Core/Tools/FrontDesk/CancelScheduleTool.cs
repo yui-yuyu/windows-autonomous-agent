@@ -6,7 +6,8 @@ namespace Agent.Core.Tools;
 
 [Tool("cancel_schedule",
     "定時実行を取り消す。以後の発火と実行待ち分が止まる（実行中の回はそのまま続く）。",
-    KnowledgeRole.Front)]
+    KnowledgeRole.Front,
+    DefaultRoles = [KnowledgeRole.Front])]
 internal sealed class CancelScheduleTool(
     IFrontDeskActions actions, Action<string>? onToolCalled)
 {

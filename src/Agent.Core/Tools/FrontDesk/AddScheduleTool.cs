@@ -6,7 +6,8 @@ namespace Agent.Core.Tools;
 
 [Tool("add_schedule",
     "定時実行を登録する（「月曜9時に◯◯して」等）。スケジュール1つに枠組み1つが作られ発火時刻までは開始しない。発火したら実行キューへ入り、作業中・一時停止中・確認待ち中は順番待ちする（並列実行はしない）。実行回ごとにロードマップを作り直し、今回分が達成したら次回待ちに戻る。登録前に add_goal と同じ作法で目的を深掘りし、曜日・時刻・繰り返し（weekly／once）と合わせて渡すこと。日付まで決まった一回限りは onceAt に日時を入れる。",
-    KnowledgeRole.Front)]
+    KnowledgeRole.Front,
+    DefaultRoles = [KnowledgeRole.Front])]
 internal sealed class AddScheduleTool(IFrontDeskActions actions, Action<string>? onToolCalled)
 {
     [Description("定時実行スケジュールを登録する。「月曜9時に◯◯して」のような依頼で使う。スケジュール1つに枠組み1つが作られ、発火時刻までは開始しない。発火したら実行キューへ入り、作業中なら順番待ちして実行される（並列実行はしない）。実行回ごとにロードマップを作り直し、今回分が達成したら次回待ちに戻る。呼ぶ前に add_goal と同じ作法で目的を深掘りし、聞き取った内容を引数に構造化して渡すこと。")]

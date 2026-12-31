@@ -6,7 +6,8 @@ namespace Agent.Core.Tools;
 
 [Tool("cancel_current_activity",
     "実行中のサイクル／短期ゴールを中止する。中止理由を引数に渡すこと。",
-    KnowledgeRole.Front)]
+    KnowledgeRole.Front,
+    DefaultRoles = [KnowledgeRole.Front])]
 internal sealed class CancelCurrentActivityTool(
     IFrontDeskActions actions, Action<string>? onToolCalled)
 {

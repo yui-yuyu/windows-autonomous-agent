@@ -6,7 +6,8 @@ namespace Agent.Core.Tools;
 
 [Tool("inject_directive",
     "上司役の作業の進め方に関する指示を要約して差し込む。アクティブな枠組みへ記録され、プランナーが後の提案で参照する。",
-    KnowledgeRole.Front)]
+    KnowledgeRole.Front,
+    DefaultRoles = [KnowledgeRole.Front])]
 internal sealed class InjectDirectiveTool(
     IFrontDeskActions actions, Action<string>? onToolCalled)
 {

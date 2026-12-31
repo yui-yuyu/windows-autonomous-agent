@@ -6,7 +6,8 @@ namespace Agent.Core.Tools;
 
 [Tool("reopen_goal",
     "既存の枠組みを再開・版上げする（同じ対象の続き・追加調査）。長期ゴールが v+1 になり、目的・文脈・成果物・作業フォルダを引き継いでロードマップだけ作り直す。達成済み・アーカイブ済みでも再開できる。タイトルや説明は追加依頼に合わせて更新してよい。",
-    KnowledgeRole.Front)]
+    KnowledgeRole.Front,
+    DefaultRoles = [KnowledgeRole.Front])]
 internal sealed class ReopenGoalTool(IFrontDeskActions actions, Action<string>? onToolCalled)
 {
     [Description("既存の枠組みを再開・版上げする。同じ対象の続き・追加調査の依頼では、新しい枠組みを作らずこちらを使う。長期ゴールが v+1 になり、目的・これまでの文脈・成果物・作業フォルダを引き継いでロードマップだけ作り直す。達成済み・アーカイブ済みの枠組みでも再開できる。")]

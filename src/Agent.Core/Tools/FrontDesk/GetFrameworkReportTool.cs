@@ -6,7 +6,8 @@ namespace Agent.Core.Tools;
 
 [Tool("get_framework_report",
     "枠組みの実施内容（直近報告: プランナーの申し送り全文・成果物の所在・次にやること・枠組みメモ直近分）を読む（読み取り専用）。作業結果や成果物について聞かれたら推測せずこれで確認すること。申し送りが依頼者向け報告の本文で、get_status 側は短縮表示のため、詳しく答える場合はこちらで全文を読む。",
-    KnowledgeRole.Front)]
+    KnowledgeRole.Front,
+    DefaultRoles = [KnowledgeRole.Front])]
 internal sealed class GetFrameworkReportTool(
     IFrontDeskActions actions, Action<string>? onToolCalled)
 {

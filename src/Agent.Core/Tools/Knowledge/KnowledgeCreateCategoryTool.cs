@@ -5,7 +5,8 @@ namespace Agent.Core.Tools;
 
 [Tool("knowledge_create_category",
     "共有ナレッジに新しい分類を作る（肥大した分類の分割用）。",
-    KnowledgeRole.Curator)]
+    KnowledgeRole.Curator,
+    DefaultRoles = [KnowledgeRole.Curator])]
 internal sealed class KnowledgeCreateCategoryTool(KnowledgeStore store, KnowledgeRole writer)
 {
     [Description("共有ナレッジに新しい分類を作る（整理役の分割や、新しいジャンルの追加用）。Id は英小文字・数字・-・_ で指定する。roles は配布先をカンマ区切りで指定する（planner, worker, verifier, front）。検証者へ渡してよいのは環境の事実だけ。")]

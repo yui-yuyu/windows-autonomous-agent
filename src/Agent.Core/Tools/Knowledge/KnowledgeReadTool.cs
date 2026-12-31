@@ -5,7 +5,8 @@ namespace Agent.Core.Tools;
 
 [Tool("knowledge_read",
     "共有ナレッジの分類の本文を読む（読み取り専用）。毎ターン渡されるのは目次だけなので、内容が必要なときは分類名を指定して読むこと。",
-    KnowledgeRole.Front, KnowledgeRole.Curator)]
+    KnowledgeRole.Front, KnowledgeRole.Curator,
+    DefaultRoles = [KnowledgeRole.Front, KnowledgeRole.Curator])]
 [ToolDescription(KnowledgeRole.Curator, "共有ナレッジの分類の本文を読む。")]
 internal sealed class KnowledgeReadTool(KnowledgeStore store, Action<string>? onToolCalled)
 {

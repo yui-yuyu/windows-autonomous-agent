@@ -6,7 +6,8 @@ namespace Agent.Core.Tools;
 
 [Tool("framework_note_append",
     "枠組みメモへ記録を1件追記する（作業ログ・中間メモの置き場所。成果物はファイルへ）。",
-    KnowledgeRole.Worker, KnowledgeRole.Planner)]
+    KnowledgeRole.Worker, KnowledgeRole.Planner,
+    DefaultRoles = [KnowledgeRole.Worker, KnowledgeRole.Planner])]
 internal sealed class FrameworkNoteAppendTool(
     GoalFramework framework, string author, StepRecorder? recorder = null)
 {

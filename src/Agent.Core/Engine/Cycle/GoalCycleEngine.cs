@@ -881,6 +881,7 @@ public sealed class GoalCycleEngine
                 ExpectedArtifact = chosen.ExpectedArtifact,
                 BudgetSteps = chosen.BudgetSteps,
                 SkillName = chosen.SkillName,
+                ToolIds = chosen.ToolIds?.ToList(),
                 RoadmapStepId = ResolveStepLink(chosen.RoadmapStepId),
                 Status = ShortTermGoalStatus.Running,
                 StartedAt = DateTimeOffset.Now,
@@ -1024,6 +1025,7 @@ public sealed class GoalCycleEngine
                     break;
                 case CriteriaFeasibilityDecision.ChangedSkill:
                     goal.SkillName = judgment.NewSkillName;
+                    goal.ToolIds = judgment.ToolIds?.ToList();
                     feasibilityDirective =
                         "ゴールの実現可能性の申告を受け、プランナーがスキル（使えるツール）を" +
                         $"変更しました。変更後のスキル: {goal.SkillName ?? "（指定なし。ファイル基本ツールのみ）"}。" +

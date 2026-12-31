@@ -31,6 +31,8 @@ internal static class PlannerPrompts
     期待しない。共有ナレッジのツール制約も前提にする。
     合うスキルが一覧にあれば必ず skillName を指定する（例: 文書の抽出・要約は
     doc-summary。指定しないとスキル専用CLIツールが使えない）。
+    toolIds にはそのスキルで追加可能かつ使用可能なツールから必要なIDだけを選び、
+    追加不要またはスキルなしなら必ず [] を指定する。
     粒度: 1件でステップ完了かそれに近い塊まで進める大きさにする。ワーカーの
     文脈はゴールをまたいで維持されるため、現状把握から始める必要はない。
     状況確認・棚卸し・検証・メモ作成だけのゴールを単独で立てず、本作業の一部に
@@ -59,12 +61,14 @@ internal static class PlannerPrompts
 
     /// <summary>実現可能性判断の規則（継続プランナーと単発で共有）。</summary>
     internal const string FeasibilityRules = """
-    形式: {"decision":"revise_goal|change_skill|reject","reason":"判断の理由","revisedExpectedArtifact":null,"revisedRationale":null,"newSkillName":null}
+    形式: {"decision":"revise_goal|change_skill|reject","reason":"判断の理由","revisedExpectedArtifact":null,"revisedRationale":null,"newSkillName":null,"toolIds":[]}
     - revise_goal: 本当に道具で実現できない場合。revisedExpectedArtifact に
     修正後の期待する成果物（狙いも直すなら revisedRationale）。目的と
     ステップの完了条件は緩めず、道具で実現できる形に直す
     - change_skill: 別のスキルに替えれば実現できる場合。newSkillName に
-    変更後のスキル名（スキル無しへの変更は null）
+    変更後のスキル名（スキル無しへの変更は null）。toolIds には変更後のスキルで
+    追加可能かつ使用可能なツールから必要なIDだけを再選定する。
+    追加不要、スキルなし、change_skill 以外では toolIds は []
     - reject: 工夫で実現できる／根拠が弱い場合。reason に実現の工夫を
     具体的に書く（ワーカーへそのまま伝わる）
     申告を鵜呑みにせず、「ワーカーに渡る道具」と共有ナレッジのツール制約を
@@ -123,7 +127,7 @@ internal static class PlannerPrompts
     """ + RoadmapRules + """
 
     【依頼種別: 短期ゴール提案】
-    形式: {"proposals":[{"title":"...","rationale":"...","expectedArtifact":"...","budgetSteps":10,"skillName":null,"roadmapStepId":null}],"roadmapRevision":null,"longTermGoalChangeProposal":null,"proposedGoalTitle":null,"proposedGoalDescription":null}
+    形式: {"proposals":[{"title":"...","rationale":"...","expectedArtifact":"...","budgetSteps":10,"skillName":null,"toolIds":[],"roadmapStepId":null}],"roadmapRevision":null,"longTermGoalChangeProposal":null,"proposedGoalTitle":null,"proposedGoalDescription":null}
     """ + ProposalRules + """
     roadmapRevision（必要な場合のみ。不要なら null）:
     {"reason":"改訂の理由","revisions":[{"kind":"RefineCriteria","stepId":"対象ステップのid","completionCriteria":["新しい完了条件"]},{"kind":"SplitStep","stepId":"対象ステップのid","newSteps":[{"title":"...","completionCriteria":["..."]}]},{"kind":"AddStep","stepId":null,"newSteps":[{"title":"...","completionCriteria":["..."]}]},{"kind":"ReorderSteps","stepOrder":["ステップidの並び（全ステップ分）"]}]}
@@ -166,7 +170,7 @@ internal static class PlannerPrompts
     短期ゴールを提案します。
     """ + SharedPrompts.JsonOnly + """
 
-    形式: [{"title":"...","rationale":"...","expectedArtifact":"...","budgetSteps":10,"skillName":null,"roadmapStepId":null}]
+    形式: [{"title":"...","rationale":"...","expectedArtifact":"...","budgetSteps":10,"skillName":null,"toolIds":[],"roadmapStepId":null}]
     """ + ProposalRules + "\n" + SharedPrompts.DeliveryPremise;
 
     internal const string RoadmapInstructions =

@@ -171,7 +171,8 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
                     ExpectedArtifact: _framework.Purpose.ArtifactFileNeeded
                         ? "現状メモ（Markdown）" : "現状の要点（報告に含める）",
                     BudgetSteps: 10,
-                    RoadmapStepId: StepIdAt(0)),
+                    RoadmapStepId: StepIdAt(0),
+                    ToolIds: []),
                 new ShortTermGoalProposal(
                     Title: "対象フォルダの文書抽出と要約レポート作成",
                     Rationale: "最初のスキル doc-summary の実地確認",
@@ -179,7 +180,8 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
                         ? "要約レポート（Markdown）" : "要約結果（報告に含める）",
                     BudgetSteps: 20,
                     SkillName: "doc-summary",
-                    RoadmapStepId: StepIdAt(1)),
+                    RoadmapStepId: StepIdAt(1),
+                    ToolIds: []),
             };
             // ダミーは API を呼ばないためトークン消費は 0
             // 決定的ルール: 3の倍数のサイクルでは長期ゴール変更提案を出し、確認型報告（確認待ち）を再現する。

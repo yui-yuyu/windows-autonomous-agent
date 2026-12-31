@@ -1,4 +1,5 @@
 using Agent.Core.Engine.Runners.Maf.Sessions;
+using Agent.Core.Engine.Runners.Prompts;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
@@ -11,9 +12,9 @@ namespace Agent.Core.Engine.Runners.Maf;
 /// 継続セッションの管理（保存・復元・作り直し・破棄）は所有者である
 /// 組み立て側（レジストリ）が作った WorkerSession が担い、ここへ注入
 /// される。文面（エージェント指示文と kind で切り替わるターンプロンプト）
-/// の組み立ては WorkerAgentFactory が担う。Runner は実行のたびに
-/// セッションのリースを借りて「用意して」と頼み、材料を工場へ渡して
-/// ターンプロンプトを受け取り、実行・結果解釈だけを行う。
+/// は Prompts/WorkerPrompts が持つ。Runner は実行のたびに
+/// セッションのリースを借りて「用意して」と頼み、材料を WorkerPrompts へ
+/// 渡してターンプロンプトを受け取り、実行・結果解釈だけを行う。
 /// 共有基盤（クライアント、計測、ナレッジ配布）は MafAgentRuntime を
 /// 全インスタンスで共有する。
 /// </summary>
@@ -22,18 +23,16 @@ internal sealed class WorkerRunner : IWorkerRunner
     private readonly MafAgentRuntime _runtime;
     private readonly GoalFramework _framework;
     private readonly WorkerSession _session;
-    private readonly WorkerAgentFactory _agentFactory;
 
     public string FrameworkId => _framework.Id;
 
     internal WorkerRunner(
         MafAgentRuntime runtime, GoalFramework framework,
-        WorkerSession session, WorkerAgentFactory agentFactory)
+        WorkerSession session)
     {
         _runtime = runtime;
         _framework = framework;
         _session = session;
-        _agentFactory = agentFactory;
     }
 
     /// <summary>
@@ -84,15 +83,27 @@ internal sealed class WorkerRunner : IWorkerRunner
         recorder.BeginNewAttempt();
         var knowledgeSection = _runtime.KnowledgeSectionFor(
             KnowledgeRole.Worker, _session.KnowledgeKey);
-        var prompt = _agentFactory.BuildTurnPrompt(
-            kind, goal, lease.ToolNotes, knowledgeSection, feasibilityDirective);
+        var purposeSection = MafPromptSections.PurposeSection(
+            _runtime.Settings, _framework);
+        var workFoldersLine = _runtime.Settings.ResolvedWorkFolders.PromptLine();
+        var prompt = kind switch
+        {
+            WorkerSessionKind.New => WorkerPrompts.BuildFullTurnPrompt(
+                _framework, goal, lease.ToolNotes, purposeSection,
+                workFoldersLine, knowledgeSection, feasibilityDirective),
+            WorkerSessionKind.SameGoal => WorkerPrompts.BuildContinuationTurnPrompt(
+                goal, knowledgeSection, feasibilityDirective),
+            _ => WorkerPrompts.BuildNextGoalTurnPrompt(
+                _framework, goal, lease.ToolNotes, purposeSection,
+                workFoldersLine, knowledgeSection, feasibilityDirective),
+        };
         ObservedAgentRun run;
         try
         {
             run = await _runtime.Executor.RunObservedAsync(
                 lease.Agent, lease.Session, prompt,
                 kind.ToAgentCallKind(),
-                WorkerAgentFactory.CompactionMarker, CompactionRole.Worker,
+                WorkerPrompts.CompactionMarker, CompactionRole.Worker,
                 includeScopeTotal: true, cancellationToken,
                 // 要約圧縮でナレッジ本文が失われうるため、次回は全文を配り直す
                 onCompactionDetected: _ => _session.ForgetKnowledgeDistribution());

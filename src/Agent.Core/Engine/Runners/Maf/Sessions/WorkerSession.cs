@@ -86,7 +86,13 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
         {
             try
             {
-                var prepared = await LoadAsync(goal, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                var selection = _agentFactory.ResolveTools(goal);
+                if (selection.Infeasibility is { } declaration)
+                {
+                    return declaration;
+                }
+                var prepared = await LoadAsync(goal, selection, cancellationToken);
                 prepared.Recorder.BeginNewAttempt();
                 var run = await execute(prepared, Distribution, cancellationToken);
                 var projected = projectResult(prepared, run);
@@ -140,12 +146,12 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
     /// （目的・指示が変わっているため。従来の版上げ時の扱いと同じ）。
     /// </summary>
     private async Task<PreparedSession> LoadAsync(
-        ShortTermGoal goal, CancellationToken cancellationToken)
+        ShortTermGoal goal, WorkerToolSelection selection, CancellationToken cancellationToken)
     {
         var recorder = new StepRecorder();
         // 記録のたびにライブ更新イベントへ中継する（画面がサイクル完了を待たずに追えるように）
         recorder.StepRecorded = _observer.OnStepRecorded;
-        var (agent, toolNotes) = await _agentFactory.CreateAsync(goal, recorder, cancellationToken);
+        var (agent, toolNotes) = await _agentFactory.CreateAsync(selection, recorder, cancellationToken);
         var goalVersion = _framework.Goal.Version;
         var restored = await TryRestoreAsync(agent, goal, cancellationToken);
         if (restored is null)

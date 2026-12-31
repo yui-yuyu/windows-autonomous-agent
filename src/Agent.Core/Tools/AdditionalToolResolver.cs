@@ -52,7 +52,8 @@ internal static class AdditionalToolResolver
             else if (!setup.IsUsable(id))
             {
                 var status = setup.GetStatus(id);
-                rejected[id] = $"ツール '{id}' は検証NG（{status.Status}: {status.Detail}）のため使用できません。このツールが必要な形式はスキップ扱いにしてください。";
+                rejected[id] = $"ツール '{id}' は検証NG（{status.Status}: {status.Detail}）のため使用できません。"
+                    + (requestedIds is null ? "このツールが必要な形式はスキップ扱いにしてください。" : string.Empty);
             }
             else
             {

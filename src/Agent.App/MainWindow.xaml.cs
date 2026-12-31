@@ -78,7 +78,7 @@ public partial class MainWindow : System.Windows.Window
         IAgentRunner runner = _settings.HasModelConfiguration
             ? new MafAgentRunner(
                 _settings, observer, toolSetup: _toolSetup, knowledgeStore: _knowledge)
-            : new DummyAgentRunner(observer, _knowledge);
+            : new DummyAgentRunner(observer, _knowledge, _settings, _toolSetup);
         if (runner is MafAgentRunner)
         {
             // 継続セッションの診断（復元失敗・保存失敗等）を画面にも出す

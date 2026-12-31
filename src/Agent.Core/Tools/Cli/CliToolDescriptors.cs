@@ -10,26 +10,19 @@ internal static class CliToolDescriptors
     public static IReadOnlyList<KnowledgeRole> AllowedRoles { get; } = [KnowledgeRole.Worker];
 
     public static IEnumerable<ToolDescriptor> Create(
-        IReadOnlyCollection<string> allowedToolIds, ToolSetup? toolSetup,
-        ICollection<string> notes, ICollection<string> includedCliToolIds)
+        IReadOnlyList<string> acceptedIds, ToolSetup? toolSetup)
     {
-        var resolution = AdditionalToolResolver.Resolve(null, allowedToolIds, KnowledgeRole.Worker, toolSetup);
-        foreach (var reason in resolution.Rejections.Values)
-        {
-            notes.Add(reason);
-        }
         if (toolSetup is null)
         {
             yield break;
         }
-        foreach (var id in resolution.AcceptedIds)
+        foreach (var id in acceptedIds)
         {
             var def = toolSetup.Registry.GetRequired(id);
             var functionName = $"tool_{SanitizeFunctionName(def.Id)}";
             yield return new ToolDescriptor(functionName, ToolCatalogBuilder.DescribeCliFunction(def), AllowedRoles,
                 [], c => new CliToolFunction(toolSetup.CreateRunner(c.Files!.WorkRoot),
                     def.Id, c.Recorder, functionName).RunAsync);
-            includedCliToolIds.Add(def.Id);
         }
     }
 

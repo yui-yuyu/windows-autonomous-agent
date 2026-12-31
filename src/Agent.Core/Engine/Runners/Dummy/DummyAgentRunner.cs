@@ -2,6 +2,8 @@ using Agent.Core.Engine.Cycle;
 using Agent.Core.Engine.FrontDesk;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
+using Agent.Core.Settings;
+using Agent.Core.Tools;
 
 namespace Agent.Core.Engine.Runners.Dummy;
 
@@ -54,7 +56,8 @@ public sealed class DummyAgentRunner : IAgentRunner
     private readonly DummyCuratorRunner _curator;
 
     public DummyAgentRunner(
-        IAgentCallObserver observer, KnowledgeStore? knowledgeStore = null)
+        IAgentCallObserver observer, KnowledgeStore? knowledgeStore = null,
+        AgentSettings? settings = null, ToolSetup? toolSetup = null)
     {
         ArgumentNullException.ThrowIfNull(observer);
         var safeObserver = new SafeAgentCallObserver(observer);
@@ -72,7 +75,7 @@ public sealed class DummyAgentRunner : IAgentRunner
             },
             framework =>
             {
-                var session = new DummyWorkerSession(framework);
+                var session = new DummyWorkerSession(framework, settings ?? new AgentSettings(), toolSetup);
                 var turnExecutor = new DummyWorkerTurnExecutor(safeObserver, measurement, framework);
                 return (new DummyWorkerRunner(safeObserver, distributor, turnExecutor, framework, session), session);
             });

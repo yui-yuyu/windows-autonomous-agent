@@ -1,4 +1,6 @@
 using Agent.Core.Models;
+using Agent.Core.Settings;
+using Agent.Core.Tools;
 
 namespace Agent.Core.Engine.Runners.Dummy;
 
@@ -19,7 +21,15 @@ internal sealed class DummyWorkerSession : IWorkerSessionLifecycle
 
     internal string FrameworkId => _framework.Id;
 
-    internal DummyWorkerSession(GoalFramework framework) => _framework = framework;
+    private readonly AgentSettings _settings;
+    private readonly ToolSetup? _toolSetup;
+
+    internal DummyWorkerSession(GoalFramework framework, AgentSettings settings, ToolSetup? toolSetup)
+    {
+        _framework = framework;
+        _settings = settings;
+        _toolSetup = toolSetup;
+    }
 
     // 保存済みの継続状態（本物の保存ファイルに相当。実行中は書き換えない）
     private bool _savedHasContext;
@@ -40,6 +50,11 @@ internal sealed class DummyWorkerSession : IWorkerSessionLifecycle
         _gate.RunAsync(async () =>
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var selection = WorkerToolSelection.Resolve(goal, _settings.ResolvedSkillsRoot, _toolSetup);
+            if (selection.Infeasibility is { } declaration)
+            {
+                return declaration;
+            }
             var prepared = LoadContext(goal);
             var result = await execute(prepared, _gate.Distribution, cancellationToken);
             var projected = projectResult(prepared, result);

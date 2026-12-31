@@ -158,7 +158,7 @@ internal sealed class PlannerRunner : IPlannerRunner
                 AgentCallKind.PlannerRoadmap,
                 "【依頼種別: ロードマップ生成】\n" + body,
                 cancellationToken, includeKnowledge: true);
-            dto = MafJson.Parse<RoadmapDto>(text);
+            dto = TryParseRoadmap(text);
             if (dto is null)
             {
                 _observer.OnDiagnosticLog("プランナーのロードマップ生成応答を解釈できなかったため、この回は単発セッションで再試行します。");
@@ -175,7 +175,7 @@ internal sealed class PlannerRunner : IPlannerRunner
                 AgentCallKind.PlannerRoadmapOneShot, PlannerPrompts.RoadmapInstructions,
                 KnowledgeDistributor.WithKnowledge(body, _distributor.KnowledgeSectionFor(KnowledgeRole.Planner)),
                 cancellationToken, _settings.ResolvedReasoningEffortPlanner);
-            dto = MafJson.Parse<RoadmapDto>(text)
+            dto = TryParseRoadmap(text)
                 ?? throw new InvalidOperationException(
                     $"ロードマップの応答をJSONとして解釈できませんでした: {MafJson.Truncate(text)}");
         }
@@ -242,7 +242,7 @@ internal sealed class PlannerRunner : IPlannerRunner
                 AgentCallKind.PlannerRoadmapEvaluation,
                 "【依頼種別: ロードマップ評価】\n" + body,
                 cancellationToken, includeKnowledge: true);
-            dto = MafJson.Parse<RoadmapEvaluationDto>(text);
+            dto = TryParseRoadmapEvaluation(text);
             if (dto is null)
             {
                 _observer.OnDiagnosticLog("プランナーのロードマップ評価応答を解釈できなかったため、この回は単発セッションで再試行します。");
@@ -259,7 +259,7 @@ internal sealed class PlannerRunner : IPlannerRunner
                 AgentCallKind.PlannerRoadmapEvaluationOneShot, PlannerPrompts.RoadmapEvaluationInstructions,
                 KnowledgeDistributor.WithKnowledge(body, _distributor.KnowledgeSectionFor(KnowledgeRole.Planner)),
                 cancellationToken, _settings.ResolvedReasoningEffortPlanner);
-            dto = MafJson.Parse<RoadmapEvaluationDto>(text)
+            dto = TryParseRoadmapEvaluation(text)
                 ?? throw new InvalidOperationException(
                     $"ロードマップ評価の応答をJSONとして解釈できませんでした: {MafJson.Truncate(text)}");
         }
@@ -392,7 +392,8 @@ internal sealed class PlannerRunner : IPlannerRunner
     private static ParsedProposals? TryParseProposals(string text)
     {
         var obj = MafJson.Parse<ProposalsDto>(text);
-        if (obj is not null && obj.Proposals is not null)
+        if (obj?.Proposals is not null && !obj.Proposals.Any(p => p is null)
+            && obj.RoadmapRevision?.Revisions.Any(InvalidRevision) != true)
         {
             var proposals = obj.Proposals.Select(ToProposal).ToList();
             return new ParsedProposals(
@@ -404,11 +405,33 @@ internal sealed class PlannerRunner : IPlannerRunner
                 ToRevisionProposal(obj.RoadmapRevision));
         }
         var arr = MafJson.Parse<List<ProposalDto>>(text);
-        if (arr is not null)
+        if (arr is not null && !arr.Any(p => p is null))
         {
             return new ParsedProposals(arr.Select(ToProposal).ToList());
         }
         return null;
+    }
+
+    private static bool InvalidRevision(RoadmapStepRevisionDto? revision) =>
+        revision is null
+        || revision.CompletionCriteria?.Any(c => c is null) == true
+        || revision.StepOrder?.Any(id => id is null) == true
+        || revision.NewSteps?.Any(InvalidStep) == true;
+
+    private static bool InvalidStep(RoadmapStepDto? step) =>
+        step is null || step.CompletionCriteria.Any(c => c is null);
+
+    private static RoadmapDto? TryParseRoadmap(string text)
+    {
+        var dto = MafJson.Parse<RoadmapDto>(text);
+        return dto is null || dto.Steps.Any(InvalidStep)
+            || dto.GoalCompletionCriteria.Any(c => c is null) ? null : dto;
+    }
+
+    private static RoadmapEvaluationDto? TryParseRoadmapEvaluation(string text)
+    {
+        var dto = MafJson.Parse<RoadmapEvaluationDto>(text);
+        return dto is null || dto.Steps.Any(step => step is null) ? null : dto;
     }
 
     private static ShortTermGoalProposal ToProposal(ProposalDto d) => new(

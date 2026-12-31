@@ -81,8 +81,13 @@ internal sealed class DummyFrontDeskRunner : IFrontDeskRunner
         ConversationContext conversation,
         CancellationToken cancellationToken) =>
         _sessions.RunTurnAsync(conversation.ConversationKey,
-            distribution => ChatAsync(state, userMessage, currentPhase, runState, loopError,
-                conversation, distribution, cancellationToken), cancellationToken);
+            async distribution =>
+            {
+                var result = await ChatAsync(state, userMessage, currentPhase, runState, loopError,
+                    conversation, distribution, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                return result;
+            }, cancellationToken);
 
     private async Task<FrontDeskReply> ChatAsync(
         AgentState state, string userMessage, CyclePhase currentPhase,

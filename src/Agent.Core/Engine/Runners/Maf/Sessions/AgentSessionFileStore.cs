@@ -46,8 +46,19 @@ internal static class AgentSessionFileStore
         {
             Directory.CreateDirectory(dir);
         }
-        await File.WriteAllTextAsync(
-            path,
-            wrapper.ToJsonString(JsonFormatting.ReadableOptions), cancellationToken);
+        // 同じディレクトリで書き終えてから、初回も上書きも一度の移動で確定する。
+        var temporaryPath = Path.Combine(dir ?? string.Empty, Path.GetRandomFileName());
+        try
+        {
+            await File.WriteAllTextAsync(temporaryPath,
+                wrapper.ToJsonString(JsonFormatting.ReadableOptions), cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temporaryPath, path, overwrite: true);
+        }
+        catch
+        {
+            File.Delete(temporaryPath);
+            throw;
+        }
     }
 }

@@ -64,9 +64,10 @@ internal sealed class PlannerSession
         {
             var prepared = await LoadAsync(cancellationToken);
             var run = await execute(prepared, Distribution, cancellationToken);
+            var projected = projectResult(run);
             cancellationToken.ThrowIfCancellationRequested();
             await SaveAsync(prepared, cancellationToken);
-            return projectResult(run);
+            return projected;
         }, cancellationToken);
 
     /// <summary>

@@ -41,7 +41,7 @@ internal static class WorkerSessionKindExtensions
 /// 保存ファイルから読み込み、実行後に保存する。メモリ上にエージェントや
 /// セッションを保持し続けないため、実行中の中止・エラー時は保存しないことで
 /// 最後に保存できた状態が残る（無効化という操作は無い）。
-/// <see cref="RunTurnAsync"/> が読み込みから結果の組み立てまでを枠組み単位で直列化する。
+/// <see cref="RunTurnAsync"/> が読み込みから保存までを枠組み単位で直列化する。
 ///
 /// セッションはこの枠組み＋長期ゴールの版に紐づけ、短期ゴールをまたいで
 /// 文脈を維持する（同じゴールの再試行も、次のゴールも同じ履歴で続ける。
@@ -73,8 +73,8 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
     private KnowledgeDistributionState Distribution => _gate.Distribution;
 
     /// <summary>
-    /// 履歴を読み込んで試行を開始し、実行が戻ったら保存を試みてから結果を組み立てる。
-    /// 配布状態は結果の組み立てまで正常に終わったときに SessionGate が確定する。
+    /// 実行後に結果を組み立て、応答の解釈失敗を表す結果でも履歴は保存する。
+    /// 結果の組み立て自体が例外で終わったときは保存しない。
     /// 破棄も同じロックで待つため、実行中を横から消せない。
     /// </summary>
     internal Task<ExecutionResult> RunTurnAsync(
@@ -89,9 +89,10 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
                 var prepared = await LoadAsync(goal, cancellationToken);
                 prepared.Recorder.BeginNewAttempt();
                 var run = await execute(prepared, Distribution, cancellationToken);
+                var projected = projectResult(prepared, run);
                 cancellationToken.ThrowIfCancellationRequested();
                 await SaveAsync(prepared, goal, cancellationToken);
-                return projectResult(prepared, run);
+                return projected;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

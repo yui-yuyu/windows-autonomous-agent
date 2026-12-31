@@ -98,12 +98,14 @@ internal sealed class WorkerRunner : IWorkerRunner
     private static ParsedExecutionResponse? TryParseExecutionResponse(string text)
     {
         var dto = MafJson.Parse<ExecutionDto>(text);
-        if (dto is null)
+        if (dto is null || string.IsNullOrWhiteSpace(dto.Summary)
+            || dto.Evidence.Any(item => item is null)
+            || dto.InfeasibleGoal?.Any(InvalidDeclaration) == true
+            || dto.InfeasibleCriteria?.Any(InvalidDeclaration) == true)
         {
             return null;
         }
         var declarations = (dto.InfeasibleGoal ?? dto.InfeasibleCriteria)?
-            .Where(d => !string.IsNullOrWhiteSpace(d.Target ?? d.Criterion))
             .Select(d => new CriteriaInfeasibilityDeclaration
             {
                 Criterion = (d.Target ?? d.Criterion)!.Trim(),
@@ -115,11 +117,15 @@ internal sealed class WorkerRunner : IWorkerRunner
             declarations is { Count: > 0 } ? declarations : null);
     }
 
+    private static bool InvalidDeclaration(InfeasibleGoalDto? declaration) =>
+        declaration is null || string.IsNullOrWhiteSpace(declaration.Target ?? declaration.Criterion)
+        || string.IsNullOrWhiteSpace(declaration.Reason);
+
     private sealed class ExecutionDto
     {
-        public bool Succeeded { get; set; }
-        public string Summary { get; set; } = string.Empty;
-        public List<string> Evidence { get; set; } = new();
+        public required bool Succeeded { get; set; }
+        public required string Summary { get; set; }
+        public required List<string> Evidence { get; set; }
         /// <summary>ゴールの実現可能性の申告（Issue #27、#30 で再定義）。申告が無い通常の実行では null／空。</summary>
         public List<InfeasibleGoalDto>? InfeasibleGoal { get; set; }
         /// <summary>旧形式の申告フィールド（互換のため受ける）。</summary>

@@ -17,5 +17,10 @@ internal sealed class DummyPlannerSession
 
     internal Task<T> RunTurnAsync<T>(
         Func<KnowledgeDistributionState, Task<T>> execute, CancellationToken cancellationToken) =>
-        _gate.RunAsync(() => execute(_gate.Distribution), cancellationToken);
+        _gate.RunAsync(async () =>
+        {
+            var result = await execute(_gate.Distribution);
+            cancellationToken.ThrowIfCancellationRequested();
+            return result;
+        }, cancellationToken);
 }

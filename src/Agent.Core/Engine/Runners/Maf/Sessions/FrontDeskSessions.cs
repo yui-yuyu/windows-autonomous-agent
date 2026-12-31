@@ -85,12 +85,13 @@ internal sealed class FrontDeskSessions
                 ? await agent.CreateSessionAsync(cancellationToken)
                 : await LoadAsync(agent, conversation.ConversationKey, distribution, cancellationToken);
             var run = await execute(agent, session, distribution, cancellationToken);
+            var projected = projectResult(run);
             if (!ephemeral)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 await SaveAsync(conversation.ConversationKey, agent, session, distribution, cancellationToken);
             }
-            return projectResult(run);
+            return projected;
         }, cancellationToken, ephemeral);
 
     /// <summary>

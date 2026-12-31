@@ -7,7 +7,7 @@ namespace Agent.Core.Engine.Runners.Dummy;
 /// ワーカーのダミー実装（決定的な再現ルールは DummyAgentRunner 参照）。
 /// 本物と同じく枠組みごとのインスタンスで、生成時に GoalFramework 実体が固定される。
 /// 文脈の継続状態は所有者である組み立て側（レジストリ）が作った
-/// DummyWorkerSession が管理し、ここから１ターンの実行と保存後の通知を渡す。
+/// DummyWorkerSession が管理し、ここから１ターンの実行と保存前の通知を渡す。
 /// </summary>
 internal sealed class DummyWorkerRunner : IWorkerRunner
 {

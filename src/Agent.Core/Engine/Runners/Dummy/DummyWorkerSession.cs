@@ -29,7 +29,7 @@ internal sealed class DummyWorkerSession : IWorkerSessionLifecycle
     internal sealed record PreparedSession(AgentCallKind Kind, string ContextLabel);
 
     /// <summary>
-    /// 継続状態の読み込みから保存後の結果の組み立てまでを枠組み単位で直列化する。
+    /// 継続状態の読み込みから保存までを枠組み単位で直列化する。
     /// ダミーのステップは実行ごとに作るため、記録器の初期化は要らない。
     /// </summary>
     internal Task<ExecutionResult> RunTurnAsync(
@@ -42,9 +42,10 @@ internal sealed class DummyWorkerSession : IWorkerSessionLifecycle
             cancellationToken.ThrowIfCancellationRequested();
             var prepared = LoadContext(goal);
             var result = await execute(prepared, _gate.Distribution, cancellationToken);
+            var projected = projectResult(prepared, result);
             cancellationToken.ThrowIfCancellationRequested();
             SaveContext(goal);
-            return projectResult(prepared, result);
+            return projected;
         }, cancellationToken);
 
     /// <summary>

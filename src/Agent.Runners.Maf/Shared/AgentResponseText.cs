@@ -1,7 +1,7 @@
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 
-namespace Agent.Runners.Maf.Transport;
+namespace Agent.Runners.Maf.Shared;
 
 /// <summary>
 /// エージェント応答から相手へ出す最終文を取り出す（Issue #49）。

@@ -1,6 +1,5 @@
 using System.ClientModel;
 using System.ClientModel.Primitives;
-using Agent.Core.Engine.Transport;
 using Agent.Core.Settings;
 using Agent.Runners.Maf.Transport;
 using Azure.AI.OpenAI;

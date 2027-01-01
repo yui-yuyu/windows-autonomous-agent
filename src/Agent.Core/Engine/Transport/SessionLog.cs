@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using Agent.Core.Engine.Serialization;
 using Agent.Core.Models;
 
 namespace Agent.Core.Engine.Transport;

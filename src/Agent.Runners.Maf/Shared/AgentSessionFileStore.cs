@@ -1,6 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Agent.Core.Engine.Transport;
+using Agent.Core.Engine.Serialization;
 
 namespace Agent.Runners.Maf.Shared;
 

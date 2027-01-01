@@ -2,6 +2,7 @@ using System.ClientModel.Primitives;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using Agent.Core.Engine.Serialization;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Models;
 

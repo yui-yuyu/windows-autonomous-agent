@@ -7,7 +7,6 @@ using Agent.Core.Knowledge;
 using Agent.Core.Models;
 using Agent.Core.Settings;
 using Agent.Runners.Maf.Shared;
-using Agent.Runners.Maf.Transport;
 using Microsoft.Agents.AI;
 
 namespace Agent.Runners.Maf.FrontDesk;

@@ -16,7 +16,7 @@ internal static class WorkerTurnPipelineFactory
     {
         ITurnMiddleware<WorkerTurnContext, ExecutionResult>[] middlewares =
         [
-            new TimingMiddleware(),
+            new TimingMiddleware<WorkerTurnContext, ExecutionResult>(AgentCallKind.WorkerExecuteNew),
             new WorkerSessionMiddleware(session, agentFactory, observer),
             new KnowledgeMiddleware(distributor),
         ];

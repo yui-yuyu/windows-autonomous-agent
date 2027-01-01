@@ -82,7 +82,7 @@ public static class MafRunnerFactory
         var curator = new CuratorRunner(settings, knowledge, distributor, oneShot);
         return new RunnerSet(
             frameworkRunners, verifier, curator,
-            actions => new FrontDeskRunner(
+            actions => FrontDeskTurnPipelineFactory.Create(
                 settings, safeObserver, executor, distributor,
                 new FrontDeskSessions(settings, knowledge, safeObserver, agents, actions)));
     }

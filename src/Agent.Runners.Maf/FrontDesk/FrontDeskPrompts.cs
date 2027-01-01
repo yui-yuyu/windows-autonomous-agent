@@ -1,4 +1,10 @@
+using Agent.Core.Engine.Cycle;
+using Agent.Core.Engine.FrontDesk;
+using Agent.Core.Engine.Runners.FrontDesk;
+using Agent.Core.Engine.Transport;
+using Agent.Core.Models;
 using Agent.Core.Settings;
+
 using Agent.Runners.Maf.Prompts;
 
 /// <summary>窓口の指示文（人格＋役割ルールの合成。Issue #51）。</summary>
@@ -130,4 +136,58 @@ internal static class FrontDeskPrompts
     """;
 
     internal const string FrontCompactionMarker = "窓口エージェントと上司役の会話履歴を";
+
+    internal static string BuildChat(
+        AgentState state, string userMessage, EngineRunState runState, string? loopError,
+        string knowledgeSection)
+    {
+        var note = FrontStatusSnapshot.BuildOneLineNote(state, runState, loopError);
+        TimingScope.AddPart("状態1行メモ", note.Length);
+        // 発話そのものをプロンプトの主題とし、参考情報は末尾の1行と目次だけ
+        return string.IsNullOrWhiteSpace(knowledgeSection)
+            ? $"{userMessage}\n\n{note}"
+            : $"{userMessage}\n\n{note}\n{knowledgeSection}";
+    }
+
+    internal static string BuildReport(FrontReportRequest request)
+    {
+        var kindNote = request.Kind switch
+        {
+            ReportDeliveryKind.Completed =>
+                "依頼されていた作業が完了しました。結果を伝えてください。",
+            ReportDeliveryKind.AttentionRequired =>
+                "確認をお願いしたい事項があります。何を確認してほしいかと、" +
+                "応答の選択肢（承認／方向修正／やり直し／ゴール更新）を" +
+                "自然に伝えてください。",
+            _ =>
+                "エラーで停止しました。理由と、再開を指示すれば再起動することを" +
+                "伝えてください。",
+        };
+        var historySection = request.RecentHistoryLines.Count == 0
+            ? "（直近の会話なし）"
+            : string.Join("\n", request.RecentHistoryLines);
+        return $"""
+            【報告配達】
+            あなたが受け付けた依頼の作業について、相手へ報告する文面を書いてください。
+            {kindNote}
+            これは新しい発話への返答ではなく、会話の続きとしてこちらから伝える
+            報告です。事務的な報告書の体裁（枠組み名・サイクル番号・状態ラベルの
+            羅列）にせず、依頼を受けたときの会話の流れに合う自然な文面に
+            してください。内部の手続きや仕組みの言葉（枠組み、版上げ、登録、
+            切り替え、v番号、ツール名など）は材料にあっても、相手が仕組みを
+            聞いていない限り出さず、できたこと・確認してほしいこと・止まった
+            理由など、相手にとっての結果に言い換えてください。同じ内容を
+            繰り返さないでください。材料に無いことは推測で足さないでください。
+            成果物のファイルパスは、材料に実際に作られたファイルとして
+            ある場合だけそのまま含めてください。ファイルを作っていないのに
+            記録先を案内しないでください。
+            ツールは呼ばず、報告文だけを返してください。
+
+            【直近の会話】
+            {historySection}
+
+            【報告の材料】
+            {(string.IsNullOrWhiteSpace(request.FrameworkTitle) ? string.Empty : $"依頼: 『{request.FrameworkTitle}』\n")}{request.MaterialText}
+            """;
+    }
 }

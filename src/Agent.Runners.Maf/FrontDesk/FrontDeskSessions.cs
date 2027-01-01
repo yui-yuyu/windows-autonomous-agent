@@ -26,8 +26,7 @@ namespace Agent.Runners.Maf.FrontDesk;
 /// 保存ファイルから読み込み、実行後に保存する。メモリ上にエージェントや
 /// セッションを保持し続けないため、中止・エラー時は保存しないことで
 /// 最後に保存できた状態が残る（無効化という操作は無い）。
-/// 会話単位の直列化はこのクラスのロック（会話キーごと）が担い、実行区間
-/// （読み込み→実行→保存）を <see cref="RunTurnAsync{T}"/> で囲む。
+/// 通常会話と報告配達は両パイプラインで共有する Conversations で直列化する。
 /// 関数ツールの作用先（IFrontDeskActions）はコンストラクタで受け取り、エージェント生成に使う。
 ///
 /// セッションは入口・相手（会話キー）ごとに分けて文脈を混ぜない
@@ -55,7 +54,7 @@ internal sealed class FrontDeskSessions
         _actions = actions ?? throw new ArgumentNullException(nameof(actions));
     }
 
-    private readonly ConversationSessions _conversations = new();
+    internal ConversationSessions Conversations { get; } = new();
 
     /// <summary>
     /// 窓口セッション保存形式の版。指示文やプロンプト構成を大きく変えたら
@@ -64,37 +63,11 @@ internal sealed class FrontDeskSessions
     private const int FrontSessionVersion = 3;
 
     /// <summary>
-    /// 実行区間（読み込み→実行→保存）を会話単位で直列化する。
-    /// 別会話の実行は妨げない。
-    /// </summary>
-    internal Task<T> RunTurnAsync<T>(
-        ConversationContext conversation,
-        Func<AIAgent, AgentSession, KnowledgeDistributionState, CancellationToken, Task<ObservedAgentRun>> execute,
-        Func<ObservedAgentRun, T> projectResult,
-        CancellationToken cancellationToken, bool ephemeral) =>
-        _conversations.RunTurnAsync(conversation.ConversationKey, async distribution =>
-        {
-            var agent = CreateAgent(conversation.Channel, includeTools: !ephemeral);
-            // 配達文生成の往復は通常会話に残さない。直近の会話はプロンプトで渡す（Issue #43）。
-            var session = ephemeral
-                ? await agent.CreateSessionAsync(cancellationToken)
-                : await LoadAsync(agent, conversation.ConversationKey, distribution, cancellationToken);
-            var run = await execute(agent, session, distribution, cancellationToken);
-            var projected = projectResult(run);
-            if (!ephemeral)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                await SaveAsync(conversation.ConversationKey, agent, session, distribution, cancellationToken);
-            }
-            return projected;
-        }, cancellationToken, ephemeral);
-
-    /// <summary>
     /// 会話ごとの保存ファイルからセッション履歴を
     /// 読み込む。窓口は枠組み横断で1つのため、ゴールには紐づけず、復元
     /// できない場合は新規セッションを作る。枠組みを切り替えても会話は消えない。
     /// </summary>
-    private async Task<AgentSession> LoadAsync(
+    internal async Task<AgentSession> LoadAsync(
         AIAgent agent, string conversationKey, KnowledgeDistributionState distribution,
         CancellationToken cancellationToken)
     {
@@ -116,7 +89,7 @@ internal sealed class FrontDeskSessions
     /// 作用はすべてブリッジ経由でエンジン／状態ストアを通る。
     /// 人格は persona.md（無ければ既定）、作法は FrontRules が定義する。
     /// </summary>
-    private AIAgent CreateAgent(
+    internal AIAgent CreateAgent(
         ConversationChannelConfig channel, bool includeTools)
     {
         var instructions = FrontDeskPrompts.ComposeInstructions(_settings.ResolvedFrontPersona.Text);
@@ -177,7 +150,7 @@ internal sealed class FrontDeskSessions
     /// 保存に失敗しても処理は止めず、診断として通知する（次回は最後に
     /// 保存できた状態から再開する）。
     /// </summary>
-    private async Task SaveAsync(
+    internal async Task SaveAsync(
         string conversationKey, AIAgent agent, AgentSession session,
         KnowledgeDistributionState distribution,
         CancellationToken cancellationToken)

@@ -1,15 +1,17 @@
-using Agent.Core.Engine.Runners.Curator.Dummy;
+using Agent.Core.Engine.Runners;
 using Agent.Core.Engine.Runners.FrontDesk;
-using Agent.Core.Engine.Runners.FrontDesk.Dummy;
-using Agent.Core.Engine.Runners.Planner.Dummy;
 using Agent.Core.Engine.Runners.Shared;
-using Agent.Core.Engine.Runners.Verifier.Dummy;
-using Agent.Core.Engine.Runners.Worker.Dummy;
 using Agent.Core.Knowledge;
 using Agent.Core.Settings;
 using Agent.Core.Tools;
+using Agent.Runners.Dummy.Curator;
+using Agent.Runners.Dummy.FrontDesk;
+using Agent.Runners.Dummy.Planner;
+using Agent.Runners.Dummy.Shared;
+using Agent.Runners.Dummy.Verifier;
+using Agent.Runners.Dummy.Worker;
 
-namespace Agent.Core.Engine.Runners.Dummy;
+namespace Agent.Runners.Dummy;
 
 /// <summary>
 /// ダミー実装の組み立て専用 Factory。MAF／Azure 接続前の配線確認に使う。

@@ -1,8 +1,9 @@
 using Agent.Core.Engine.Runners.Shared;
+using Agent.Core.Engine.Runners.Worker;
 using Agent.Core.Settings;
 using Agent.Core.Tools;
 
-namespace Agent.Core.Engine.Runners.Worker.Dummy;
+namespace Agent.Runners.Dummy.Worker;
 
 internal sealed class DummyWorkerSessionMiddleware(
     DummyWorkerSession session, AgentSettings settings, ToolSetup? toolSetup)

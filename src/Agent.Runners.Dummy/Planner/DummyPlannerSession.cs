@@ -1,7 +1,7 @@
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine.Runners.Planner.Dummy;
+namespace Agent.Runners.Dummy.Planner;
 
 /// <summary>
 /// プランナーのダミーセッション管理（Issue #53 続き）。本物と同じく

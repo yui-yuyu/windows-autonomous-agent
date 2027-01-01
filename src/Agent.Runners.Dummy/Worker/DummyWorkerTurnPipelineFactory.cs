@@ -1,10 +1,12 @@
-using Agent.Core.Engine.Runners.Dummy;
+using Agent.Core.Engine.Runners;
 using Agent.Core.Engine.Runners.Shared;
+using Agent.Core.Engine.Runners.Worker;
 using Agent.Core.Models;
 using Agent.Core.Settings;
 using Agent.Core.Tools;
+using Agent.Runners.Dummy.Shared;
 
-namespace Agent.Core.Engine.Runners.Worker.Dummy;
+namespace Agent.Runners.Dummy.Worker;
 
 internal static class DummyWorkerTurnPipelineFactory
 {

@@ -1,7 +1,8 @@
 using Agent.Core.Engine.Runners.Shared;
+using Agent.Core.Engine.Runners.Worker;
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine.Runners.Worker.Dummy;
+namespace Agent.Runners.Dummy.Worker;
 
 /// <summary>
 /// ワーカー文脈のダミーセッション履歴（Issue #53 続き）。本物と同じく

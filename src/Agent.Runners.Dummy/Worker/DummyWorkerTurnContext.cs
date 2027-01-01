@@ -1,7 +1,7 @@
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine.Runners.Worker.Dummy;
+namespace Agent.Runners.Dummy.Worker;
 
 internal sealed class DummyWorkerTurnContext(ShortTermGoal goal, string? feasibilityDirective)
 {

@@ -1,10 +1,11 @@
-using Agent.Core.Engine.Runners.Dummy;
 using Agent.Core.Engine.Runners.Shared;
+using Agent.Core.Engine.Runners.Verifier;
 using Agent.Core.Engine.Runners.Worker;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
+using Agent.Runners.Dummy.Shared;
 
-namespace Agent.Core.Engine.Runners.Verifier.Dummy;
+namespace Agent.Runners.Dummy.Verifier;
 
 /// <summary>検証者（方向確認）のダミー実装。</summary>
 internal sealed class DummyVerifierRunner : IVerifierRunner

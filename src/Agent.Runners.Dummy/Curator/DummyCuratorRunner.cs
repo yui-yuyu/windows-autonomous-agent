@@ -1,9 +1,10 @@
-using Agent.Core.Engine.Runners.Dummy;
+using Agent.Core.Engine.Runners.Curator;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
+using Agent.Runners.Dummy.Shared;
 
-namespace Agent.Core.Engine.Runners.Curator.Dummy;
+namespace Agent.Runners.Dummy.Curator;
 
 /// <summary>ナレッジ整理役のダミー実装。</summary>
 internal sealed class DummyCuratorRunner : ICuratorRunner

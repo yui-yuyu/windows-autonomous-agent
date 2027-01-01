@@ -1,9 +1,10 @@
-using Agent.Core.Engine.Runners.Dummy;
+using Agent.Core.Engine.Runners.Planner;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
+using Agent.Runners.Dummy.Shared;
 
-namespace Agent.Core.Engine.Runners.Planner.Dummy;
+namespace Agent.Runners.Dummy.Planner;
 
 /// <summary>
 /// プランナーのダミー実装（決定的な再現ルールは DummyRunnerFactory 参照）。

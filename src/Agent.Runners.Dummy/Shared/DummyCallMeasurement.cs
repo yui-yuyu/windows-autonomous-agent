@@ -1,7 +1,8 @@
+using Agent.Core.Engine.Runners;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine.Runners.Dummy;
+namespace Agent.Runners.Dummy.Shared;
 
 /// <summary>ダミー呼び出しの合成計測記録を通知する。</summary>
 internal sealed class DummyCallMeasurement(IAgentCallObserver observer)

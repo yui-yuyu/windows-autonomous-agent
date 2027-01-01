@@ -1,11 +1,13 @@
 using Agent.Core.Engine.Cycle;
 using Agent.Core.Engine.FrontDesk;
-using Agent.Core.Engine.Runners.Dummy;
+using Agent.Core.Engine.Runners;
+using Agent.Core.Engine.Runners.FrontDesk;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
+using Agent.Runners.Dummy.Shared;
 
-namespace Agent.Core.Engine.Runners.FrontDesk.Dummy;
+namespace Agent.Runners.Dummy.FrontDesk;
 
 /// <summary>窓口のダミー実装（決定的キーワード判定）。</summary>
 internal sealed class DummyFrontDeskRunner : IFrontDeskRunner

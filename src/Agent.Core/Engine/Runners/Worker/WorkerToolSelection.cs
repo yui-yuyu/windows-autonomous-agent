@@ -3,7 +3,7 @@ using Agent.Core.Models;
 using Agent.Core.Skills;
 using Agent.Core.Tools;
 
-namespace Agent.Core.Engine.Runners;
+namespace Agent.Core.Engine.Runners.Worker;
 
 internal sealed record WorkerToolSelection(
     SkillMetadata? Skill, IReadOnlyList<string> CliIds,

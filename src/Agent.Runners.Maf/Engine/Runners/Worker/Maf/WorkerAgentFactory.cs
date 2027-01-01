@@ -1,4 +1,4 @@
-using Agent.Core.Engine.Runners.Prompts;
+using Agent.Core.Engine.Runners.Maf;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
@@ -9,7 +9,7 @@ using Agent.Core.Tools;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 
-namespace Agent.Core.Engine.Runners.Maf;
+namespace Agent.Core.Engine.Runners.Worker.Maf;
 
 /// <summary>
 /// ワーカー用エージェントの生成（Issue #53 続き）。材料収集（スキル探索、

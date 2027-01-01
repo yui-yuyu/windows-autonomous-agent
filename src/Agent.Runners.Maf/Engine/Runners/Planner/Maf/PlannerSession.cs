@@ -1,5 +1,5 @@
 using System.Text.Json.Nodes;
-using Agent.Core.Engine.Runners.Prompts;
+using Agent.Core.Engine.Runners.Maf;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
@@ -8,7 +8,7 @@ using Agent.Core.Settings;
 using Agent.Core.Tools;
 using Microsoft.Agents.AI;
 
-namespace Agent.Core.Engine.Runners.Maf.Sessions;
+namespace Agent.Core.Engine.Runners.Planner.Maf;
 
 /// <summary>
 /// プランナーのセッション履歴の保存・復元（Phase A / Issue #11、

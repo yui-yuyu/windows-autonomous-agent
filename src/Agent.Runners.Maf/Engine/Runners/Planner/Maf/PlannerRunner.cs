@@ -1,5 +1,4 @@
-using Agent.Core.Engine.Runners.Maf.Sessions;
-using Agent.Core.Engine.Runners.Prompts;
+using Agent.Core.Engine.Runners.Maf;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
@@ -8,7 +7,7 @@ using Agent.Core.Settings;
 using Agent.Core.Skills;
 using Agent.Core.Tools;
 
-namespace Agent.Core.Engine.Runners.Maf;
+namespace Agent.Core.Engine.Runners.Planner.Maf;
 
 /// <summary>
 /// プランナー（ロードマップ生成・短期ゴール提案・評価・報告受領・

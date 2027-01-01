@@ -3,7 +3,7 @@ using Agent.Core.Models;
 using Agent.Core.Settings;
 using Agent.Core.Tools;
 
-namespace Agent.Core.Engine.Runners.Dummy;
+namespace Agent.Core.Engine.Runners.Worker.Dummy;
 
 /// <summary>
 /// ワーカー文脈のダミーセッション履歴（Issue #53 続き）。本物と同じく

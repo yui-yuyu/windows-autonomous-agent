@@ -1,8 +1,9 @@
+using Agent.Core.Engine.Runners.Dummy;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Models;
 using Agent.Core.Tools;
 
-namespace Agent.Core.Engine.Runners.Dummy;
+namespace Agent.Core.Engine.Runners.Worker.Dummy;
 
 /// <summary>
 /// 読み込み済みの文脈に応じてワーカーの１ターンを再現する（Issue #53 続き）。

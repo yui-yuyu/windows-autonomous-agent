@@ -9,7 +9,7 @@ using Agent.Core.Models;
 /// kind（新規／同一ゴール継続／次ゴール）で切り替わるのはターンプロンプト
 /// だけで、エージェント指示文は kind で変えない。
 /// </summary>
-namespace Agent.Core.Engine.Runners.Prompts;
+namespace Agent.Core.Engine.Runners.Worker;
 
 internal static class WorkerPrompts
 {

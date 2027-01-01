@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Agent.Core.Engine.Runners.Maf;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Models;
@@ -6,7 +7,7 @@ using Agent.Core.Settings;
 using Agent.Core.Tools;
 using Microsoft.Agents.AI;
 
-namespace Agent.Core.Engine.Runners.Maf.Sessions;
+namespace Agent.Core.Engine.Runners.Worker.Maf;
 
 /// <summary>ワーカーセッションの読み込み結果（プロンプトの形の区別用）。</summary>
 internal enum WorkerSessionKind

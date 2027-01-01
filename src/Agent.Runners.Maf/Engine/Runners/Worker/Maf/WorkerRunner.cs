@@ -1,10 +1,10 @@
-using Agent.Core.Engine.Runners.Maf.Sessions;
+using Agent.Core.Engine.Runners.Maf;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine.Runners.Maf;
+namespace Agent.Core.Engine.Runners.Worker.Maf;
 
 /// <summary>
 /// ワーカー（短期ゴールの実行）の MAF 実装。インスタンスは枠組みごとに

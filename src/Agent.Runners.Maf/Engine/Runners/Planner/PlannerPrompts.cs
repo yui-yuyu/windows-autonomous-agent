@@ -1,7 +1,7 @@
 using Agent.Core.Engine.Runners.Shared;
 
 /// <summary>プランナーの指示文（継続セッション用と応答解釈失敗時の単発再試行用）。</summary>
-namespace Agent.Core.Engine.Runners.Prompts;
+namespace Agent.Core.Engine.Runners.Planner;
 
 internal static class PlannerPrompts
 {

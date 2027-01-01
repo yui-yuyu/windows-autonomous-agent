@@ -2,7 +2,7 @@ using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine.Runners.Dummy;
+namespace Agent.Core.Engine.Runners.Worker.Dummy;
 
 /// <summary>
 /// ワーカーのダミー実装（決定的な再現ルールは DummyAgentRunner 参照）。

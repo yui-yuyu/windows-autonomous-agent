@@ -1,4 +1,4 @@
-namespace Agent.Core.Engine.Runners;
+namespace Agent.Core.Engine.Runners.Worker;
 
 /// <summary>
 /// ワーカー継続セッションのライフサイクル（Issue #53 続き）。

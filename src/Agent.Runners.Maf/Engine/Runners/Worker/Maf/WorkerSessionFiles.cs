@@ -1,7 +1,7 @@
 using System.Text.Json.Nodes;
 using Agent.Core.Settings;
 
-namespace Agent.Core.Engine.Runners.Maf;
+namespace Agent.Core.Engine.Runners.Worker.Maf;
 
 /// <summary>
 /// ワーカーセッション保存ファイルの削除（Issue #53 続き）。

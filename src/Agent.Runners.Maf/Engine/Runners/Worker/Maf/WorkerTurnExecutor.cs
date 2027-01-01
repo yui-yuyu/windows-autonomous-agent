@@ -1,11 +1,10 @@
-using Agent.Core.Engine.Runners.Maf.Sessions;
-using Agent.Core.Engine.Runners.Prompts;
+using Agent.Core.Engine.Runners.Maf;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 using Agent.Core.Settings;
 
-namespace Agent.Core.Engine.Runners.Maf;
+namespace Agent.Core.Engine.Runners.Worker.Maf;
 
 /// <summary>
 /// 準備済みのセッションでワーカーの１ターンを実行する（Issue #53 続き）。

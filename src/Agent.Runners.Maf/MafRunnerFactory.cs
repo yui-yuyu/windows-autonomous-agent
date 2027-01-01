@@ -59,7 +59,7 @@ public static class MafRunnerFactory
             framework =>
             {
                 var session = new PlannerSession(settings, knowledge, safeObserver, agents, framework);
-                return (new PlannerRunner(settings, toolSetup, safeObserver, executor, distributor, oneShot, framework, session), session);
+                return (PlannerTurnPipelineFactory.Create(settings, toolSetup, safeObserver, executor, distributor, oneShot, framework, session), session);
             },
             framework =>
             {

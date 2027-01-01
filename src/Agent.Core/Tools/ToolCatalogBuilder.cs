@@ -1,4 +1,3 @@
-using Agent.Core.Engine.Runners.Maf;
 using Agent.Core.Knowledge;
 using Agent.Core.Skills;
 
@@ -56,7 +55,11 @@ internal static class ToolCatalogBuilder
         // プランナーへは先頭部分だけを渡す（実現可能性の判断には用途が分かれば足りる）
         var description = string.IsNullOrWhiteSpace(def.Description)
             ? def.DisplayName
-            : MafJson.Truncate(def.Description.ReplaceLineEndings(" "));
+            : Truncate(def.Description.ReplaceLineEndings(" "));
+
+        static string Truncate(string text) =>
+            text.Length <= 200 ? text : text[..200] + "…";
+
         if (setup.IsUsable(toolId))
         {
             return $"{toolId}（{description}／使用可）";

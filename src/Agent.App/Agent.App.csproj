@@ -16,6 +16,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Agent.Core\Agent.Core.csproj" />
+    <ProjectReference Include="..\Agent.Runners.Maf\Agent.Runners.Maf.csproj" />
+    <ProjectReference Include="..\Agent.Runners.Dummy\Agent.Runners.Dummy.csproj" />
   </ItemGroup>
 
   <!-- 配布物でも exe 隣の config/tools.json と skills/ を探索できるよう、出力へコピーする -->

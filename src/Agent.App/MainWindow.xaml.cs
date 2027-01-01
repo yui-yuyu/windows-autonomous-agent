@@ -2226,8 +2226,12 @@ public partial class MainWindow : System.Windows.Window
         catch (Exception ex)
         {
             _settingsWindow = null;
-            DiagnosticLog.Write("設定画面の表示", ex, _settings.LogDirectory);
-            StatusText.Text = $"状態: 設定画面を開けませんでした - {ex.GetBaseException().Message}";
+            var logPath = DiagnosticLog.Write("設定画面の表示", ex, _settings.LogDirectory);
+            var logNote = logPath is null
+                ? "診断ログを保存できませんでした。"
+                : $"診断ログ: {logPath}";
+            StatusText.Text =
+                $"状態: 設定画面を開けませんでした - {ex.GetBaseException().Message}（{logNote}）";
         }
     }
 

@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    WPF（SettingsWindow）の初期化順などを固定する Windows 専用スモークテスト（Issue #66）。
+    Windows では net10.0-windows + WPF で実テストを実行し、非 Windows では
+    net10.0 でテスト対象から外して（スキップだけの実行は失敗扱いになるため）、
+    Linux のビルド／テストを壊さない。
+    CI（windows-latest）のソリューション全体の dotnet test に含まれる。
+  -->
+  <PropertyGroup>
+    <TargetFramework Condition="'$(OS)' == 'Windows_NT'">net10.0-windows</TargetFramework>
+    <TargetFramework Condition="'$(OS)' != 'Windows_NT'">net10.0</TargetFramework>
+    <UseWPF Condition="'$(OS)' == 'Windows_NT'">true</UseWPF>
+    <UseWindowsForms Condition="'$(OS)' == 'Windows_NT'">true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <OutputType>Exe</OutputType>
+    <TestingPlatformDotnetTestSupport Condition="'$(OS)' == 'Windows_NT'">true</TestingPlatformDotnetTestSupport>
+    <UseMicrosoftTestingPlatformRunner Condition="'$(OS)' == 'Windows_NT'">true</UseMicrosoftTestingPlatformRunner>
+    <IsTestProject Condition="'$(OS)' != 'Windows_NT'">false</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" Version="3.2.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(OS)' == 'Windows_NT'">
+    <ProjectReference Include="..\..\src\Agent.App\Agent.App.csproj" />
+  </ItemGroup>
+
+  <!-- ローカル SDK でもテストを起動元の dotnet で実行する（Agent.Tests と同じ作法） -->
+  <Target Name="RunTestsWithDotnetHost" BeforeTargets="InvokeTestingPlatform">
+    <PropertyGroup>
+      <UseAppHost>false</UseAppHost>
+    </PropertyGroup>
+  </Target>
+
+</Project>

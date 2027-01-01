@@ -15,6 +15,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- WPF スモークテスト（tests/Agent.App.Tests）から x:Name フィールド等を参照する -->
+    <InternalsVisibleTo Include="Agent.App.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Agent.Core\Agent.Core.csproj" />
     <ProjectReference Include="..\Agent.Runners.Maf\Agent.Runners.Maf.csproj" />
     <ProjectReference Include="..\Agent.Runners.Dummy\Agent.Runners.Dummy.csproj" />

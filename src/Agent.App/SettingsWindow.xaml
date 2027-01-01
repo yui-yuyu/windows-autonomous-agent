@@ -22,16 +22,20 @@
             <Grid x:Name="CurrentPanel">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
                 <TextBlock Grid.Row="0" Text="現在の設定（読み取り専用。.env 由来の値は表示のみで、キーは伏せ字）"
                            FontWeight="Bold" Margin="0,0,0,4" TextWrapping="Wrap" />
-                <TextBox Grid.Row="1" x:Name="SettingsReportText" IsReadOnly="True"
+                <!-- 表示更新に失敗したときだけ出す（前回値のままである旨と診断ログの保存可否） -->
+                <TextBlock Grid.Row="1" x:Name="SettingsErrorText" Visibility="Collapsed"
+                           Foreground="DarkRed" Margin="0,0,0,4" TextWrapping="Wrap" />
+                <TextBox Grid.Row="2" x:Name="SettingsReportText" IsReadOnly="True"
                          TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
                          FontFamily="Consolas" FontSize="12"
                          Text="読み込み中…" />
-                <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,8,0,0">
+                <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,8,0,0">
                     <Button x:Name="SettingsRefreshButton" Content="再読み込み" Width="90" Margin="0,0,8,0"
                             Click="SettingsRefreshButton_Click"
                             ToolTip="現在の設定表示を組み立て直す（設定ファイルの変更反映は再起動後）" />

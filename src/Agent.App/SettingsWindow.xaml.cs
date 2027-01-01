@@ -16,6 +16,9 @@ public partial class SettingsWindow : System.Windows.Window
     private readonly Func<IReadOnlyList<string>> _toolLines;
     private readonly Action<string> _reportStatus;
 
+    // 「現在の設定」表示を一度でも組み立てられたか（失敗時に前回値か未読み込みかを分ける）
+    private bool _settingsLoadedOnce;
+
     // 対象フォルダ編集（folders.json の生項目。保存しても反映は再起動後）
     private readonly System.Collections.ObjectModel.ObservableCollection<FolderEditItem>
         _folderEditItems = new();
@@ -88,12 +91,29 @@ public partial class SettingsWindow : System.Windows.Window
         try
         {
             RefreshCurrentSettings();
+            _settingsLoadedOnce = true;
+            // 再読み込みに成功したらエラー表示を消し、回復したことが分かる形にする
+            SettingsErrorText.Text = string.Empty;
+            SettingsErrorText.Visibility = System.Windows.Visibility.Collapsed;
             return true;
         }
         catch (Exception ex)
         {
-            DiagnosticLog.Write("設定表示の更新", ex, _settings.LogDirectory);
-            _reportStatus($"状態: 設定表示を更新できませんでした - {ex.GetBaseException().Message}");
+            var logPath = DiagnosticLog.Write("設定表示の更新", ex, _settings.LogDirectory);
+            var logNote = logPath is null
+                ? "診断ログを保存できませんでした。"
+                : $"診断ログ: {logPath}";
+            var staleNote = _settingsLoadedOnce
+                ? "表示は前回値のままです。"
+                : "まだ設定表示を読み込めていません。";
+            // メイン画面のステータスだけでは前回値であることが伝わらないため、
+            // 設定画面内にも更新失敗と診断ログの保存可否を表示する（Issue #66）
+            SettingsErrorText.Text =
+                $"設定表示を更新できませんでした。{staleNote}" +
+                $"{ex.GetBaseException().Message} {logNote}";
+            SettingsErrorText.Visibility = System.Windows.Visibility.Visible;
+            _reportStatus(
+                $"状態: 設定表示を更新できませんでした - {ex.GetBaseException().Message}（{logNote}）");
             return false;
         }
     }

@@ -1,7 +1,8 @@
 using Agent.Core.Knowledge;
+using Agent.Core.Tools;
 using Microsoft.Extensions.AI;
 
-namespace Agent.Core.Tools;
+namespace Agent.Runners.Maf.Tools;
 
 internal static class ToolSetFactory
 {

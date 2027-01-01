@@ -1,6 +1,7 @@
+using Agent.Core.Tools;
 using Microsoft.Extensions.AI;
 
-namespace Agent.Core.Tools;
+namespace Agent.Runners.Maf.Tools;
 
 internal static class ToolFunctionFactory
 {

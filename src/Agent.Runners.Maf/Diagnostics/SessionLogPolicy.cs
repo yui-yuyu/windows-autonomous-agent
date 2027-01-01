@@ -3,10 +3,10 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Agent.Core.Engine.Serialization;
-using Agent.Core.Engine.Transport;
+using Agent.Core.Engine.Diagnostics;
 using Agent.Core.Models;
 
-namespace Agent.Runners.Maf.Transport;
+namespace Agent.Runners.Maf.Diagnostics;
 
 /// <summary>
 /// HTTP パイプライン層で、実際に流れたリクエスト／レスポンスをセッションログへ記録するポリシー。

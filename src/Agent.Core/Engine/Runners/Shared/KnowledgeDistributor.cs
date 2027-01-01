@@ -1,4 +1,4 @@
-using Agent.Core.Engine.Transport;
+using Agent.Core.Engine.Diagnostics;
 using Agent.Core.Knowledge;
 
 namespace Agent.Core.Engine.Runners.Shared;

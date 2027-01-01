@@ -101,7 +101,6 @@ public sealed class FrontDeskService
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _bridge = bridge;
         _persistAsync = persistAsync;
-        MailboxState.EnsureLists(_engine.State);
 
         // 完了イベントの配達: 達成・確認待ちはサイクル報告から、
         // エラー停止はループ失敗から拾い、受信箱へ入れてから処理する
@@ -141,8 +140,7 @@ public sealed class FrontDeskService
     }
 
     /// <summary>
-    /// 指定会話（入口＋相手）の履歴だけを取り出す。旧 state.json の履歴
-    /// （入口未記録）は画面チャットの会話として扱う。
+    /// 指定会話（入口＋相手）の履歴だけを取り出す。
     /// </summary>
     public IReadOnlyList<ChatMessageRecord> HistoryFor(ConversationOrigin origin) =>
         _engine.State.ChatHistory
@@ -158,7 +156,6 @@ public sealed class FrontDeskService
         CancellationToken cancellationToken = default)
     {
         var state = _engine.State;
-        MailboxState.EnsureLists(state);
         foreach (var item in state.InboxEvents.Where(e =>
                      e.Kind != InboxEventKind.ScheduleFired
                      && e.Status == InboxEventStatus.Processing))
@@ -328,7 +325,6 @@ public sealed class FrontDeskService
         CancellationToken cancellationToken)
     {
         var state = _engine.State;
-        MailboxState.EnsureLists(state);
         var now = DateTimeOffset.Now;
         var first = state.InboxEvents.FirstOrDefault(e =>
             e.Kind != InboxEventKind.ScheduleFired
@@ -647,7 +643,6 @@ public sealed class FrontDeskService
         CancellationToken cancellationToken)
     {
         var state = _engine.State;
-        MailboxState.EnsureLists(state);
         var now = DateTimeOffset.Now;
         var message = state.OutboxMessages.FirstOrDefault(m =>
             m.Status == OutboxMessageStatus.Pending

@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Agent.Core.Models;
 
 /// <summary>共通受信箱へ入る起動要因の種別（Issue #41）。</summary>
@@ -51,7 +53,9 @@ public sealed class InboxEvent
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public InboxEventKind Kind { get; set; }
+    [JsonRequired]
     public string ChannelId { get; set; } = ConversationChannels.ScreenChannelId;
+    [JsonRequired]
     public string ParticipantId { get; set; } = ConversationChannels.SupervisorParticipantId;
 
     /// <summary>本文。報告配達では材料文、定時実行では要約を入れる。</summary>
@@ -97,7 +101,9 @@ public sealed class OutboxMessage
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public OutboxMessageKind Kind { get; set; }
+    [JsonRequired]
     public string ChannelId { get; set; } = ConversationChannels.ScreenChannelId;
+    [JsonRequired]
     public string ParticipantId { get; set; } = ConversationChannels.SupervisorParticipantId;
     public string Text { get; set; } = string.Empty;
 
@@ -130,13 +136,6 @@ public static class MailboxState
     /// <summary>配達済み・失敗済み送信メッセージの保持上限。</summary>
     public const int MaxRetainedTerminalOutboxMessages = 200;
 
-    /// <summary>旧 state.json や明示 null から読んだ場合も箱を使える形にそろえる。</summary>
-    public static void EnsureLists(AgentState state)
-    {
-        state.InboxEvents ??= new List<InboxEvent>();
-        state.OutboxMessages ??= new List<OutboxMessage>();
-    }
-
     /// <summary>
     /// 受信箱へ1件入れる。同じ DedupKey が保持期間内にあれば既存を返し、
     /// 新規には入れない（戻り値の Added が false）。
@@ -144,7 +143,6 @@ public static class MailboxState
     public static (InboxEvent Event, bool Added) EnqueueInbox(
         AgentState state, InboxEvent item)
     {
-        EnsureLists(state);
         var existing = state.InboxEvents.FirstOrDefault(e =>
             string.Equals(e.DedupKey, item.DedupKey, StringComparison.Ordinal));
         if (existing is not null)
@@ -162,7 +160,6 @@ public static class MailboxState
     public static (OutboxMessage Message, bool Added) EnqueueOutbox(
         AgentState state, OutboxMessage item)
     {
-        EnsureLists(state);
         var existing = state.OutboxMessages.FirstOrDefault(m =>
             string.Equals(m.DedupKey, item.DedupKey, StringComparison.Ordinal));
         if (existing is not null)
@@ -180,7 +177,6 @@ public static class MailboxState
     /// </summary>
     public static void Prune(AgentState state)
     {
-        EnsureLists(state);
         PruneTerminal(
             state.InboxEvents,
             e => e.Status is InboxEventStatus.Completed
@@ -215,13 +211,12 @@ public static class MailboxState
         AgentState state, GoalSchedule schedule, GoalFramework framework,
         DateTimeOffset scheduledFor, DateTimeOffset receivedAt)
     {
+        var origin = framework.Origin ?? ConversationOrigin.Screen();
         var (item, _) = EnqueueInbox(state, new InboxEvent
         {
             Kind = InboxEventKind.ScheduleFired,
-            ChannelId = framework.Origin?.ChannelId
-                        ?? ConversationChannels.ScreenChannelId,
-            ParticipantId = framework.Origin?.ParticipantId
-                            ?? ConversationChannels.SupervisorParticipantId,
+            ChannelId = origin.ChannelId,
+            ParticipantId = origin.ParticipantId,
             Text = $"定時実行『{framework.Goal.Title}』の発火（予定 {scheduledFor:yyyy/MM/dd HH:mm}）",
             ReferenceId = schedule.Id,
             FrameworkId = framework.Id,
@@ -273,7 +268,6 @@ public static class MailboxState
         AgentState state, string scheduleId, DateTimeOffset? scheduledFor,
         string reason)
     {
-        EnsureLists(state);
         foreach (var item in state.InboxEvents.Where(e =>
                      e.Kind == InboxEventKind.ScheduleFired
                      && e.ScheduleId == scheduleId
@@ -292,7 +286,6 @@ public static class MailboxState
     private static InboxEvent? FindScheduleEvent(
         AgentState state, string scheduleId, DateTimeOffset scheduledFor)
     {
-        EnsureLists(state);
         return state.InboxEvents.FirstOrDefault(e =>
             e.DedupKey == ScheduleDedupKey(scheduleId, scheduledFor));
     }

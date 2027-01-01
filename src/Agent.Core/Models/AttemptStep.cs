@@ -5,7 +5,7 @@ namespace Agent.Core.Models;
 /// ワーカーの動きを後からツリー表示・逸脱検知に使えるよう、ツール名・引数の要約・
 /// 結果の要約・成否・時刻・所要時間を構造化して残す（生の入出力は残さない）。
 /// 要約は StepRecorder 側で数百字に切り詰められ、1試行あたりの件数にも上限がある
-/// （state.json の肥大化防止）。旧 state.json には存在しないため、その場合は空になる。
+/// （state.json の肥大化防止）。
 /// </summary>
 public sealed class AttemptStep
 {

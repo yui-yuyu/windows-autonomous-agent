@@ -37,7 +37,7 @@ public sealed class AgentState
     /// <summary>
     /// 会話の入口（チャンネル）設定の一覧（Issue #33）。発信者の許可リストと
     /// 使えるツールの絞り込みを入口ごとに持つ。画面チャットは未登録でも
-    /// 既定設定で使えるため、旧 state.json では空でよい。
+    /// 既定設定で使える。
     /// </summary>
     public List<ConversationChannelConfig> ConversationChannels { get; set; } = new();
 
@@ -47,14 +47,13 @@ public sealed class AgentState
     /// 一時停止中かどうか（Issue #31）。ループはアプリ起動時から常駐し、
     /// 未完了ゴールがあれば自動で回るため、止める意思は状態に保存して
     /// 再起動後も維持する（勝手に再開してトークンを燃やさない）。
-    /// 旧 state.json（この項目が無い）は稼働状態（false）として読む。
     /// 制御は窓口の pause_framework／resume_framework 経由に一本化する。
     /// </summary>
     public bool IsPaused { get; set; }
 
     /// <summary>
     /// 定時実行のスケジュール一覧（Issue #32）。スケジュール1つに枠組み1つで、
-    /// 時刻になったら常駐ループが実行キューへ入れる。旧 state.json では空。
+    /// 時刻になったら常駐ループが実行キューへ入れる。
     /// </summary>
     public List<GoalSchedule> Schedules { get; set; } = new();
 
@@ -68,16 +67,18 @@ public sealed class AgentState
     /// <summary>
     /// 永続化された共通受信箱（Issue #41）。画面・外部アダプタ・報告配達・
     /// 定時実行発火などの起動要因をまずここへ記録し、単一ワーカーで処理する。
-    /// 旧 state.json では空として読む。終端状態は保持上限で整理する。
+    /// 終端状態は保持上限で整理する。
     /// </summary>
-    public List<InboxEvent> InboxEvents { get; set; } = new();
+    [JsonRequired]
+    public List<InboxEvent> InboxEvents { get; set => field = value ?? []; } = [];
 
     /// <summary>
     /// 永続化された共通送信箱（Issue #41）。窓口返答と完了・確認待ち・
     /// エラー報告はここを経由して入口へ配達し、未配達は再起動後に再送する。
-    /// 旧 state.json では空として読む。終端状態は保持上限で整理する。
+    /// 終端状態は保持上限で整理する。
     /// </summary>
-    public List<OutboxMessage> OutboxMessages { get; set; } = new();
+    [JsonRequired]
+    public List<OutboxMessage> OutboxMessages { get; set => field = value ?? []; } = [];
 
     /// <summary>枠組みに紐づくスケジュール（無ければ null）。</summary>
     public GoalSchedule? FindScheduleForFramework(string frameworkId) =>

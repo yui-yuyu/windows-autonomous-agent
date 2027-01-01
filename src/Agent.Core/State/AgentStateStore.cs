@@ -56,7 +56,6 @@ public sealed class AgentStateStore
             {
                 Directory.CreateDirectory(dir);
             }
-            MailboxState.EnsureLists(state);
             MailboxState.Prune(state);
             state.LastUpdatedAt = DateTimeOffset.Now;
             // 一時ファイルへ書いてから置き換え、保存途中の終了で

@@ -15,7 +15,6 @@ public enum CompactionRole
 /// SummaryInputTokens は要約生成呼び出しの入力トークン数で、圧縮前の履歴量の
 /// 目安になる。PostCompactionInputTokens は圧縮後最初の本体呼び出しの入力
 /// トークン数で、圧縮後の規模感の目安になる（取得できない場合は null）。
-/// 旧 state.json には存在しないため、その場合は空の記録になる。
 /// </summary>
 public sealed class CompactionEvent
 {

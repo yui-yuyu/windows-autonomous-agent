@@ -19,7 +19,6 @@ public sealed class ContextPartSize
 /// HTTP 呼び出しごとに所要時間・トークン・リクエスト本文の大きさと文脈内訳を残す。
 /// フェーズ記録（PhaseRecord.ApiCalls）へ添付されて state.json に保存され、
 /// 同じ内容が集計しやすい JSONL ログ（logs/timing-*.jsonl）にも追記される。
-/// この記録より前に保存された旧 state.json の報告では空になる。
 /// </summary>
 public sealed class ApiCallTiming
 {

@@ -10,7 +10,7 @@ namespace Agent.Core.Engine.Cycle;
 /// 状態ストアの報告から読める必要がある。スナップショット、窓口ツール
 /// （get_framework_report）、完了イベントの配達文で同じ組み立てを使う。
 /// プランナーの申し送り（Issue #36）がある報告では、それを全文・優先して見せ、
-/// 無い報告（旧形式等）ではワーカーの作業概要で代用する。どちらも切り詰めない
+/// 無い報告ではワーカーの作業概要で代用する。どちらも切り詰めない
 /// （スナップショット側の短縮は FrontStatusSnapshot が担う）。
 /// </summary>
 public static class FrameworkReportSummary

@@ -318,7 +318,7 @@ public sealed class GoalCycleEngine
 
     /// <summary>
     /// 一時停止中かどうか。正本は状態ストア側（AgentState.IsPaused）で、
-    /// 再起動後も停止したままになる。旧 state.json は稼働状態として読む。
+    /// 再起動後も停止したままになる。
     /// </summary>
     public bool IsPaused => _state.IsPaused;
 
@@ -485,26 +485,13 @@ public sealed class GoalCycleEngine
 
     /// <summary>
     /// 定時実行キュー・実行中回と受信箱の記録を照合する（Issue #41）。
-    /// 旧 state.json の実行待ちには受信イベントを補い、対応する実行待ちも
-    /// 実行中の回も無い未処理・処理中イベントは失敗として記録する。
-    /// 実行そのものは従来どおり実行キューが駆動する。
+    /// 対応する実行待ちも実行中の回も無い未処理・処理中イベントは失敗とし、
+    /// 実行中の回に対応する未処理イベントは処理中に戻す。
     /// </summary>
     private void ReconcileScheduleInbox()
     {
         lock (_scheduleLock)
         {
-            MailboxState.EnsureLists(_state);
-            foreach (var queued in _state.ScheduleQueue)
-            {
-                var schedule = _state.FindSchedule(queued.ScheduleId);
-                var framework = _state.FindFramework(queued.FrameworkId);
-                if (schedule is not null && framework is not null)
-                {
-                    MailboxState.EnqueueScheduleFired(
-                        _state, schedule, framework,
-                        queued.ScheduledFor, queued.EnqueuedAt);
-                }
-            }
             foreach (var item in _state.InboxEvents.Where(e =>
                          e.Kind == InboxEventKind.ScheduleFired
                          && e.Status is InboxEventStatus.Pending
@@ -1398,7 +1385,6 @@ public sealed class GoalCycleEngine
     /// <summary>
     /// 長期ゴールが有効でロードマップが無い（またはゴール／版がずれて陳腐化した）場合に
     /// ロードマップを生成して状態へ保存し、消費トークンを返す。
-    /// 既存の進行中ゴール（旧 state.json）でも、サイクル開始前のこの経路で初めて生成される。
     /// 生成に失敗してもサイクル自体は止めず、次サイクルで再試行する。
     /// </summary>
     private async Task<TokenUsage> EnsureRoadmapAsync(

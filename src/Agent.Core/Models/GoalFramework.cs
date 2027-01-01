@@ -23,7 +23,7 @@ public sealed class GoalPurpose
     public List<string> NonGoals { get; set; } = new();
     /// <summary>
     /// 成果物ファイルが要るか（Issue #48）。true のときだけ成果物をファイルに
-    /// 残し、false／未記録（null・旧 state.json）は既定の「不要」で、結果は
+    /// 残し、false／未記録（null）は既定の「不要」で、結果は
     /// チャット報告（申し送り）に含める。窓口が深掘りのときに基準
     /// （依頼が成果物を求める／後で参照・再利用・共有／長くてチャットに
     /// 載せにくい／定期実行の記録）で判断して記録する。
@@ -171,14 +171,15 @@ public sealed class GoalFramework
     /// <summary>
     /// この枠組みを作った会話の出所（入口・相手。Issue #33）。
     /// 完了・確認待ち・エラー時の報告は、この入口へ返す。
-    /// 旧 state.json や画面の「ゴール追加」では null で、画面チャット宛てとして扱う。
+    /// 画面の「ゴール追加」では null で、画面チャット宛てとして扱う。
     /// </summary>
+    [JsonRequired]
     public ConversationOrigin? Origin { get; set; }
 
     /// <summary>
     /// 派生元の枠組み Id（Issue #35）。目的は別だが素材が共通する依頼を、
     /// 親枠組みを参照する新しい枠組みとして作った場合に記録する。
-    /// 派生先は親の作業フォルダを読み取り専用で見れる。通常・旧 state.json では null。
+    /// 派生先は親の作業フォルダを読み取り専用で参照できる。通常の枠組みでは null。
     /// </summary>
     public string? ParentFrameworkId { get; set; }
 
@@ -216,7 +217,7 @@ public sealed class GoalFramework
     /// <summary>
     /// 定時実行スケジュールの Id（Issue #32）。スケジュール枠組みでは、
     /// 長期ゴールは繰り返しの仕事そのもので、発火のたびに実行回が増える。
-    /// 通常の枠組みでは null。旧 state.json でも null。
+    /// 通常の枠組みでは null。
     /// </summary>
     public string? ScheduleId { get; set; }
 
@@ -260,7 +261,6 @@ public sealed class GoalFramework
     /// 回ったサイクル数。ステップが進んだら 0 に戻り、閾値（既定5）に達したら
     /// エンジンが確認待ちへ回す。ロードマップ改訂でステップが変わっても、
     /// 完了数が増えていなければリセットしない（改訂で検知を逃れられないように）。
-    /// 旧 state.json では 0。
     /// </summary>
     public int CyclesWithoutStepProgress { get; set; }
 
@@ -271,7 +271,7 @@ public sealed class GoalFramework
     /// 枠組みメモ（Issue #44）。ワーカー／プランナーが framework_note_append で
     /// 直接追記する時系列の記録で、作業ログファイルの代わりの置き場所。
     /// 上限つき（FrameworkNotes.MaxNotes）。再開ではそのまま引き継がれ、
-    /// 派生では親の直近分が引き継がれる。旧 state.json では空。
+    /// 派生では親の直近分が引き継がれる。
     /// </summary>
     public List<FrameworkNote> Notes { get; set; } = new();
 

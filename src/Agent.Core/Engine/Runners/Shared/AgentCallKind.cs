@@ -95,8 +95,7 @@ internal readonly record struct AgentCallObservation(
 
 /// <summary>
 /// <see cref="AgentCallKind"/> から観測用文字列への対応表（観測側の関心事）。
-/// 文字列は既存ログとの互換・分析のため、従来の値をそのまま維持する
-/// （ワーカーの役割名だけ、旧 "Executor" から "Worker" へ改名済み）。
+/// ログを継続して分析できるよう、出力する文字列は固定する。
 /// </summary>
 internal static class AgentCallKindObservation
 {

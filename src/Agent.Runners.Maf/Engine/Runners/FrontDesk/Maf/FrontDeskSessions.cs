@@ -31,8 +31,8 @@ namespace Agent.Core.Engine.Runners.FrontDesk.Maf;
 /// セッションは入口・相手（会話キー）ごとに分けて文脈を混ぜない
 /// （会話層の分離は Issue #33）。人格（persona.md、無ければ既定）と
 /// 共有ナレッジは入口によらず共通で、使えるツールだけ入口設定で絞る。
-/// 保存ファイルも会話ごとに分け、画面チャット分は従来の
-/// front-session.json を引き継ぐ。チャットはサイクル実行中にも呼ばれる。
+/// 保存ファイルも会話ごとに分け、画面チャットには front-session.json を使う。
+/// チャットはサイクル実行中にも呼ばれる。
 /// </summary>
 internal sealed class FrontDeskSessions
 {
@@ -57,9 +57,6 @@ internal sealed class FrontDeskSessions
     /// 窓口セッション保存形式の版。指示文やプロンプト構成を大きく変えたら
     /// 上げ、古い履歴（状況報告モードに寄った文脈等）を引き継がないようにする。
     /// </summary>
-    // 版3: 状態スナップショットの常時差し込みを廃止（Issue #43 追加修正）。
-    // 版2までの履歴にはスナップショット全文が積み上がっており、そのまま
-    // 引き継ぐと状況説明モードが残るため、新規セッションで始める
     private const int FrontSessionVersion = 3;
 
     /// <summary>

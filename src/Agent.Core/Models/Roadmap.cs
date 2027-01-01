@@ -48,7 +48,7 @@ public sealed class Roadmap
     public List<RoadmapStep> Steps { get; set; } = new();
     /// <summary>
     /// プランナーが自律適用した軽微な改訂の記録（理由と変更概要）。
-    /// 旧 state.json では空で、改訂が適用されるたびに追記される。
+    /// 改訂が適用されるたびに追記される。
     /// </summary>
     public List<RoadmapRevisionRecord> Revisions { get; set; } = new();
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.Now;

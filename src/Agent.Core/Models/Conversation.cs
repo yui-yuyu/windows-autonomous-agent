@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Agent.Core.Models;
 
 /// <summary>
@@ -9,9 +11,11 @@ namespace Agent.Core.Models;
 public sealed class ConversationOrigin
 {
     /// <summary>入口 Id（例: "screen"。将来のCLIアダプタは設定で増やす）。</summary>
+    [JsonRequired]
     public string ChannelId { get; set; } = ConversationChannels.ScreenChannelId;
 
     /// <summary>相手の Id（入口内での発信者・会話相手の識別子）。</summary>
+    [JsonRequired]
     public string ParticipantId { get; set; } = ConversationChannels.SupervisorParticipantId;
 
     /// <summary>セッションと会話履歴を分けるためのキー（入口＋相手）。</summary>
@@ -98,7 +102,7 @@ public static class ConversationChannels
     /// 状態に保存された入口設定から Id で引く。未登録の入口は、
     /// 画面以外は安全側（発信者許可リスト必須として全て弾く）ではなく、
     /// 登録されていない入口自体を受け付けない形にするため null を返す。
-    /// 画面チャットだけは未登録でも既定設定で使える（旧 state.json 互換）。
+    /// 画面チャットだけは未登録でも既定設定で使える。
     /// </summary>
     public static ConversationChannelConfig? Resolve(
         AgentState state, string channelId)

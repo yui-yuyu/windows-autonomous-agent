@@ -281,13 +281,13 @@ public sealed class AgentSettings
     /// <summary>
     /// 作業対象フォルダの解決結果。folders.json（exe と同じフォルダ →
     /// %AppData%\WindowsAutonomousAgent\ の順で探索。カレントは見ない）が
-    /// あればそれが正で、AGENT_WORK_ROOT とは併用しない。無ければ従来の
+    /// あればそれが正で、AGENT_WORK_ROOT とは併用しない。無ければ
     /// 作業ルート単一フォルダ。不正な項目は警告（Warnings）に出して無効化し、
-    /// 全滅なら従来の作業ルートへフォールバックする。初回解決時に読み込んで保持する
+    /// 全滅なら作業ルートへフォールバックする。初回解決時に読み込んで保持する
     /// （変更の反映は再起動）。
     /// </summary>
     public WorkFoldersConfig ResolvedWorkFolders =>
-        _workFolders ??= WorkFolders.Load(LegacyWorkRoot);
+        _workFolders ??= WorkFolders.Load(FallbackWorkRoot);
 
     /// <summary>
     /// 実際に使う作業ルート（主フォルダ）。folders.json が効いていればその
@@ -298,8 +298,8 @@ public sealed class AgentSettings
     /// </summary>
     public string ResolvedWorkRoot => ResolvedWorkFolders.Primary.Path;
 
-    /// <summary>folders.json が無い／無効な場合の従来の作業ルート。</summary>
-    private string LegacyWorkRoot
+    /// <summary>folders.json が無い／無効な場合の作業ルート。</summary>
+    private string FallbackWorkRoot
     {
         get
         {
@@ -432,7 +432,7 @@ public sealed class AgentSettings
     /// <summary>
     /// 会話（入口＋相手）単位の窓口セッションの保存先（Issue #33）。
     /// 入口・相手ごとに文脈を分けるため、保存ファイルも会話ごとに分ける。
-    /// 画面チャット（screen:supervisor）は従来の front-session.json を引き継ぐ。
+    /// 画面チャット（screen:supervisor）は front-session.json を使う。
     /// </summary>
     public string FrontSessionFilePathFor(string conversationKey) =>
         conversationKey == "screen:supervisor"

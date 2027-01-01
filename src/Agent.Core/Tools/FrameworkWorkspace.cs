@@ -4,7 +4,7 @@ using Agent.Core.Settings;
 namespace Agent.Core.Tools;
 
 /// <summary>
-/// 枠組み専用の作業フォルダ（Issue #35、置き場所は Issue #39 で移行）。
+/// 枠組み専用の作業フォルダ（Issue #35、#39）。
 /// sessions／logs／knowledge と同じ保存領域
 /// （既定 %AppData%\WindowsAutonomousAgent\frameworks、AGENT_FRAMEWORKS_ROOT で
 /// 変更可）の配下に枠組みごとのフォルダを作り、中間ファイルと成果物の

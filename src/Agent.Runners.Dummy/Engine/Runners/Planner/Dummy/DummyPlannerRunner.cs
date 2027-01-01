@@ -222,7 +222,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
     /// </summary>
     public Task<GoalFeasibilityJudgment> JudgeGoalFeasibilityAsync(
         ShortTermGoal goal,
-        IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
+        IReadOnlyList<GoalInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken) =>
         _session.RunTurnAsync(distribution =>
         {
@@ -235,7 +235,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
                 && !markerText.Contains("（往復上限）"))
             {
                 return Task.FromResult(new GoalFeasibilityJudgment(
-                    CriteriaFeasibilityDecision.Rejected,
+                    GoalFeasibilityDecision.Rejected,
                     "（ダミー判断）ファイル基本ツールの工夫で実現できるため、申告を退けてそのまま実行させます。",
                     TokenUsage.Zero));
             }
@@ -245,7 +245,7 @@ internal sealed class DummyPlannerRunner : IPlannerRunner
                     ? "成果物（Markdown）。ファイル基本ツールで作成・確認できる形にする"
                     : "結果の報告テキスト。ファイル基本ツールで確認できる形にする";
             return Task.FromResult(new GoalFeasibilityJudgment(
-                CriteriaFeasibilityDecision.RevisedCriteria,
+                GoalFeasibilityDecision.RevisedGoal,
                 "（ダミー判断）申告されたゴールは与えられたツールでは実現できないため、" +
                 "作業開始前の是正として実現可能な期待成果物へ修正します。",
                 TokenUsage.Zero,

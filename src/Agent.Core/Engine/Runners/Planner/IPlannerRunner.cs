@@ -82,13 +82,13 @@ public sealed record RoadmapRevisionProposal(
 
 /// <summary>
 /// ゴールの実現可能性の申告に対するプランナーの判断結果（Issue #27、#30 で再定義）。
-/// RevisedExpectedArtifact／RevisedRationale は Decision が RevisedCriteria
+/// RevisedExpectedArtifact／RevisedRationale は Decision が RevisedGoal
 /// （ゴール修正）のときの修正後の期待成果物・狙い、NewSkillName は Decision が
 /// ChangedSkill のときの変更後のスキル名（null は「スキル無し＝ファイル基本
 /// ツールのみ」への変更を表す）。
 /// </summary>
 public sealed record GoalFeasibilityJudgment(
-    CriteriaFeasibilityDecision Decision,
+    GoalFeasibilityDecision Decision,
     string Reason,
     TokenUsage Usage,
     string? RevisedExpectedArtifact = null,
@@ -178,10 +178,10 @@ public interface IPlannerRunner
     /// </summary>
     Task<GoalFeasibilityJudgment> JudgeGoalFeasibilityAsync(
         ShortTermGoal goal,
-        IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
+        IReadOnlyList<GoalInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken)
         => Task.FromResult(new GoalFeasibilityJudgment(
-            CriteriaFeasibilityDecision.Rejected,
+            GoalFeasibilityDecision.Rejected,
             "この実装では実現可能性の判断を行わないため、申告を退けてそのまま実行させます。",
             TokenUsage.Zero));
 

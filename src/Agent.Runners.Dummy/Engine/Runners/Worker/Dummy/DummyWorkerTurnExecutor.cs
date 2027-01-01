@@ -40,11 +40,11 @@ internal sealed class DummyWorkerTurnExecutor
                            || markerText.Contains("（申告を退ける）"));
         if (declares)
         {
-            var declarations = new List<CriteriaInfeasibilityDeclaration>
+            var declarations = new List<GoalInfeasibilityDeclaration>
             {
                 new()
                 {
-                    Criterion = goal.ExpectedArtifact,
+                    Target = goal.ExpectedArtifact,
                     Reason = "（ダミー申告）与えられたツールではこのゴールを実現できません。",
                 },
             };

@@ -48,5 +48,5 @@ public sealed class ShortTermGoal
     /// ゴールの実現可能性の申告→プランナー判断の記録（Issue #27、#30 で再定義）。
     /// ゴールが作業開始前に是正された場合は、修正前後の期待成果物がここに残る。
     /// </summary>
-    public List<CriteriaFeasibilityRecord> FeasibilityRecords { get; set; } = new();
+    public List<GoalFeasibilityRecord> FeasibilityRecords { get; set; } = new();
 }

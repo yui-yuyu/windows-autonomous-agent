@@ -488,7 +488,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     /// </summary>
     public async Task<GoalFeasibilityJudgment> JudgeGoalFeasibilityAsync(
         ShortTermGoal goal,
-        IReadOnlyList<CriteriaInfeasibilityDeclaration> declarations,
+        IReadOnlyList<GoalInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken)
     {
         using var timingScope = AgentCallKind.PlannerFeasibility.BeginTimingScope();
@@ -506,7 +506,7 @@ internal sealed class PlannerRunner : IPlannerRunner
             - 短期ゴール: {goal.Title}（狙い: {goal.Rationale}／期待する成果物: {goal.ExpectedArtifact}）
             - 現在のスキル: {goal.SkillName ?? "（指定なし。ファイル基本ツールのみ）"}
             - 実行担当の申告:
-            {string.Join("\n", declarations.Select(d => $"- 「{d.Criterion}」: {d.Reason}"))}
+            {string.Join("\n", declarations.Select(d => $"- 「{d.Target}」: {d.Reason}"))}
             - ワーカーに渡る道具（スキルとツール）:
             {ToolCatalogBuilder.BuildWorkerCatalog(skills, _toolSetup)}
             共有ナレッジ（手続きの知恵・共通教訓）に書かれたツールの制約も判断材料にしてください。
@@ -540,7 +540,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         var parsedJudgment = TryParseFeasibilityJudgment(text, skills, _toolSetup);
         return parsedJudgment is null
             ? new GoalFeasibilityJudgment(
-                CriteriaFeasibilityDecision.Rejected,
+                GoalFeasibilityDecision.Rejected,
                 "実現可能性の判断応答を解釈できなかったため、安全側として申告を退けてそのまま実行させます。",
                 usage)
             : new GoalFeasibilityJudgment(
@@ -555,7 +555,7 @@ internal sealed class PlannerRunner : IPlannerRunner
     /// （GoalFeasibilityJudgment への組み立ては呼び出し側が行う）。
     /// </summary>
     private sealed record ParsedFeasibilityJudgment(
-        CriteriaFeasibilityDecision Decision,
+        GoalFeasibilityDecision Decision,
         string Reason,
         string? RevisedExpectedArtifact,
         string? RevisedRationale,
@@ -574,18 +574,18 @@ internal sealed class PlannerRunner : IPlannerRunner
         var decision = dto.Decision.Trim().ToLowerInvariant() switch
         {
             "revise_goal" or "revisedgoal" or "revise" =>
-                CriteriaFeasibilityDecision.RevisedCriteria,
+                GoalFeasibilityDecision.RevisedGoal,
             "change_skill" or "changedskill" or "change" =>
-                CriteriaFeasibilityDecision.ChangedSkill,
-            "reject" or "rejected" => CriteriaFeasibilityDecision.Rejected,
-            _ => (CriteriaFeasibilityDecision?)null,
+                GoalFeasibilityDecision.ChangedSkill,
+            "reject" or "rejected" => GoalFeasibilityDecision.Rejected,
+            _ => (GoalFeasibilityDecision?)null,
         };
         if (decision is null)
         {
             return null;
         }
         var skillName = string.IsNullOrWhiteSpace(dto.NewSkillName) ? null : dto.NewSkillName.Trim();
-        var ids = ValidateToolIds(decision == CriteriaFeasibilityDecision.ChangedSkill ? skillName : null,
+        var ids = ValidateToolIds(decision == GoalFeasibilityDecision.ChangedSkill ? skillName : null,
             dto.ToolIds, skills, setup);
         if (ids is null)
         {

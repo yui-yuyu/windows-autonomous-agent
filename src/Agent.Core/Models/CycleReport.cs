@@ -37,7 +37,7 @@ public sealed class CycleReport
     /// ゴールの実現可能性の申告→プランナー判断の記録（Issue #27、#30 で再定義）。
     /// 申告が無かったサイクルでは空。
     /// </summary>
-    public List<CriteriaFeasibilityRecord> CriteriaFeasibilityRecords { get; set; } = new();
+    public List<GoalFeasibilityRecord> GoalFeasibilityRecords { get; set; } = new();
     /// <summary>
     /// フェーズごとの作業内容とトークン消費の記録。
     /// </summary>

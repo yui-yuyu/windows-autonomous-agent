@@ -923,7 +923,7 @@ public sealed class GoalCycleEngine
         var attempts = new List<CycleAttempt>();
         _activeAttempts = attempts;
         var attemptsUsage = TokenUsage.Zero;
-        var feasibilityRecords = new List<CriteriaFeasibilityRecord>();
+        var feasibilityRecords = new List<GoalFeasibilityRecord>();
         var feasibilityRounds = 0;
         var feasibilityExhausted = false;
         string? feasibilityDirective = null;
@@ -954,11 +954,11 @@ public sealed class GoalCycleEngine
             _activeAttemptsUsage = attemptsUsage;
             Log?.Invoke($"[cycle {cycleNumber}] ゴールの実現可能性の申告（{feasibilityRounds} 回目）: " +
                         string.Join(" / ", declarations.Select(
-                            d => $"「{TruncateText(d.Criterion, 60)}」: {TruncateText(d.Reason, 80)}")));
+                            d => $"「{TruncateText(d.Target, 60)}」: {TruncateText(d.Reason, 80)}")));
             RecordPhase(phases, CyclePhaseKind.FeasibilityCheck, "ゴールの実現可能性確認", "ワーカー",
                 1, executingTiming, execution.Usage,
                 $"実現可能性の申告 {declarations.Count} 件: " +
-                string.Join(" / ", declarations.Select(d => $"「{TruncateText(d.Criterion, 60)}」")),
+                string.Join(" / ", declarations.Select(d => $"「{TruncateText(d.Target, 60)}」")),
                 execution.Steps?.Sum(step => step.DurationMilliseconds) ?? 0);
 
             var artifactBefore = goal.ExpectedArtifact;
@@ -967,16 +967,16 @@ public sealed class GoalCycleEngine
             {
                 // 往復上限: 判断を重ねず、確認待ち（提案形式）へ回す
                 feasibilityExhausted = true;
-                var exhaustedRecord = new CriteriaFeasibilityRecord
+                var exhaustedRecord = new GoalFeasibilityRecord
                 {
                     Round = feasibilityRounds,
                     Declarations = declarations,
-                    Decision = CriteriaFeasibilityDecision.Escalated,
+                    Decision = GoalFeasibilityDecision.Escalated,
                     DecisionReason =
                         $"申告→判断の往復上限（{_maxFeasibilityRounds} 回）に達したため、" +
                         "判断を重ねず確認待ち（提案形式）へ回しました。",
-                    CriteriaBefore = new List<string> { artifactBefore },
-                    CriteriaAfter = new List<string> { artifactBefore },
+                    ExpectedArtifactsBefore = new List<string> { artifactBefore },
+                    ExpectedArtifactsAfter = new List<string> { artifactBefore },
                     SkillBefore = skillBefore,
                     SkillAfter = skillBefore,
                 };
@@ -998,23 +998,23 @@ public sealed class GoalCycleEngine
             var decision = judgment.Decision;
             var decisionReason = judgment.Reason;
             var revisedArtifact = judgment.RevisedExpectedArtifact?.Trim();
-            if (decision == CriteriaFeasibilityDecision.RevisedCriteria
+            if (decision == GoalFeasibilityDecision.RevisedGoal
                 && string.IsNullOrWhiteSpace(revisedArtifact))
             {
-                decision = CriteriaFeasibilityDecision.Rejected;
+                decision = GoalFeasibilityDecision.Rejected;
                 decisionReason += "（修正後の期待成果物が空だったため、エンジン側で却下として扱いました）";
             }
-            if (decision == CriteriaFeasibilityDecision.ChangedSkill
+            if (decision == GoalFeasibilityDecision.ChangedSkill
                 && string.Equals(judgment.NewSkillName, goal.SkillName,
                     StringComparison.OrdinalIgnoreCase))
             {
-                decision = CriteriaFeasibilityDecision.Rejected;
+                decision = GoalFeasibilityDecision.Rejected;
                 decisionReason += "（変更後のスキルが現在と同じだったため、エンジン側で却下として扱いました）";
             }
 
             switch (decision)
             {
-                case CriteriaFeasibilityDecision.RevisedCriteria:
+                case GoalFeasibilityDecision.RevisedGoal:
                     goal.ExpectedArtifact = revisedArtifact!;
                     if (!string.IsNullOrWhiteSpace(judgment.RevisedRationale))
                     {
@@ -1027,7 +1027,7 @@ public sealed class GoalCycleEngine
                         $"狙い: {goal.Rationale}\n" +
                         "この修正後のゴールで実行してください。";
                     break;
-                case CriteriaFeasibilityDecision.ChangedSkill:
+                case GoalFeasibilityDecision.ChangedSkill:
                     goal.SkillName = judgment.NewSkillName;
                     goal.ToolIds = judgment.ToolIds.ToList();
                     feasibilityDirective =
@@ -1047,14 +1047,14 @@ public sealed class GoalCycleEngine
             // 明示され、スキル変更時は実行側が履歴を保持したままエージェント
             // （指示＋ツール）だけを作り直す
 
-            var record = new CriteriaFeasibilityRecord
+            var record = new GoalFeasibilityRecord
             {
                 Round = feasibilityRounds,
                 Declarations = declarations,
                 Decision = decision,
                 DecisionReason = decisionReason,
-                CriteriaBefore = new List<string> { artifactBefore },
-                CriteriaAfter = new List<string> { goal.ExpectedArtifact },
+                ExpectedArtifactsBefore = new List<string> { artifactBefore },
+                ExpectedArtifactsAfter = new List<string> { goal.ExpectedArtifact },
                 SkillBefore = skillBefore,
                 SkillAfter = goal.SkillName,
             };
@@ -1189,7 +1189,7 @@ public sealed class GoalCycleEngine
             VerificationEvidence = goal.Evidence.ToList(),
             DirectionCheck = directionRecord,
             Attempts = attempts,
-            CriteriaFeasibilityRecords = feasibilityRecords,
+            GoalFeasibilityRecords = feasibilityRecords,
             Phases = phases,
             ProgressNote = $"長期ゴール『{Fw.Goal.Title}』へ1サイクル前進（通算 {cycleNumber} サイクル）。",
             RoadmapStepId = goal.RoadmapStepId,
@@ -1822,26 +1822,26 @@ public sealed class GoalCycleEngine
     /// 空の申告と重複を取り除き、理由が空の申告は落とす（根拠の無い申告で
     /// ゴールを緩める口にしないため）。
     /// </summary>
-    private static List<CriteriaInfeasibilityDeclaration> FilterFeasibilityDeclarations(
-        IReadOnlyList<CriteriaInfeasibilityDeclaration>? declarations)
+    private static List<GoalInfeasibilityDeclaration> FilterFeasibilityDeclarations(
+        IReadOnlyList<GoalInfeasibilityDeclaration>? declarations)
     {
-        var filtered = new List<CriteriaInfeasibilityDeclaration>();
+        var filtered = new List<GoalInfeasibilityDeclaration>();
         if (declarations is null)
         {
             return filtered;
         }
         foreach (var declaration in declarations)
         {
-            var target = declaration.Criterion?.Trim() ?? string.Empty;
+            var target = declaration.Target?.Trim() ?? string.Empty;
             var reason = declaration.Reason?.Trim() ?? string.Empty;
             if (target.Length == 0 || reason.Length == 0
-                || filtered.Any(d => d.Criterion == target))
+                || filtered.Any(d => d.Target == target))
             {
                 continue;
             }
-            filtered.Add(new CriteriaInfeasibilityDeclaration
+            filtered.Add(new GoalInfeasibilityDeclaration
             {
-                Criterion = target,
+                Target = target,
                 Reason = reason,
             });
         }
@@ -1849,12 +1849,12 @@ public sealed class GoalCycleEngine
     }
 
     /// <summary>実現可能性の判断の表示名。</summary>
-    public static string FeasibilityDecisionLabel(CriteriaFeasibilityDecision decision) => decision switch
+    public static string FeasibilityDecisionLabel(GoalFeasibilityDecision decision) => decision switch
     {
-        CriteriaFeasibilityDecision.RevisedCriteria => "ゴールを修正",
-        CriteriaFeasibilityDecision.ChangedSkill => "スキル（ツール）を変更",
-        CriteriaFeasibilityDecision.Rejected => "申告を却下",
-        CriteriaFeasibilityDecision.Escalated => "往復上限のため確認待ちへ",
+        GoalFeasibilityDecision.RevisedGoal => "ゴールを修正",
+        GoalFeasibilityDecision.ChangedSkill => "スキル（ツール）を変更",
+        GoalFeasibilityDecision.Rejected => "申告を却下",
+        GoalFeasibilityDecision.Escalated => "往復上限のため確認待ちへ",
         _ => decision.ToString(),
     };
 
@@ -1863,7 +1863,7 @@ public sealed class GoalCycleEngine
     /// 申告と判断の経過・残る論点・推奨案の形にする。
     /// </summary>
     private static string BuildFeasibilityEscalation(
-        IReadOnlyList<CriteriaFeasibilityRecord> records)
+        IReadOnlyList<GoalFeasibilityRecord> records)
     {
         var lines = new List<string>
         {
@@ -1876,7 +1876,7 @@ public sealed class GoalCycleEngine
             lines.Add($"- {record.Round}回目: {FeasibilityDecisionLabel(record.Decision)}" +
                       $"（{TruncateForEscalation(record.DecisionReason)}）");
             lines.AddRange(record.Declarations.Select(d =>
-                $"  - 申告: 「{TruncateForEscalation(d.Criterion)}」: {TruncateForEscalation(d.Reason)}"));
+                $"  - 申告: 「{TruncateForEscalation(d.Target)}」: {TruncateForEscalation(d.Reason)}"));
         }
         lines.Add("【残る論点】");
         lines.Add("現在のゴール（期待する成果物）とスキル（使えるツール）の組み合わせでは、" +

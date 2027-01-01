@@ -585,11 +585,11 @@ public partial class MainWindow : System.Windows.Window
         }
         lines.Add("証拠（成果物の所在）:");
         lines.AddRange(report.VerificationEvidence.Select(e => $"- {e}"));
-        if (report.CriteriaFeasibilityRecords.Count > 0)
+        if (report.GoalFeasibilityRecords.Count > 0)
         {
             lines.Add("");
             lines.Add("■ ゴールの実現可能性（申告と判断）");
-            lines.AddRange(report.CriteriaFeasibilityRecords.SelectMany(FormatFeasibilityLines));
+            lines.AddRange(report.GoalFeasibilityRecords.SelectMany(FormatFeasibilityLines));
         }
         if (report.Attempts.Count == 1 && report.Attempts[0].Steps.Count > 0)
         {
@@ -799,7 +799,7 @@ public partial class MainWindow : System.Windows.Window
     /// 実現可能性の申告→判断1回分を、報告詳細とゴールツリーで読める形に整形する
     /// （Issue #27、#30 で再定義）。ゴールが修正された場合は修正前後の期待成果物を並べる。
     /// </summary>
-    private static List<string> FormatFeasibilityLines(CriteriaFeasibilityRecord record)
+    private static List<string> FormatFeasibilityLines(GoalFeasibilityRecord record)
     {
         var lines = new List<string>
         {
@@ -807,15 +807,15 @@ public partial class MainWindow : System.Windows.Window
             $"（{record.DecisionReason}）",
         };
         lines.AddRange(record.Declarations.Select(d =>
-            $"  申告: 「{d.Criterion}」: {d.Reason}"));
-        if (record.Decision == CriteriaFeasibilityDecision.RevisedCriteria)
+            $"  申告: 「{d.Target}」: {d.Reason}"));
+        if (record.Decision == GoalFeasibilityDecision.RevisedGoal)
         {
             lines.Add("  修正前の期待成果物:");
-            lines.AddRange(record.CriteriaBefore.Select(c => $"  - {c}"));
+            lines.AddRange(record.ExpectedArtifactsBefore.Select(c => $"  - {c}"));
             lines.Add("  修正後の期待成果物:");
-            lines.AddRange(record.CriteriaAfter.Select(c => $"  - {c}"));
+            lines.AddRange(record.ExpectedArtifactsAfter.Select(c => $"  - {c}"));
         }
-        if (record.Decision == CriteriaFeasibilityDecision.ChangedSkill)
+        if (record.Decision == GoalFeasibilityDecision.ChangedSkill)
         {
             lines.Add($"  スキル: {record.SkillBefore ?? "（指定なし）"} → {record.SkillAfter ?? "（指定なし）"}");
         }
@@ -1248,7 +1248,7 @@ public partial class MainWindow : System.Windows.Window
         }
         // ゴールの実現可能性の申告と判断（Issue #27、#30 で再定義）。フェーズノードにも
         // 出るが、修正前後の期待成果物まで見えるよう専用ノードもぶら下げる
-        foreach (var record in report.CriteriaFeasibilityRecords)
+        foreach (var record in report.GoalFeasibilityRecords)
         {
             node.Items.Add(new System.Windows.Controls.TreeViewItem
             {

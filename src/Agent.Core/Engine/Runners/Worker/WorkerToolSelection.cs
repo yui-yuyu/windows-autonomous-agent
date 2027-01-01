@@ -21,9 +21,9 @@ internal sealed record WorkerToolSelection(
         {
             const string summary = "計画指定の追加ツールが使用できないため、再計画を求めます（作業は未開始）。";
             notes.Insert(0, summary);
-            var declaration = new CriteriaInfeasibilityDeclaration
+            var declaration = new GoalInfeasibilityDeclaration
             {
-                Criterion = string.IsNullOrWhiteSpace(goal.ExpectedArtifact) ? "計画指定の追加ツール" : goal.ExpectedArtifact,
+                Target = string.IsNullOrWhiteSpace(goal.ExpectedArtifact) ? "計画指定の追加ツール" : goal.ExpectedArtifact,
                 Reason = string.Join(Environment.NewLine, notes),
             };
             return new(skill, [], notes, new ExecutionResult(

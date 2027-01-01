@@ -18,7 +18,7 @@ public sealed record ExecutionResult(
     IReadOnlyList<string> Evidence,
     TokenUsage Usage,
     IReadOnlyList<AttemptStep>? Steps = null,
-    IReadOnlyList<CriteriaInfeasibilityDeclaration>? GoalInfeasibility = null);
+    IReadOnlyList<GoalInfeasibilityDeclaration>? GoalInfeasibility = null);
 
 /// <summary>
 /// ワーカーの境界（Issue #53）。短期ゴールの実行を担う。

@@ -93,7 +93,7 @@ internal sealed class WorkerRunner : IWorkerRunner
         bool Succeeded,
         string Summary,
         IReadOnlyList<string> Evidence,
-        IReadOnlyList<CriteriaInfeasibilityDeclaration>? Declarations);
+        IReadOnlyList<GoalInfeasibilityDeclaration>? Declarations);
 
     /// <summary>実行応答（JSON）をパースする。解釈できなければ null。</summary>
     private static ParsedExecutionResponse? TryParseExecutionResponse(string text)
@@ -106,9 +106,9 @@ internal sealed class WorkerRunner : IWorkerRunner
             return null;
         }
         var declarations = dto.InfeasibleGoal?
-            .Select(d => new CriteriaInfeasibilityDeclaration
+            .Select(d => new GoalInfeasibilityDeclaration
             {
-                Criterion = d.Target!.Trim(),
+                Target = d.Target!.Trim(),
                 Reason = d.Reason?.Trim() ?? string.Empty,
             })
             .ToList();

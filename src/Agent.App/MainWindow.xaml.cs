@@ -75,17 +75,18 @@ public partial class MainWindow : System.Windows.Window
         // 組み立て側で生成してランナーへ注入し、購読もこちらで行う
         // （Issue #53 続き）。計測ログファイルへの追記もこの観測先が担う
         var observer = new RunnerEventHub(_settings.LogDirectory);
-        IAgentRunner runner = _settings.HasModelConfiguration
+        var useMaf = _settings.HasModelConfiguration;
+        RunnerSet runners = useMaf
             ? new MafAgentRunner(
-                _settings, observer, toolSetup: _toolSetup, knowledgeStore: _knowledge)
-            : new DummyAgentRunner(observer, _knowledge, _settings, _toolSetup);
-        if (runner is MafAgentRunner)
+                _settings, observer, toolSetup: _toolSetup, knowledgeStore: _knowledge).GetRunnerSet()
+            : new DummyAgentRunner(observer, _knowledge, _settings, _toolSetup).GetRunnerSet();
+        if (useMaf)
         {
             // 継続セッションの診断（復元失敗・保存失敗等）を画面にも出す
             observer.DiagnosticLog += message => Dispatcher.Invoke(
                 () => StatusText.Text = $"状態: {message}");
         }
-        _runnerName = runner is MafAgentRunner
+        _runnerName = useMaf
             ? _settings.ResolvedModelProvider == ModelProvider.MetaModelApi
                 ? $"MAF（Meta Model API / {_settings.ResolvedMetaModel}）"
                 : "MAF（Azure OpenAI）"
@@ -95,34 +96,28 @@ public partial class MainWindow : System.Windows.Window
         // 利用側へは役割別インターフェースだけを渡す（Issue #53）。
         // プランナー／ワーカーは枠組みごとのインスタンスのため、
         // エンジンとブリッジへはレジストリを渡し、対象枠組みのものを
-        // 都度取得させる。検証者・整理役は複合ファサードが直接担い、
+        // 都度取得させる。検証者・整理役はそれぞれ直接渡し、
         // 途中経過イベントは観測先（RunnerEventHub）から購読する
         _engine = new GoalCycleEngine(
-            frameworkRunners: runner, verifier: runner,
-            curator: runner, runnerEvents: observer,
+            frameworkRunners: runners.FrameworkRunners,
+            verifier: runners.Verifier,
+            curator: runners.Curator, runnerEvents: observer,
             _state, _settings.ResolvedMaxFeasibilityRounds,
             stagnationCycleLimit: _settings.ResolvedStagnationCycleLimit,
             frameworksRoot: _settings.ResolvedFrameworksRoot);
         // 窓口の枠組みツール（Phase C）: 状態への作用はブリッジ経由でエンジン／
-        // 状態ストアを通す。ランナーへ作用先として設定し、窓口セッションの
+        // 状態ストアを通す。窓口ランナーの生成時に作用先を渡し、窓口セッションの
         // 関数ツール（MAF）／ダミーのツール相当経路から使えるようにする
         var frontActions = new FrontDeskActionBridge(
-            _engine, runner, _settings.ResolvedWorkFolders.Summary);
-        if (runner is MafAgentRunner maf)
-        {
-            maf.FrontDeskActions = frontActions;
-        }
-        else if (runner is DummyAgentRunner dummy)
-        {
-            dummy.FrontDeskActions = frontActions;
-        }
+            _engine, runners.FrameworkRunners, _settings.ResolvedWorkFolders.Summary);
+        var frontDeskRunner = runners.CreateFrontDesk(frontActions);
         // 会話層（Phase C、汎用化は Issue #33）: 入口アダプタと作業層の仲介役。
         // 画面チャットは入口の1実装（デバッグ・観測用）として登録し、
         // 完了・確認待ち・エラー時の報告は依頼を受けた入口へ配達される
         // 受信箱・送信箱の状態遷移ごとに保存し、処理途中で落ちても
         // 未処理・未配達を再起動後に再開できるようにする（Issue #41）
         _frontDesk = new FrontDeskService(
-            runner, _engine, frontActions, persistAsync: SaveStateAsync);
+            frontDeskRunner, _engine, frontActions, persistAsync: SaveStateAsync);
         _frontDesk.RegisterAdapter(new ScreenConversationAdapter(
             (_, _) => Dispatcher.BeginInvoke(RefreshChatList)));
         _frontDesk.ReportDelivered += delivered => Dispatcher.BeginInvoke(async () =>

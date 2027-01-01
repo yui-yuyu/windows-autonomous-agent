@@ -8,13 +8,13 @@ namespace Agent.Core.Engine.Runners.Worker.Dummy;
 /// <summary>
 /// 読み込み済みの文脈に応じてワーカーの１ターンを再現する（Issue #53 続き）。
 /// </summary>
-internal sealed class DummyWorkerTurnExecutor
+internal sealed class DummyWorkerTurnHandler
 {
     private readonly IAgentCallObserver _observer;
     private readonly DummyCallMeasurement _measurement;
     private readonly GoalFramework _framework;
 
-    internal DummyWorkerTurnExecutor(
+    internal DummyWorkerTurnHandler(
         IAgentCallObserver observer, DummyCallMeasurement measurement, GoalFramework framework)
     {
         _observer = observer;
@@ -22,11 +22,13 @@ internal sealed class DummyWorkerTurnExecutor
         _framework = framework;
     }
 
-    internal ExecutionResult Execute(
-        ShortTermGoal goal, string? feasibilityDirective,
-        AgentCallKind kind, string contextLabel, int knowledgeLength)
+    internal Task<ExecutionResult> HandleAsync(
+        DummyWorkerTurnContext context, CancellationToken cancellationToken)
     {
-        _measurement.Measure(kind, _framework, knowledgeLength,
+        var goal = context.Goal;
+        var feasibilityDirective = context.FeasibilityDirective;
+        var contextLabel = context.Prepared.ContextLabel;
+        _measurement.Measure(context.Prepared.Kind, _framework, context.KnowledgeLength,
             goal.Title.Length + goal.ExpectedArtifact.Length);
         // ゴールの実現可能性の申告の決定的再現（Issue #27、#30 で再定義）:
         // 実行冒頭に、タイトル／期待成果物へマーカー付きのゴールがあれば作業を
@@ -48,13 +50,13 @@ internal sealed class DummyWorkerTurnExecutor
                     Reason = "（ダミー申告）与えられたツールではこのゴールを実現できません。",
                 },
             };
-            return new ExecutionResult(
+            return Task.FromResult(new ExecutionResult(
                 Succeeded: false,
                 Summary: "（ダミー実行）ゴールの実現可能性を申告しました（作業は未開始）。",
                 Evidence: Array.Empty<string>(),
                 Usage: TokenUsage.Zero,
                 Steps: Array.Empty<AttemptStep>(),
-                GoalInfeasibility: declarations);
+                GoalInfeasibility: declarations));
         }
         // 記録は作業ログファイルではなく枠組みメモへ残す（Issue #44。
         // 本物のワーカーが framework_note_append を呼ぶ経路の決定的な再現）
@@ -74,7 +76,21 @@ internal sealed class DummyWorkerTurnExecutor
         {
             _observer.OnStepRecorded(step);
         }
-        return result;
+        NotifyCompleted();
+        return Task.FromResult(result);
+    }
+
+    private void NotifyCompleted()
+    {
+        // ダミーは API を呼ばない（使用量 0）。ライブ更新の配線確認のため完了通知だけ出す
+        try
+        {
+            _observer.OnApiCallCompleted(TokenUsage.Zero);
+        }
+        catch
+        {
+            // 通知の失敗で実行を止めない
+        }
     }
 
     /// <summary>ツリー表示を Azure 無しで試せるよう、決まったダミーステップを組み立てる。</summary>

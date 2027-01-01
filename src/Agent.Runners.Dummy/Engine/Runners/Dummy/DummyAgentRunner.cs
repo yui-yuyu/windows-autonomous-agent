@@ -86,9 +86,11 @@ public sealed class DummyAgentRunner : IAgentRunner
             },
             framework =>
             {
-                var session = new DummyWorkerSession(framework, settings ?? new AgentSettings(), toolSetup);
-                var turnExecutor = new DummyWorkerTurnExecutor(safeObserver, measurement, framework);
-                return (new DummyWorkerRunner(safeObserver, distributor, turnExecutor, framework, session), session);
+                var session = new DummyWorkerSession(framework);
+                var runner = DummyWorkerTurnPipelineFactory.Create(
+                    settings ?? new AgentSettings(), framework, safeObserver, measurement,
+                    distributor, toolSetup, session);
+                return (runner, session);
             });
         _frontDesk = new DummyFrontDeskRunner(
             knowledgeStore, safeObserver, distributor, measurement, new ConversationSessions());

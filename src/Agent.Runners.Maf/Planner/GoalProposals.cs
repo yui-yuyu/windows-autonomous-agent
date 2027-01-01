@@ -1,3 +1,4 @@
+using Agent.Core.Engine.Diagnostics;
 using Agent.Core.Engine.Runners.Planner;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Models;
@@ -16,7 +17,7 @@ internal sealed class GoalProposals(
     internal async Task<ProposalsResult> ProposeShortTermGoalsAsync(
         CancellationToken cancellationToken)
     {
-        using var timingScope = AgentCallKind.PlannerProposal.BeginTimingScope();
+        using var timingScope = TimingScope.Begin(AgentCallKind.PlannerProposal);
         var backlog = _framework.Backlog
             .Where(i => i.Status == BacklogItemStatus.Pending)
             .OrderBy(i => i.Priority)

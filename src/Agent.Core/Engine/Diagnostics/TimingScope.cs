@@ -1,3 +1,5 @@
+using Agent.Core.Engine.Runners.Shared;
+
 namespace Agent.Core.Engine.Diagnostics;
 
 /// <summary>
@@ -41,6 +43,13 @@ internal sealed class TimingScope : IDisposable
 
     /// <summary>現在開いているスコープ。無ければ null。</summary>
     internal static TimingScope? Current => CurrentScope.Value;
+
+    /// <summary>呼び出し種別に対応する計測スコープを開く。</summary>
+    internal static TimingScope Begin(AgentCallKind kind)
+    {
+        var observation = kind.Observation();
+        return Begin(observation.TimingRole, observation.TimingOperation);
+    }
 
     /// <summary>役割・操作種別を宣言してスコープを開く。</summary>
     public static TimingScope Begin(string role, string operation) => new(role, operation);

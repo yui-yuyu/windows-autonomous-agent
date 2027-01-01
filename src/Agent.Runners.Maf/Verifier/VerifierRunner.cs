@@ -1,3 +1,4 @@
+using Agent.Core.Engine.Diagnostics;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Engine.Runners.Verifier;
 using Agent.Core.Engine.Runners.Worker;
@@ -37,7 +38,7 @@ internal sealed class VerifierRunner : IVerifierRunner
         GoalFramework framework, ShortTermGoal goal, ExecutionResult result,
         CancellationToken cancellationToken)
     {
-        using var timingScope = AgentCallKind.VerifierDirectionCheck.BeginTimingScope();
+        using var timingScope = TimingScope.Begin(AgentCallKind.VerifierDirectionCheck);
         var step = goal.RoadmapStepId is not null
             ? framework.Roadmap?.Steps.FirstOrDefault(st => st.Id == goal.RoadmapStepId)
             : null;

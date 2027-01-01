@@ -1,3 +1,4 @@
+using Agent.Core.Engine.Diagnostics;
 using Agent.Core.Engine.Runners.Planner;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Models;
@@ -26,7 +27,7 @@ internal sealed class FeasibilityJudgment(
         IReadOnlyList<GoalInfeasibilityDeclaration> declarations,
         CancellationToken cancellationToken)
     {
-        using var timingScope = AgentCallKind.PlannerFeasibility.BeginTimingScope();
+        using var timingScope = TimingScope.Begin(AgentCallKind.PlannerFeasibility);
         var skills = SkillLoader.Scan(_settings.ResolvedSkillsRoot);
         var body = $"""
             短期ゴールの実行冒頭に、実行担当から「与えられたツールではゴール自体を

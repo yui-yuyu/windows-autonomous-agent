@@ -1,3 +1,4 @@
+using Agent.Core.Engine.Diagnostics;
 using Agent.Core.Engine.Runners.Planner;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Models;
@@ -13,7 +14,7 @@ internal sealed class RoadmapEvaluation(
     internal async Task<RoadmapEvaluationResult> EvaluateRoadmapAsync(
         CycleReport report, CancellationToken cancellationToken)
     {
-        using var timingScope = AgentCallKind.PlannerRoadmapEvaluation.BeginTimingScope();
+        using var timingScope = TimingScope.Begin(AgentCallKind.PlannerRoadmapEvaluation);
         var roadmap = _framework.Roadmap
             ?? throw new InvalidOperationException("ロードマップが無いため評価できません。");
         var goal = _framework.Goal;

@@ -1,3 +1,4 @@
+using Agent.Core.Engine.Diagnostics;
 using Agent.Core.Engine.Runners.Curator;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Knowledge;
@@ -37,7 +38,7 @@ internal sealed class CuratorRunner : ICuratorRunner
     public async Task<KnowledgeCurationResult> CurateKnowledgeAsync(
         CancellationToken cancellationToken)
     {
-        using var timingScope = AgentCallKind.CuratorKnowledgeCuration.BeginTimingScope();
+        using var timingScope = TimingScope.Begin(AgentCallKind.CuratorKnowledgeCuration);
         var categories = _knowledge.ListCategories();
         var section = _distributor.CuratorSection(categories);
         var prompt = $"""

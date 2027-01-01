@@ -1,3 +1,4 @@
+using Agent.Core.Engine.Diagnostics;
 using Agent.Core.Engine.Runners;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Models;

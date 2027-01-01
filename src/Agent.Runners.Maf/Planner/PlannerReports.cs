@@ -1,3 +1,4 @@
+using Agent.Core.Engine.Diagnostics;
 using Agent.Core.Engine.Runners;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Models;
@@ -10,7 +11,7 @@ internal sealed class PlannerReports(
     internal async Task<TokenUsage> ReportCycleResultAsync(
         CycleReport report, CancellationToken cancellationToken)
     {
-        using var timingScope = AgentCallKind.PlannerCycleReport.BeginTimingScope();
+        using var timingScope = TimingScope.Begin(AgentCallKind.PlannerCycleReport);
         // サイクル結果をプランナーへ「報告」として投入し、文脈に蓄積させる。
         // 次の提案・評価はこの報告と、必要に応じて file_read で確認した成果物を踏まえて行われる。
         // 投入に失敗してもサイクルは止めない（状態プロンプト側で事実は次回も渡る）。
@@ -48,7 +49,7 @@ internal sealed class PlannerReports(
     internal async Task<TokenUsage> ReportSupervisorInstructionAsync(
         SupervisorInstruction instruction, CancellationToken cancellationToken)
     {
-        using var timingScope = AgentCallKind.PlannerSupervisorInstruction.BeginTimingScope();
+        using var timingScope = TimingScope.Begin(AgentCallKind.PlannerSupervisorInstruction);
         // 上司役の指示をプランナーへ投入し、以後の提案・評価の文脈に蓄積させる
         // （サイクル結果報告と同じ流儀）。指示の正本は状態ストア側にあり、
         // 投入に失敗してもサイクルやチャットは止めない。

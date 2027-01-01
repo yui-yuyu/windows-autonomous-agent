@@ -1,3 +1,4 @@
+using Agent.Core.Engine.Diagnostics;
 using Agent.Core.Engine.Runners.Planner;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Models;
@@ -13,7 +14,7 @@ internal sealed class RoadmapCreation(
     internal async Task<RoadmapCreationResult> CreateRoadmapAsync(
         CancellationToken cancellationToken)
     {
-        using var timingScope = AgentCallKind.PlannerRoadmap.BeginTimingScope();
+        using var timingScope = TimingScope.Begin(AgentCallKind.PlannerRoadmap);
         var goal = _framework.Goal;
         var body = $"""
             次の長期ゴールを、達成までのロードマップに分解してください。

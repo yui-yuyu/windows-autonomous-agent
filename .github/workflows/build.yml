@@ -3,6 +3,7 @@ name: build
 on:
   push:
     branches: [ main ]
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -18,6 +19,9 @@ jobs:
 
       - name: Build
         run: dotnet build -c Release
+
+      - name: Test
+        run: dotnet test -c Release --no-build
 
       - name: Publish Agent.App (win-x64)
         run: dotnet publish src/Agent.App/Agent.App.csproj -c Release -r win-x64 --self-contained false -o publish

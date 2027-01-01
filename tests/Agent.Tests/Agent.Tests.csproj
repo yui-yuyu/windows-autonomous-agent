@@ -1,0 +1,33 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <OutputType>Exe</OutputType>
+    <TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>
+    <UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" Version="3.2.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Agent.Core\Agent.Core.csproj" />
+    <ProjectReference Include="..\..\src\Agent.Runners.Dummy\Agent.Runners.Dummy.csproj" />
+  </ItemGroup>
+
+  <!-- ローカル SDK でもテストを起動元の dotnet で実行する。ビルド時は xUnit が apphost を必要とする。 -->
+  <Target Name="RunTestsWithDotnetHost" BeforeTargets="InvokeTestingPlatform">
+    <PropertyGroup>
+      <UseAppHost>false</UseAppHost>
+    </PropertyGroup>
+  </Target>
+
+</Project>

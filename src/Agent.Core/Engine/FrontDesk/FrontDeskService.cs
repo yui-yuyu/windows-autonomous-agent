@@ -940,8 +940,15 @@ public sealed class FrontDeskService
         }
     }
 
+    // 手動で受信箱を処理するテストでは、背景ワーカーとの競合を避ける。
+    internal bool UseBackgroundWorker { get; init; } = true;
+
     private void StartWorker()
     {
+        if (!UseBackgroundWorker)
+        {
+            return;
+        }
         lock (_stateLock)
         {
             if (_workerTask is { IsCompleted: false })

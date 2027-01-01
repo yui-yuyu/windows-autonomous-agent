@@ -71,7 +71,7 @@ public static class DummyRunnerFactory
             framework =>
             {
                 var session = new DummyPlannerSession(framework);
-                return (new DummyPlannerRunner(distributor, measurement, framework, session), session);
+                return (DummyPlannerTurnPipelineFactory.Create(distributor, measurement, framework, session), session);
             },
             framework =>
             {

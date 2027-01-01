@@ -1,7 +1,8 @@
 using System.Text.Json.Nodes;
 using Agent.Core.Engine.Cycle;
 using Agent.Core.Engine.FrontDesk;
-using Agent.Core.Engine.Runners.Prompts;
+using Agent.Core.Engine.Runners.Maf;
+using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
@@ -10,7 +11,7 @@ using Agent.Core.Tools;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 
-namespace Agent.Core.Engine.Runners.Maf.Sessions;
+namespace Agent.Core.Engine.Runners.FrontDesk.Maf;
 
 /// <summary>
 /// 窓口のセッション履歴の保存・復元（Phase C / Issue #13、切り分けは

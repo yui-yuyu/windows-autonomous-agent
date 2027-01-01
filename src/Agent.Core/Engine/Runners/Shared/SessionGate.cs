@@ -1,4 +1,4 @@
-namespace Agent.Core.Engine.Runners;
+namespace Agent.Core.Engine.Runners.Shared;
 
 /// <summary>履歴の復元から保存までを直列化し、失敗したターンの配布状態を破棄する。</summary>
 internal sealed class SessionGate

@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Agent.Core.Engine.Transport;
 
-namespace Agent.Core.Engine.Runners.Maf.Sessions;
+namespace Agent.Core.Engine.Runners.Maf;
 
 /// <summary>
 /// 継続セッション保存ファイルの共通部品（Issue #53 続き）。

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
+using Agent.Core.Engine.Runners.Shared;
 
-namespace Agent.Core.Engine.Runners;
+namespace Agent.Core.Engine.Runners.FrontDesk;
 
 /// <summary>窓口の会話ごとに直列化と配布状態を分ける。配達文はロックだけを共有する。</summary>
 internal sealed class ConversationSessions

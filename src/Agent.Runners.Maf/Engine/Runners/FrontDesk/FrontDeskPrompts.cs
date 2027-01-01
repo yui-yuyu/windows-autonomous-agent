@@ -1,7 +1,8 @@
+using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Settings;
 
 /// <summary>窓口の指示文（人格＋役割ルールの合成。Issue #51）。</summary>
-namespace Agent.Core.Engine.Runners.Prompts;
+namespace Agent.Core.Engine.Runners.FrontDesk;
 
 internal static class FrontDeskPrompts
 {

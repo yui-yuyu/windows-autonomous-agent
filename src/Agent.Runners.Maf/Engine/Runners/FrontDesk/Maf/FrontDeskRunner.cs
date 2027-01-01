@@ -1,13 +1,13 @@
 using Agent.Core.Engine.Cycle;
 using Agent.Core.Engine.FrontDesk;
-using Agent.Core.Engine.Runners.Maf.Sessions;
-using Agent.Core.Engine.Runners.Prompts;
+using Agent.Core.Engine.Runners.Maf;
+using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 using Agent.Core.Settings;
 
-namespace Agent.Core.Engine.Runners.Maf;
+namespace Agent.Core.Engine.Runners.FrontDesk.Maf;
 
 /// <summary>
 /// 窓口（会話と報告配達文生成）の MAF 実装。セッション履歴の保存・復元と

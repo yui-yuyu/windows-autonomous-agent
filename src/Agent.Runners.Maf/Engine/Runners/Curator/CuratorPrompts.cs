@@ -1,5 +1,5 @@
 /// <summary>ナレッジ整理役の指示文。</summary>
-namespace Agent.Core.Engine.Runners.Prompts;
+namespace Agent.Core.Engine.Runners.Curator;
 
 internal static class CuratorPrompts
 {

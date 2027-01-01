@@ -1,11 +1,12 @@
-using Agent.Core.Engine.Runners.Prompts;
+using Agent.Core.Engine.Runners.Maf;
+using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Settings;
 using Agent.Core.Tools;
 using Microsoft.Extensions.AI;
 
-namespace Agent.Core.Engine.Runners.Maf;
+namespace Agent.Core.Engine.Runners.Curator.Maf;
 
 /// <summary>ナレッジ整理役の MAF 実装。</summary>
 internal sealed class CuratorRunner : ICuratorRunner

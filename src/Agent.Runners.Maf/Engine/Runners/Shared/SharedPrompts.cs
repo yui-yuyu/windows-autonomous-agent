@@ -3,7 +3,7 @@
 /// 書き写すと、片方だけ直してズレるため、共通部分はここに1箇所だけ置いて
 /// 各役割の指示文から参照する。
 /// </summary>
-namespace Agent.Core.Engine.Runners.Prompts;
+namespace Agent.Core.Engine.Runners.Shared;
 
 internal static class SharedPrompts
 {

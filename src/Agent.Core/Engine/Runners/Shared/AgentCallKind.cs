@@ -1,6 +1,6 @@
 using Agent.Core.Engine.Transport;
 
-namespace Agent.Core.Engine.Runners;
+namespace Agent.Core.Engine.Runners.Shared;
 
 /// <summary>
 /// エージェント名・役割名の正本（Issue #53 続き）。

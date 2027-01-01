@@ -1,5 +1,7 @@
+using Agent.Core.Engine.Runners.Shared;
+
 /// <summary>検証者（方向確認）の指示文。</summary>
-namespace Agent.Core.Engine.Runners.Prompts;
+namespace Agent.Core.Engine.Runners.Verifier;
 
 internal static class VerifierPrompts
 {

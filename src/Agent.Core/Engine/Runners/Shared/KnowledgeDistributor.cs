@@ -1,7 +1,7 @@
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 
-namespace Agent.Core.Engine.Runners;
+namespace Agent.Core.Engine.Runners.Shared;
 
 /// <summary>配布内容を決め、プロンプト準備時に通知する。単発呼び出しには状態を渡さない。</summary>
 internal sealed class KnowledgeDistributor(KnowledgeStore? knowledge, IAgentCallObserver observer)

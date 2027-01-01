@@ -1,4 +1,4 @@
-namespace Agent.Core.Engine.Runners;
+namespace Agent.Core.Engine.Runners.Shared;
 
 /// <summary>セッションの直列化区間でのみ使う。保存ファイルには含めない。</summary>
 internal sealed class KnowledgeDistributionState

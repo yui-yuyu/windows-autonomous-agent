@@ -1,10 +1,11 @@
-using Agent.Core.Engine.Runners.Prompts;
+using Agent.Core.Engine.Runners.Maf;
+using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 using Agent.Core.Settings;
 
-namespace Agent.Core.Engine.Runners.Maf;
+namespace Agent.Core.Engine.Runners.Verifier.Maf;
 
 /// <summary>検証者（方向確認専任）の MAF 実装。</summary>
 internal sealed class VerifierRunner : IVerifierRunner

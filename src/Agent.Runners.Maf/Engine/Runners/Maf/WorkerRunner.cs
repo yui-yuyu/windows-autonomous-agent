@@ -1,4 +1,5 @@
 using Agent.Core.Engine.Runners.Maf.Sessions;
+using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Engine.Transport;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;

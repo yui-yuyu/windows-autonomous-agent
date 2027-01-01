@@ -141,4 +141,14 @@ public sealed class MafAgentRunner : IAgentRunner
     public Task<KnowledgeCurationResult> CurateKnowledgeAsync(
         CancellationToken cancellationToken) =>
         _curator.CurateKnowledgeAsync(cancellationToken);
+
+    public RunnerSet GetRunnerSet() => new(
+        _frameworkRunners,
+        _verifier,
+        _curator,
+        actions =>
+        {
+            FrontDeskActions = actions;
+            return _frontDesk;
+        });
 }

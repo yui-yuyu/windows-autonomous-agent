@@ -13,8 +13,6 @@ namespace Agent.Core.Tools;
 /// - 自枠組みの専用フォルダ（frameworksRoot 配下）: 絶対パスで指定し、読み書き可
 /// - 派生元の専用フォルダ: 絶対パスで指定し、読み取りのみ
 /// 他の枠組みのフォルダと範囲外の絶対パスは遮断する。
-/// 旧形式の論理パス frameworks/&lt;名前&gt;/... は、自・派生元分だけ新しい
-/// 置き場所へ読み替える（過去の文脈やスキルが旧表記でも壊れないように）。
 /// 共有領域への書き込み指定は自フォルダ配下へ振り替え、実際の保存先
 /// （絶対パス）を返す。範囲指定なし（専用フォルダ未指定）の場合は従来どおり
 /// 作業ルート配下の読み書きになる。
@@ -76,8 +74,7 @@ public sealed class FileTools
     }
 
     /// <summary>
-    /// 指定パスを絶対パスへ解決する。絶対パスはそのまま、旧形式の論理パス
-    /// frameworks/&lt;名前&gt;/... は新しい置き場所へ、相対パスは作業ルート基準。
+    /// 絶対パスはそのまま、相対パスは作業ルート基準で解決する。
     /// 範囲の可否は呼び出し側（読み／書き）で検査する。
     /// </summary>
     private string ResolvePath(string path)
@@ -87,55 +84,21 @@ public sealed class FileTools
         {
             return Path.GetFullPath(trimmed);
         }
-        var normalized = trimmed.Replace('\\', '/');
-        if (_frameworksRoot is not null
-            && normalized.StartsWith(
-                FrameworkWorkspace.LegacyFrameworksDirectoryName + "/",
-                StringComparison.OrdinalIgnoreCase))
-        {
-            var rest = normalized[
-                (FrameworkWorkspace.LegacyFrameworksDirectoryName.Length + 1)..];
-            return Path.GetFullPath(Path.Combine(_frameworksRoot, rest));
-        }
         return Path.GetFullPath(Path.Combine(_workRoot, trimmed));
-    }
-
-    /// <summary>相対パスを作業ルート内に解決する。外へ出る指定は例外（互換用の口）。</summary>
-    public string ResolveInsideRoot(string relativePath)
-    {
-        var full = Path.GetFullPath(Path.Combine(_workRoot, relativePath));
-        if (!IsUnderPath(full, _workRoot))
-        {
-            throw new InvalidOperationException($"作業ルート外へのアクセスは禁止されています: {relativePath}");
-        }
-        return full;
     }
 
     /// <summary>読み取り可否を検査し、解決済みフルパスを返す。範囲外は例外。</summary>
     private string ResolveReadable(string path)
     {
         var full = ResolvePath(path);
+        if (IsReadable(full))
+        {
+            return full;
+        }
         if (_ownFolder is null)
         {
-            // 範囲指定なし: 作業ルート配下のみ
-            if (IsUnderPath(full, _workRoot))
-            {
-                return full;
-            }
             throw new InvalidOperationException(
                 $"作業ルート外へのアクセスは禁止されています: {path}");
-        }
-        if (IsUnderPath(full, _ownFolder)
-            || (_parentFolder is not null && IsUnderPath(full, _parentFolder))
-            || IsUnderSharedArea(full))
-        {
-            // 作業ルート配下の旧 frameworks/ 領域は、移行済み実体の読み取りとして
-            // 自・派生元分だけ許す（他枠組みの旧フォルダは遮断）
-            if (IsLegacyFrameworksPath(full) && !IsOwnOrParentLegacyPath(full))
-            {
-                throw Forbidden(path);
-            }
-            return full;
         }
         throw Forbidden(path);
     }
@@ -164,31 +127,8 @@ public sealed class FileTools
             ? $"、対象フォルダ: {string.Join(" / ", _sharedFolders.Select(f => f.Describe()))}）"
             : $"、共有領域（読み取りのみ）: {_workRoot}）"));
 
-    /// <summary>作業ルート配下の旧 frameworks/ 領域か。</summary>
-    private bool IsLegacyFrameworksPath(string fullPath) =>
-        IsUnderPath(fullPath, Path.Combine(
-            _workRoot, FrameworkWorkspace.LegacyFrameworksDirectoryName));
-
-    /// <summary>旧 frameworks/ 領域のうち、自・派生元のフォルダ分か。</summary>
-    private bool IsOwnOrParentLegacyPath(string fullPath)
-    {
-        var legacyRoot = Path.Combine(
-            _workRoot, FrameworkWorkspace.LegacyFrameworksDirectoryName);
-        foreach (var folder in new[] { _ownFolder, _parentFolder })
-        {
-            if (folder is null)
-            {
-                continue;
-            }
-            var leaf = Path.GetFileName(folder.TrimEnd(
-                Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-            if (IsUnderPath(fullPath, Path.Combine(legacyRoot, leaf)))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
+    private bool IsUnderFrameworksRoot(string fullPath) =>
+        _frameworksRoot is not null && IsUnderPath(fullPath, _frameworksRoot);
 
     /// <summary>
     /// 書き込み先を解決する。自フォルダ配下はそのまま、共有領域（作業ルート）
@@ -217,7 +157,7 @@ public sealed class FileTools
                 $"派生元の作業フォルダは読み取り専用です: {path}" +
                 $"（書き込み先は {_ownFolder} 配下にしてください）");
         }
-        if (_frameworksRoot is not null && IsUnderPath(full, _frameworksRoot))
+        if (IsUnderFrameworksRoot(full))
         {
             throw new InvalidOperationException(
                 $"自分の作業フォルダ以外への書き込みは禁止されています: {path}" +
@@ -225,12 +165,6 @@ public sealed class FileTools
         }
         if (IsUnderSharedArea(full))
         {
-            if (IsLegacyFrameworksPath(full))
-            {
-                throw new InvalidOperationException(
-                    $"自分の作業フォルダ以外への書き込みは禁止されています: {path}" +
-                    $"（書き込み先は {_ownFolder} 配下にしてください）");
-            }
             if (_sharedFolders is not null)
             {
                 var folder = FindSharedFolder(full)!;
@@ -279,19 +213,19 @@ public sealed class FileTools
                 "。存在しないフォルダを「ファイル0件」と報告しないこと。");
         }
         string Display(string f) =>
-            IsUnderPath(f, _workRoot) && !IsLegacyFrameworksPath(f)
+            IsUnderPath(f, _workRoot) && !IsUnderFrameworksRoot(f)
                 ? Path.GetRelativePath(_workRoot, f)
                 : f;
         var entries = new List<DirectoryEntry>();
         foreach (var d in Directory.GetDirectories(dir, "*", SearchOption.TopDirectoryOnly)
-                     .Where(IsReadableFile).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+                     .Where(IsReadable).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
         {
             entries.Add(new DirectoryEntry(
                 Display(d), IsDirectory: true, SizeBytes: null,
                 Modified: Directory.GetLastWriteTime(d)));
         }
         foreach (var f in Directory.GetFiles(dir, searchPattern, SearchOption.TopDirectoryOnly)
-                     .Where(IsReadableFile).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+                     .Where(IsReadable).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
         {
             var info = new FileInfo(f);
             entries.Add(new DirectoryEntry(
@@ -317,19 +251,15 @@ public sealed class FileTools
         long? SizeBytes,
         DateTime Modified);
 
-    private bool IsReadableFile(string fullPath)
+    private bool IsReadable(string fullPath)
     {
         if (_ownFolder is null)
         {
             return IsUnderPath(fullPath, _workRoot);
         }
-        if (IsLegacyFrameworksPath(fullPath))
-        {
-            return IsOwnOrParentLegacyPath(fullPath);
-        }
         return IsUnderPath(fullPath, _ownFolder)
                || (_parentFolder is not null && IsUnderPath(fullPath, _parentFolder))
-               || IsUnderSharedArea(fullPath);
+               || (!IsUnderFrameworksRoot(fullPath) && IsUnderSharedArea(fullPath));
     }
 
     /// <summary>

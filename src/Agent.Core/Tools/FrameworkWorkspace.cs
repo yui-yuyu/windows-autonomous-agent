@@ -13,19 +13,13 @@ namespace Agent.Core.Tools;
 /// 作業ルート（AGENT_WORK_ROOT）は入力文書の共有領域として読み取りのまま。
 ///
 /// 状態に保存するフォルダ名は親フォルダからの相対名（&lt;id先頭8&gt;-&lt;タイトル&gt;）
-/// だけを持つ。旧形式（作業ルート配下 frameworks/&lt;名前&gt;）で保存された名前は
-/// 読み込み時に親フォルダ部分を取り除いて解決し、旧場所に実体が残っていれば
-/// 初回実行時に新しい置き場所へ移す。
+/// だけを持つ。
 /// </summary>
 public static class FrameworkWorkspace
 {
-    /// <summary>旧形式の親フォルダ名（作業ルート配下。移行判定にだけ使う）。</summary>
-    public const string LegacyFrameworksDirectoryName = "frameworks";
-
     /// <summary>
     /// 枠組みに作業フォルダ名を割り当てて返す（既にあればそれを使う）。
     /// フォルダ名は状態に保存され、タイトルが変わっても安定する。
-    /// 旧形式（frameworks/&lt;名前&gt;）で保存されていた場合は名前だけに直す。
     /// </summary>
     public static string EnsureFolderName(GoalFramework framework)
     {
@@ -41,25 +35,12 @@ public static class FrameworkWorkspace
         return framework.WorkFolderName;
     }
 
-    /// <summary>
-    /// 保存されたフォルダ名を現在の形式（親フォルダからの相対名）へ正規化する。
-    /// 旧形式の frameworks/ 接頭辞や区切り文字の違いを吸収する。空なら null。
-    /// </summary>
-    public static string? NormalizeFolderName(string? folderName)
+    /// <summary>専用フォルダ名は単一の名前だけを受け付ける。</summary>
+    private static string? NormalizeFolderName(string? folderName)
     {
-        if (string.IsNullOrWhiteSpace(folderName))
-        {
-            return null;
-        }
-        var name = folderName.Trim().Replace('\\', '/').Trim('/');
-        if (name.StartsWith(
-                LegacyFrameworksDirectoryName + "/", StringComparison.OrdinalIgnoreCase))
-        {
-            name = name[(LegacyFrameworksDirectoryName.Length + 1)..];
-        }
-        // フォルダ名は1階層だけ（パス区切りを含む保存値は末尾の要素を使う）
-        var leaf = name.Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault();
-        return string.IsNullOrWhiteSpace(leaf) ? null : leaf;
+        var name = folderName?.Trim();
+        return string.IsNullOrEmpty(name) || name is "." or ".."
+            || name.IndexOfAny(['/', '\\', ':']) >= 0 ? null : name;
     }
 
     /// <summary>枠組みフォルダの絶対パス（実体のある場所）。</summary>
@@ -75,61 +56,12 @@ public static class FrameworkWorkspace
             : Path.Combine(Path.GetFullPath(frameworksRoot), leaf);
     }
 
-    /// <summary>
-    /// 作業フォルダを実際に作る（既存枠組みは初回実行時にここで作られる）。
-    /// 旧場所（作業ルート配下 frameworks/&lt;名前&gt;）に実体が残っていれば、
-    /// 新しい置き場所へ移す。移行に失敗しても作業は止めず、新しいフォルダで
-    /// 続行する（旧場所のファイルは共有領域として読み取りでは拾える）。
-    /// </summary>
-    public static string EnsureDirectory(
-        string frameworksRoot, string workRoot, GoalFramework framework)
+    /// <summary>枠組み専用の作業フォルダを作る。</summary>
+    public static string EnsureDirectory(string frameworksRoot, GoalFramework framework)
     {
         var folder = FolderPath(frameworksRoot, framework);
-        MigrateLegacyFolder(workRoot, EnsureFolderName(framework), folder);
         Directory.CreateDirectory(folder);
         return folder;
-    }
-
-    /// <summary>旧場所の枠組みフォルダを新しい置き場所へ移す（ベストエフォート）。</summary>
-    private static void MigrateLegacyFolder(
-        string workRoot, string leaf, string newFolder)
-    {
-        try
-        {
-            var legacy = Path.Combine(
-                Path.GetFullPath(workRoot), LegacyFrameworksDirectoryName, leaf);
-            if (!Directory.Exists(legacy)
-                || string.Equals(
-                    Path.GetFullPath(legacy), Path.GetFullPath(newFolder),
-                    StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-            if (!Directory.Exists(newFolder))
-            {
-                Directory.CreateDirectory(
-                    Path.GetDirectoryName(Path.GetFullPath(newFolder))!);
-                Directory.Move(legacy, newFolder);
-                return;
-            }
-            // 両方にある場合は、無いファイルだけを移す（上書きしない）
-            foreach (var file in Directory.GetFiles(
-                         legacy, "*", SearchOption.AllDirectories))
-            {
-                var relative = Path.GetRelativePath(legacy, file);
-                var destination = Path.Combine(newFolder, relative);
-                if (File.Exists(destination))
-                {
-                    continue;
-                }
-                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                File.Move(file, destination);
-            }
-        }
-        catch
-        {
-            // 移行失敗で作業を止めない。旧場所は共有領域の読み取りで拾える
-        }
     }
 
     /// <summary>
@@ -150,15 +82,8 @@ public static class FrameworkWorkspace
         WorkFoldersConfig? workFolders, string workRoot,
         string frameworksRoot, GoalFramework framework)
     {
-        var own = EnsureDirectory(frameworksRoot, workRoot, framework);
+        var own = EnsureDirectory(frameworksRoot, framework);
         var parent = FolderPathForName(frameworksRoot, framework.ParentWorkFolderName);
-        if (parent is not null)
-        {
-            // 派生元も旧場所に残っていれば移しておく（読み取りで最新を見れるように）
-            var parentLeaf = NormalizeFolderName(framework.ParentWorkFolderName)!;
-            framework.ParentWorkFolderName = parentLeaf;
-            MigrateLegacyFolder(workRoot, parentLeaf, parent);
-        }
         return new FileTools(
             workRoot, frameworksRoot, own, parent,
             workFolders is { UseExplicitFolders: true } ? workFolders.Folders : null);

@@ -85,7 +85,7 @@ public static class DummyRunnerFactory
         var curator = new DummyCuratorRunner(knowledgeStore, distributor, measurement);
         return new RunnerSet(
             frameworkRunners, verifier, curator,
-            actions => new DummyFrontDeskRunner(
+            actions => DummyFrontDeskTurnPipelineFactory.Create(
                 knowledgeStore, safeObserver, distributor, measurement, new ConversationSessions(), actions));
     }
 }

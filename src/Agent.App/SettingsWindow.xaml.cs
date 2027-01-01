@@ -32,13 +32,19 @@ public partial class SettingsWindow : System.Windows.Window
         _toolLines = toolLines;
         _reportStatus = reportStatus;
 
+        // XAML の読み込み中はツリーより後にあるパネルがまだ生成されていない。
+        CurrentCategory.IsSelected = true;
+        ShowCategory(CurrentCategory.Tag as string);
+        CategoryTree.SelectedItemChanged += CategoryTree_SelectedItemChanged;
+
         InitializeFolderEditor();
         InitializePersonaEditor();
-        RefreshCurrentSettings();
+        // 初期表示の組み立てに失敗しても画面自体は開き、理由を表示する
+        TryRefreshCurrentSettings();
     }
 
     /// <summary>「現在の設定」表示を組み立て直す（ツール検証の完了後などに呼ぶ）。</summary>
-    public void RefreshCurrentSettings()
+    private void RefreshCurrentSettings()
     {
         SettingsReportText.Text = SettingsReport.Build(
             _settings, _runnerName, _toolLines());
@@ -47,7 +53,15 @@ public partial class SettingsWindow : System.Windows.Window
     private void CategoryTree_SelectedItemChanged(
         object sender, System.Windows.RoutedPropertyChangedEventArgs<object> e)
     {
-        var tag = (CategoryTree.SelectedItem as System.Windows.Controls.TreeViewItem)?.Tag as string;
+        ShowCategory((e.NewValue as System.Windows.Controls.TreeViewItem)?.Tag as string);
+    }
+
+    private void ShowCategory(string? tag)
+    {
+        if (CurrentPanel is null || FoldersPanel is null || PersonaPanel is null)
+        {
+            return;
+        }
         CurrentPanel.Visibility = tag == "current"
             ? System.Windows.Visibility.Visible
             : System.Windows.Visibility.Collapsed;
@@ -63,8 +77,25 @@ public partial class SettingsWindow : System.Windows.Window
 
     private void SettingsRefreshButton_Click(object sender, System.Windows.RoutedEventArgs e)
     {
-        RefreshCurrentSettings();
-        _reportStatus("状態: 設定表示を再読み込みしました（設定ファイルの変更反映は再起動後）");
+        if (TryRefreshCurrentSettings())
+        {
+            _reportStatus("状態: 設定表示を再読み込みしました（設定ファイルの変更反映は再起動後）");
+        }
+    }
+
+    public bool TryRefreshCurrentSettings()
+    {
+        try
+        {
+            RefreshCurrentSettings();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            DiagnosticLog.Write("設定表示の更新", ex, _settings.LogDirectory);
+            _reportStatus($"状態: 設定表示を更新できませんでした - {ex.GetBaseException().Message}");
+            return false;
+        }
     }
 
     private void OpenDotEnvButton_Click(object sender, System.Windows.RoutedEventArgs e) =>
@@ -240,9 +271,9 @@ public partial class SettingsWindow : System.Windows.Window
                 return;
             }
         }
-        var savePath = WorkFolders.DefaultSavePath;
         try
         {
+            var savePath = WorkFolders.DefaultSavePath;
             WorkFolders.Save(savePath, entries);
             FolderEditStatusText.Text =
                 $"保存しました: {savePath}。反映は再起動後です" +
@@ -289,9 +320,9 @@ public partial class SettingsWindow : System.Windows.Window
     /// </summary>
     private void PersonaSaveButton_Click(object sender, System.Windows.RoutedEventArgs e)
     {
-        var savePath = FrontPersona.DefaultSavePath;
         try
         {
+            var savePath = FrontPersona.DefaultSavePath;
             FrontPersona.Save(savePath, PersonaTextBox.Text);
             PersonaStatusText.Text = string.IsNullOrWhiteSpace(PersonaTextBox.Text)
                 ? $"保存しました: {savePath}（空のため、再起動後は既定の人格で動きます）。"

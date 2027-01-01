@@ -1701,7 +1701,7 @@ public partial class MainWindow : System.Windows.Window
             });
             ToolsStatusText.Text = "ツール: " + string.Join(" / ", parts) + warningNote;
         }
-        _settingsWindow?.RefreshCurrentSettings();
+        _settingsWindow?.TryRefreshCurrentSettings();
     }
 
     /// <summary>累計トークン消費をステータス付近に小さく表示する。</summary>
@@ -2207,19 +2207,28 @@ public partial class MainWindow : System.Windows.Window
     /// </summary>
     private void OpenSettingsButton_Click(object sender, System.Windows.RoutedEventArgs e)
     {
-        if (_settingsWindow is not null)
+        try
         {
-            _settingsWindow.Activate();
-            return;
+            if (_settingsWindow is not null)
+            {
+                _settingsWindow.Activate();
+                return;
+            }
+            _settingsWindow = new SettingsWindow(
+                _settings, _runnerName, ToolStatusLines,
+                message => StatusText.Text = message)
+            {
+                Owner = this,
+            };
+            _settingsWindow.Closed += (_, _) => _settingsWindow = null;
+            _settingsWindow.Show();
         }
-        _settingsWindow = new SettingsWindow(
-            _settings, _runnerName, ToolStatusLines,
-            message => StatusText.Text = message)
+        catch (Exception ex)
         {
-            Owner = this,
-        };
-        _settingsWindow.Closed += (_, _) => _settingsWindow = null;
-        _settingsWindow.Show();
+            _settingsWindow = null;
+            DiagnosticLog.Write("設定画面の表示", ex, _settings.LogDirectory);
+            StatusText.Text = $"状態: 設定画面を開けませんでした - {ex.GetBaseException().Message}";
+        }
     }
 
     /// <summary>

@@ -10,9 +10,8 @@
         </Grid.ColumnDefinitions>
 
         <!-- 左: 設定カテゴリのツリー。カテゴリは編集できる設定項目次第で増やす -->
-        <TreeView Grid.Column="0" x:Name="CategoryTree" Margin="0,0,12,0"
-                  SelectedItemChanged="CategoryTree_SelectedItemChanged">
-            <TreeViewItem Header="現在の設定" Tag="current" IsSelected="True" />
+        <TreeView Grid.Column="0" x:Name="CategoryTree" Margin="0,0,12,0">
+            <TreeViewItem Header="現在の設定" Tag="current" x:Name="CurrentCategory" />
             <TreeViewItem Header="対象フォルダ" Tag="folders" />
             <TreeViewItem Header="人格" Tag="persona" />
         </TreeView>

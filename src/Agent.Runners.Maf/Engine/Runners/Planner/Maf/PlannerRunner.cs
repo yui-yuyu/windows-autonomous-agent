@@ -329,15 +329,13 @@ internal sealed class PlannerRunner : IPlannerRunner
         RoadmapRevisionProposal? RoadmapRevision = null);
 
     /// <summary>
-    /// 提案応答をパースする。新形式（オブジェクト: proposals＋roadmapRevision 等）と
-    /// 旧形式（候補のJSON配列）の両方を受ける。解釈できなければ null。
+    /// 提案応答をパースする。解釈できなければ null。
     /// </summary>
     private static ParsedProposals? TryParseProposals(
         string text, IReadOnlyList<SkillMetadata> skills, ToolSetup? setup)
     {
         var obj = MafJson.Parse<ProposalsDto>(text);
-        var candidates = obj?.Proposals ?? MafJson.Parse<List<ProposalDto>>(text);
-        if (candidates is null || obj?.RoadmapRevision?.Revisions.Any(InvalidRevision) == true)
+        if (obj?.Proposals is not { } candidates || obj.RoadmapRevision?.Revisions.Any(InvalidRevision) == true)
         {
             return null;
         }
@@ -349,16 +347,16 @@ internal sealed class PlannerRunner : IPlannerRunner
                 return null;
             }
             proposals.Add(new ShortTermGoalProposal(
-                d.Title, d.Rationale, d.ExpectedArtifact, d.BudgetSteps, d.SkillName,
-                d.RoadmapStepId, ids));
+                d.Title, d.Rationale, d.ExpectedArtifact, d.BudgetSteps, ids, d.SkillName,
+                d.RoadmapStepId));
         }
         return new ParsedProposals(
             proposals,
-            string.IsNullOrWhiteSpace(obj?.LongTermGoalChangeProposal)
+            string.IsNullOrWhiteSpace(obj.LongTermGoalChangeProposal)
                 ? null : obj.LongTermGoalChangeProposal,
-            obj?.ProposedGoalTitle,
-            obj?.ProposedGoalDescription,
-            ToRevisionProposal(obj?.RoadmapRevision));
+            obj.ProposedGoalTitle,
+            obj.ProposedGoalDescription,
+            ToRevisionProposal(obj.RoadmapRevision));
     }
 
     private static IReadOnlyList<string>? ValidateToolIds(
@@ -525,7 +523,7 @@ internal sealed class PlannerRunner : IPlannerRunner
                     parsed.Decision, parsed.Reason, plannerUsage,
                     parsed.RevisedExpectedArtifact,
                     parsed.RevisedRationale,
-                    parsed.NewSkillName, parsed.ToolIds);
+                    parsed.NewSkillName) { ToolIds = parsed.ToolIds };
             }
             _observer.OnDiagnosticLog("プランナーの実現可能性判断の応答を解釈できなかったため、この回は単発セッションで再試行します。");
         }
@@ -549,7 +547,7 @@ internal sealed class PlannerRunner : IPlannerRunner
                 parsedJudgment.Decision, parsedJudgment.Reason, usage,
                 parsedJudgment.RevisedExpectedArtifact,
                 parsedJudgment.RevisedRationale,
-                parsedJudgment.NewSkillName, parsedJudgment.ToolIds);
+                parsedJudgment.NewSkillName) { ToolIds = parsedJudgment.ToolIds };
     }
 
     /// <summary>
@@ -559,10 +557,10 @@ internal sealed class PlannerRunner : IPlannerRunner
     private sealed record ParsedFeasibilityJudgment(
         CriteriaFeasibilityDecision Decision,
         string Reason,
-        string? RevisedExpectedArtifact = null,
-        string? RevisedRationale = null,
-        string? NewSkillName = null,
-        IReadOnlyList<string>? ToolIds = null);
+        string? RevisedExpectedArtifact,
+        string? RevisedRationale,
+        string? NewSkillName,
+        IReadOnlyList<string> ToolIds);
 
     /// <summary>実現可能性の判断応答をパースする。解釈できなければ null。</summary>
     private static ParsedFeasibilityJudgment? TryParseFeasibilityJudgment(
@@ -575,7 +573,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         }
         var decision = dto.Decision.Trim().ToLowerInvariant() switch
         {
-            "revise_goal" or "revisedgoal" or "revise_criteria" or "revisedcriteria" or "revise" =>
+            "revise_goal" or "revisedgoal" or "revise" =>
                 CriteriaFeasibilityDecision.RevisedCriteria,
             "change_skill" or "changedskill" or "change" =>
                 CriteriaFeasibilityDecision.ChangedSkill,
@@ -587,16 +585,11 @@ internal sealed class PlannerRunner : IPlannerRunner
             return null;
         }
         var skillName = string.IsNullOrWhiteSpace(dto.NewSkillName) ? null : dto.NewSkillName.Trim();
-        // 旧応答で省略された場合は、変更後のスキル宣言から解決する null を維持する。
-        IReadOnlyList<string>? ids = null;
-        if (dto.ToolIds is not null)
+        var ids = ValidateToolIds(decision == CriteriaFeasibilityDecision.ChangedSkill ? skillName : null,
+            dto.ToolIds, skills, setup);
+        if (ids is null)
         {
-            ids = ValidateToolIds(decision == CriteriaFeasibilityDecision.ChangedSkill ? skillName : null,
-                dto.ToolIds, skills, setup);
-            if (ids is null)
-            {
-                return null;
-            }
+            return null;
         }
         return new ParsedFeasibilityJudgment(
             decision.Value,
@@ -619,7 +612,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         public string? RoadmapStepId { get; set; }
     }
 
-    /// <summary>提案応答の新形式（オブジェクト）。候補とロードマップ改訂案を併せて受ける。</summary>
+    /// <summary>提案応答。候補とロードマップ改訂案を併せて受ける。</summary>
     private sealed class ProposalsDto
     {
         public List<ProposalDto>? Proposals { get; set; }
@@ -662,7 +655,7 @@ internal sealed class PlannerRunner : IPlannerRunner
         public bool GoalAchieved { get; set; }
         public string Notes { get; set; } = string.Empty;
         public string? RevisionNote { get; set; }
-        /// <summary>窓口への申し送り（Issue #36）。旧形式の応答では null。</summary>
+        /// <summary>窓口への申し送り（Issue #36）。</summary>
         public string? Handover { get; set; }
     }
 
@@ -680,7 +673,6 @@ internal sealed class PlannerRunner : IPlannerRunner
         public string? RevisedExpectedArtifact { get; set; }
         public string? RevisedRationale { get; set; }
         public string? NewSkillName { get; set; }
-        [System.Diagnostics.CodeAnalysis.DisallowNull]
-        public List<string>? ToolIds { get; set; }
+        public List<string> ToolIds { get; set; } = [];
     }
 }

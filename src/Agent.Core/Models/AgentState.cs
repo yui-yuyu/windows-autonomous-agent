@@ -6,12 +6,11 @@ namespace Agent.Core.Models;
 /// 状態ファイル用DTO。%AppData% 配下にJSONで保存し、終了・クラッシュ後も再開できるようにする。
 /// 枠組みの一般化により、状態は「枠組み（長期ゴール1つ分の束）の登録簿＋
 /// アクティブな枠組み＋枠組み横断のもの（全体のトークン累計、窓口の会話履歴）」で持つ。
-/// 旧形式（単一ゴール）の state.json は AgentStateStore が読み込み時に
-/// 枠組み1件の登録簿へ移行する。
 /// </summary>
 public sealed class AgentState
 {
     /// <summary>枠組みの登録簿。長期ゴール1つに枠組み1つ。</summary>
+    [JsonRequired]
     public List<GoalFramework> Frameworks { get; set; } = new();
 
     /// <summary>エンジンが現在作業する枠組みの Id。登録が無ければ null。</summary>

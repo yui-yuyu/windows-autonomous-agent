@@ -763,7 +763,7 @@ public sealed class GoalCycleEngine
         }
         if (framework.Status != GoalFrameworkStatus.Active)
         {
-            // 下書き・休止中の枠組みがアクティブに指定されている場合（移行直後など）は
+            // 下書き・休止中の枠組みがアクティブに指定されている場合は
             // 作業対象として有効化してから回す
             ActivateFramework(framework);
         }
@@ -801,7 +801,7 @@ public sealed class GoalCycleEngine
 
         // 1.5 ロードマップの用意: 長期ゴールが有効でロードマップが無い（または陳腐化した）
         // 場合は、短期ゴールを切り出す前に生成する。既存の進行中ゴールでも、ここで
-        // 初めて生成される（旧 state.json からの移行もこの経路で吸収する）。
+        // 初めて生成される。
         var roadmapUsage = await EnsureRoadmapAsync(cycleNumber, phases, cancellationToken);
         // 停滞検知（Issue #37）の基準: このサイクル開始時点の完了ステップ数。
         // 評価後に増えていなければ「進んでいないサイクル」として数える
@@ -885,7 +885,7 @@ public sealed class GoalCycleEngine
                 ExpectedArtifact = chosen.ExpectedArtifact,
                 BudgetSteps = chosen.BudgetSteps,
                 SkillName = chosen.SkillName,
-                ToolIds = chosen.ToolIds?.ToList(),
+                ToolIds = chosen.ToolIds.ToList(),
                 RoadmapStepId = ResolveStepLink(chosen.RoadmapStepId),
                 Status = ShortTermGoalStatus.Running,
                 StartedAt = DateTimeOffset.Now,
@@ -1029,7 +1029,7 @@ public sealed class GoalCycleEngine
                     break;
                 case CriteriaFeasibilityDecision.ChangedSkill:
                     goal.SkillName = judgment.NewSkillName;
-                    goal.ToolIds = judgment.ToolIds?.ToList();
+                    goal.ToolIds = judgment.ToolIds.ToList();
                     feasibilityDirective =
                         "ゴールの実現可能性の申告を受け、プランナーがスキル（使えるツール）を" +
                         $"変更しました。変更後のスキル: {goal.SkillName ?? "（指定なし。ファイル基本ツールのみ）"}。" +
@@ -2426,7 +2426,7 @@ public sealed class GoalCycleEngine
     /// <summary>
     /// 既存の枠組みの目的を部分更新する（窓口の update_goal_purpose 用）。
     /// 対象は Id／タイトル指定、未指定ならアクティブな枠組み。値のある項目だけを
-    /// 上書きし、既存の記録は消さない。移行直後や画面から追加した枠組みのように
+    /// 上書きし、既存の記録は消さない。画面から追加した枠組みのように
     /// 目的が空の枠組みへ、後から深掘りした内容を記録するための口。
     /// 更新は介入履歴に残し、次回以降の提案・実行・検証の文脈へ目的が反映される。
     /// 実際に変わった項目のラベル一覧を返す（対象が無ければ例外）。

@@ -34,8 +34,7 @@ public sealed class RoadmapStep
 /// <summary>
 /// ロードマップ: 長期ゴールをステップ列に分解した計画。長期ゴールに紐づき、
 /// ゴールの版が上がったら（上司役のゴール更新など）作り直す。
-/// 旧 state.json には存在しないため、その場合は AgentState.Roadmap が null になり、
-/// 次サイクル開始時に生成される。
+/// 枠組みにロードマップが未設定なら次サイクル開始時に生成する。
 /// </summary>
 public sealed class Roadmap
 {

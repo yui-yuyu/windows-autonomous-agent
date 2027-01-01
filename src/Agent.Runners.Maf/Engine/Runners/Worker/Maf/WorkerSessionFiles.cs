@@ -13,37 +13,31 @@ namespace Agent.Core.Engine.Runners.Worker.Maf;
 internal static class WorkerSessionFiles
 {
     /// <summary>
-    /// その枠組みの保存ファイル（枠組み単位のファイルと、旧形式の単一
-    /// ファイル）を削除する。どちらも紐づけ（frameworkId）を確認してから
-    /// 消し、別枠組みのものは残す。読み取り・削除の失敗は診断に留め、
-    /// 処理は止めない。
+    /// 保存された枠組み Id が一致する場合だけ削除する。失敗は診断に留める。
     /// </summary>
     internal static void Delete(
         AgentSettings settings, string frameworkId,
         Action<string> diagnosticLog)
     {
-        var frameworkPath = settings.WorkerSessionFilePathFor(frameworkId);
-        foreach (var path in new[] { frameworkPath, settings.WorkerSessionFilePath })
+        var path = settings.WorkerSessionFilePathFor(frameworkId);
+        try
         {
-            try
+            if (!File.Exists(path))
             {
-                if (!File.Exists(path))
-                {
-                    continue;
-                }
-                var wrapper = JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
-                var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
-                if (savedFrameworkId is not null && savedFrameworkId != frameworkId)
-                {
-                    // 別の枠組みのセッションファイルは消さない
-                    continue;
-                }
-                File.Delete(path);
+                return;
             }
-            catch (Exception ex)
+            var wrapper = JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
+            var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
+            if (savedFrameworkId != frameworkId)
             {
-                diagnosticLog($"ワーカーセッションの破棄に失敗しました: {ex.Message}");
+                // 別の枠組みのセッションファイルは消さない
+                return;
             }
+            File.Delete(path);
+        }
+        catch (Exception ex)
+        {
+            diagnosticLog($"ワーカーセッションの破棄に失敗しました: {ex.Message}");
         }
     }
 }

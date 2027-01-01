@@ -158,8 +158,7 @@ public enum GoalFrameworkStatus
 public sealed class GoalFramework
 {
     /// <summary>
-    /// 枠組みの Id。長期ゴールの Id と同じ値を使う（旧形式からの移行で
-    /// プランナー／ワーカーのセッションファイルの紐づけを引き継げるようにするため）。
+    /// 枠組みの Id。長期ゴールの Id と同じ値を使う。
     /// </summary>
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
 

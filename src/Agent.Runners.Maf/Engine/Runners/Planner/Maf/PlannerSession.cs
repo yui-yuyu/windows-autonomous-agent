@@ -124,47 +124,28 @@ internal sealed class PlannerSession
         AIAgent agent, string goalId, int goalVersion,
         CancellationToken cancellationToken)
     {
-        // 枠組み単位のファイルを優先し、無ければ旧形式の単一ファイルを見る
-        // （単一ゴール時代のセッションを、移行先の枠組みへ引き継ぐため。
-        // 旧ファイルは goalId／goalVersion が一致する場合だけ引き継ぐ）
-        foreach (var path in new[]
-                 {
-                     _sessionFilePath,
-                     _settings.PlannerSessionFilePath,
-                 })
+        try
         {
-            try
+            var wrapper = await AgentSessionFileStore.ReadWrapperAsync(
+                _sessionFilePath, cancellationToken);
+            // 同じ枠組みの版上げでは文脈を引き継ぎ、巻き戻しでは新規にする。
+            if (wrapper is null || wrapper["frameworkId"]?.GetValue<string>() != FrameworkId
+                || wrapper["goalId"]?.GetValue<string>() != goalId
+                || wrapper["goalVersion"]?.GetValue<int>() is not int savedGoalVersion
+                || savedGoalVersion > goalVersion
+                || AgentSessionFileStore.SessionElement(wrapper) is not { } sessionJson)
             {
-                var wrapper = await AgentSessionFileStore.ReadWrapperAsync(
-                    path, cancellationToken);
-                if (wrapper is null)
-                {
-                    continue;
-                }
-                var savedFrameworkId = wrapper?["frameworkId"]?.GetValue<string>();
-                var savedGoalId = wrapper?["goalId"]?.GetValue<string>();
-                var savedGoalVersion = wrapper?["goalVersion"]?.GetValue<int>() ?? -1;
-                var frameworkMatches = savedFrameworkId is null || savedFrameworkId == FrameworkId;
-                if (!frameworkMatches || savedGoalId != goalId || savedGoalVersion > goalVersion)
-                {
-                    // 別の枠組み／ゴールの文脈は引き継がない
-                    continue;
-                }
-                if (AgentSessionFileStore.SessionElement(wrapper) is not { } sessionJson)
-                {
-                    continue;
-                }
-                return await agent.DeserializeSessionAsync(
-                    sessionJson, null, cancellationToken);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _observer.OnDiagnosticLog(
-                    $"プランナーセッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
                 return null;
             }
+            return await agent.DeserializeSessionAsync(
+                sessionJson, null, cancellationToken);
         }
-        return null;
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _observer.OnDiagnosticLog(
+                $"プランナーセッションを復元できなかったため、新規セッションで続行します: {ex.Message}");
+            return null;
+        }
     }
 
     /// <summary>
@@ -182,7 +163,6 @@ internal sealed class PlannerSession
             var wrapper = new JsonObject
             {
                 ["frameworkId"] = FrameworkId,
-                // 枠組み Id と長期ゴール Id は同じ値（移行時の紐づけ互換のため両方残す）
                 ["goalId"] = FrameworkId,
                 ["goalVersion"] = prepared.GoalVersion,
                 ["savedAt"] = DateTimeOffset.Now.ToString("o"),

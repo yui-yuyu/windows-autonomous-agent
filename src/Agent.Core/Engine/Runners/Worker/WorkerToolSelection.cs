@@ -17,7 +17,7 @@ internal sealed record WorkerToolSelection(
         var resolution = AdditionalToolResolver.Resolve(
             goal.ToolIds, skill?.Tools, KnowledgeRole.Worker, setup);
         var notes = resolution.Rejections.Values.ToList();
-        if (goal.ToolIds is not null && notes.Count > 0)
+        if (notes.Count > 0)
         {
             const string summary = "計画指定の追加ツールが使用できないため、再計画を求めます（作業は未開始）。";
             notes.Insert(0, summary);

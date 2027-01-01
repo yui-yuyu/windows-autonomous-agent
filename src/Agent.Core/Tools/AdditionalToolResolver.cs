@@ -9,18 +9,16 @@ internal sealed record AdditionalToolResolution(
 internal static class AdditionalToolResolver
 {
     /// <summary>
-    /// declaredIds はスキルなしなら null。requestedIds が null の旧ゴールだけは
-    /// スキル宣言全体を候補にし、既定の file は読み飛ばす。採用IDは台帳表記で返す。
+    /// 計画で指定されたIDをスキル宣言と台帳に照らし、採用IDを台帳表記で返す。
     /// </summary>
     public static AdditionalToolResolution Resolve(
-        IReadOnlyCollection<string>? requestedIds, IReadOnlyCollection<string>? declaredIds,
+        IReadOnlyCollection<string> requestedIds, IReadOnlyCollection<string>? declaredIds,
         KnowledgeRole role, ToolSetup? setup)
     {
         var comparer = StringComparer.OrdinalIgnoreCase;
         var accepted = new List<string>();
         var rejected = new Dictionary<string, string>(comparer);
-        var candidates = requestedIds ?? declaredIds ?? [];
-        foreach (var id in candidates.Select(id => id ?? string.Empty).Distinct(comparer))
+        foreach (var id in requestedIds.Select(id => id ?? string.Empty).Distinct(comparer))
         {
             if (string.IsNullOrWhiteSpace(id))
             {
@@ -32,10 +30,7 @@ internal static class AdditionalToolResolver
             }
             else if (comparer.Equals(id, CliToolDescriptors.FileToolId))
             {
-                if (requestedIds is not null)
-                {
-                    rejected[id] = $"'{id}' は既定ツールのため追加指定できません。";
-                }
+                rejected[id] = $"'{id}' は既定ツールのため追加指定できません。";
             }
             else if (!declaredIds.Contains(id, comparer))
             {
@@ -52,8 +47,7 @@ internal static class AdditionalToolResolver
             else if (!setup.IsUsable(id))
             {
                 var status = setup.GetStatus(id);
-                rejected[id] = $"ツール '{id}' は検証NG（{status.Status}: {status.Detail}）のため使用できません。"
-                    + (requestedIds is null ? "このツールが必要な形式はスキップ扱いにしてください。" : string.Empty);
+                rejected[id] = $"ツール '{id}' は検証NG（{status.Status}: {status.Detail}）のため使用できません。";
             }
             else
             {

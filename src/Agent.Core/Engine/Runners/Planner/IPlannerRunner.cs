@@ -13,9 +13,9 @@ public sealed record ShortTermGoalProposal(
     string Rationale,
     string ExpectedArtifact,
     int BudgetSteps,
+    IReadOnlyList<string> ToolIds,
     string? SkillName = null,
-    string? RoadmapStepId = null,
-    IReadOnlyList<string>? ToolIds = null);
+    string? RoadmapStepId = null);
 
 /// <summary>
 /// 短期ゴール候補の提案結果。消費したトークン量も一緒に返す。
@@ -93,8 +93,10 @@ public sealed record GoalFeasibilityJudgment(
     TokenUsage Usage,
     string? RevisedExpectedArtifact = null,
     string? RevisedRationale = null,
-    string? NewSkillName = null,
-    IReadOnlyList<string>? ToolIds = null);
+    string? NewSkillName = null)
+{
+    public IReadOnlyList<string> ToolIds { get; init; } = [];
+}
 
 /// <summary>
 /// ロードマップ生成の結果。ロードマップ本体と、長期ゴール自体の完了条件

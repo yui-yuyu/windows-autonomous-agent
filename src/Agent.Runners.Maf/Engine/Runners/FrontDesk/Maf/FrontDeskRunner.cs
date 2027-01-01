@@ -91,7 +91,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         {
             var (text, usage) = await RunFrontAsync(
                 BuildPrompt, conversation, cancellationToken);
-            return new FrontDeskReply(ParseFrontReplyText(text), usage);
+            return new FrontDeskReply(text.Trim(), usage);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -174,7 +174,7 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
         {
             var (text, usage) = await RunFrontAsync(
                 _ => prompt, request.Conversation, cancellationToken, AgentCallKind.FrontDeskReport);
-            var reply = new FrontDeskReply(ParseFrontReplyText(text), usage);
+            var reply = new FrontDeskReply(text.Trim(), usage);
             return string.IsNullOrWhiteSpace(reply.Text) ? null : reply;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -184,30 +184,5 @@ internal sealed class FrontDeskRunner : IFrontDeskRunner
                 $"配達文の生成に失敗したため、決定的な報告文へフォールバックします: {ex.Message}");
             return null;
         }
-    }
-
-    /// <summary>
-    /// 窓口の応答テキストを返答文として整える（usage との合流は呼び出し側）。作用系はツール呼び出しで処理されるため、
-    /// ここではテキストをそのまま使う。旧形式の JSON（reply フィールド持ち）が
-    /// 返ってきた場合だけ、その reply を取り出して互換を保つ。
-    /// </summary>
-    private static string ParseFrontReplyText(string text)
-    {
-        var trimmed = (text ?? string.Empty).Trim();
-        var dto = MafJson.Parse<FrontReplyDto>(trimmed);
-        if (dto is not null && !string.IsNullOrWhiteSpace(dto.Reply))
-        {
-            return dto.Reply.Trim();
-        }
-        return trimmed;
-    }
-
-    /// <summary>窓口の応答（返答文＋確認応答の解釈＋上司指示の要約）。</summary>
-    private sealed class FrontReplyDto
-    {
-        public string Reply { get; set; } = string.Empty;
-        public string? ResponseAction { get; set; }
-        public string? ResponseNote { get; set; }
-        public string? Instruction { get; set; }
     }
 }

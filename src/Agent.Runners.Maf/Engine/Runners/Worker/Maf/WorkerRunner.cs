@@ -101,15 +101,14 @@ internal sealed class WorkerRunner : IWorkerRunner
         var dto = MafJson.Parse<ExecutionDto>(text);
         if (dto is null || string.IsNullOrWhiteSpace(dto.Summary)
             || dto.Evidence.Any(item => item is null)
-            || dto.InfeasibleGoal?.Any(InvalidDeclaration) == true
-            || dto.InfeasibleCriteria?.Any(InvalidDeclaration) == true)
+            || dto.InfeasibleGoal?.Any(InvalidDeclaration) == true)
         {
             return null;
         }
-        var declarations = (dto.InfeasibleGoal ?? dto.InfeasibleCriteria)?
+        var declarations = dto.InfeasibleGoal?
             .Select(d => new CriteriaInfeasibilityDeclaration
             {
-                Criterion = (d.Target ?? d.Criterion)!.Trim(),
+                Criterion = d.Target!.Trim(),
                 Reason = d.Reason?.Trim() ?? string.Empty,
             })
             .ToList();
@@ -119,7 +118,7 @@ internal sealed class WorkerRunner : IWorkerRunner
     }
 
     private static bool InvalidDeclaration(InfeasibleGoalDto? declaration) =>
-        declaration is null || string.IsNullOrWhiteSpace(declaration.Target ?? declaration.Criterion)
+        declaration is null || string.IsNullOrWhiteSpace(declaration.Target)
         || string.IsNullOrWhiteSpace(declaration.Reason);
 
     private sealed class ExecutionDto
@@ -129,15 +128,11 @@ internal sealed class WorkerRunner : IWorkerRunner
         public required List<string> Evidence { get; set; }
         /// <summary>ゴールの実現可能性の申告（Issue #27、#30 で再定義）。申告が無い通常の実行では null／空。</summary>
         public List<InfeasibleGoalDto>? InfeasibleGoal { get; set; }
-        /// <summary>旧形式の申告フィールド（互換のため受ける）。</summary>
-        public List<InfeasibleGoalDto>? InfeasibleCriteria { get; set; }
     }
 
     private sealed class InfeasibleGoalDto
     {
         public string? Target { get; set; }
-        /// <summary>旧形式のフィールド名（互換のため受ける）。</summary>
-        public string? Criterion { get; set; }
         public string? Reason { get; set; }
     }
 }

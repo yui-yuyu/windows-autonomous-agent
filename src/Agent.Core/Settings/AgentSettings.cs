@@ -409,15 +409,10 @@ public sealed class AgentSettings
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "WindowsAutonomousAgent", "logs");
 
-    /// <summary>
-    /// プランナーの継続セッション（シリアライズ済み JSON）の保存先。
-    /// 既定は %AppData%/WindowsAutonomousAgent/sessions/planner-session.json。
-    /// 状態ファイル（state.json）と同じ保存領域に置き、再起動後もプランナーの
-    /// 文脈を復元できるようにする（Phase A / Issue #11）。
-    /// </summary>
-    public string PlannerSessionFilePath { get; set; } = Path.Combine(
+    /// <summary>プランナーの枠組み別セッションの保存先ディレクトリ。</summary>
+    public string PlannerSessionDirectory { get; set; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        "WindowsAutonomousAgent", "sessions", "planner-session.json");
+        "WindowsAutonomousAgent", "sessions");
 
     /// <summary>
     /// 窓口エージェントの継続セッション（シリアライズ済み JSON）の保存先。
@@ -429,16 +424,10 @@ public sealed class AgentSettings
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "WindowsAutonomousAgent", "sessions", "front-session.json");
 
-    /// <summary>
-    /// ワーカー（実行担当）の継続セッション（シリアライズ済み JSON）の
-    /// 旧形式の保存先。既定は
-    /// %AppData%/WindowsAutonomousAgent/sessions/worker-session.json。
-    /// 現在は枠組み単位のファイル（WorkerSessionFilePathFor）が正で、
-    /// こちらは移行時の読み込み元として残す。
-    /// </summary>
-    public string WorkerSessionFilePath { get; set; } = Path.Combine(
+    /// <summary>ワーカーの枠組み別セッションの保存先ディレクトリ。</summary>
+    public string WorkerSessionDirectory { get; set; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        "WindowsAutonomousAgent", "sessions", "worker-session.json");
+        "WindowsAutonomousAgent", "sessions");
 
     /// <summary>
     /// 会話（入口＋相手）単位の窓口セッションの保存先（Issue #33）。
@@ -454,19 +443,17 @@ public sealed class AgentSettings
     /// <summary>
     /// 枠組み単位のプランナーセッションの保存先。枠組みの一般化により、プランナーの
     /// 継続セッションは枠組みごとに別ファイルで持つ（切り替えで文脈が混ざらない）。
-    /// 旧形式の単一ファイル（PlannerSessionFilePath）は移行時の読み込み元として残す。
     /// </summary>
     public string PlannerSessionFilePathFor(string frameworkId) =>
-        Path.Combine(SessionDirectoryOf(PlannerSessionFilePath),
+        Path.Combine(PlannerSessionDirectory,
             $"planner-{SanitizeFileNamePart(frameworkId)}.json");
 
     /// <summary>
     /// 枠組み単位のワーカーセッションの保存先。ワーカーは枠組みごとの
     /// インスタンスで、継続セッションのファイルも枠組みごとに分ける。
-    /// 旧形式の単一ファイル（WorkerSessionFilePath）は移行時の読み込み元として残す。
     /// </summary>
     public string WorkerSessionFilePathFor(string frameworkId) =>
-        Path.Combine(SessionDirectoryOf(WorkerSessionFilePath),
+        Path.Combine(WorkerSessionDirectory,
             $"worker-{SanitizeFileNamePart(frameworkId)}.json");
 
     private static string SessionDirectoryOf(string sessionFilePath) =>

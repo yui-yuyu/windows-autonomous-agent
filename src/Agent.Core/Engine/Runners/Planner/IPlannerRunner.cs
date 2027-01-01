@@ -1,6 +1,6 @@
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine.Runners;
+namespace Agent.Core.Engine.Runners.Planner;
 
 /// <summary>
 /// 短期ゴール候補（狙い／期待する成果物／予算をセットで持つ）。

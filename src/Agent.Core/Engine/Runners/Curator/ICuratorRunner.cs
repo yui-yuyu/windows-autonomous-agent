@@ -1,6 +1,6 @@
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine.Runners;
+namespace Agent.Core.Engine.Runners.Curator;
 
 /// <summary>
 /// ナレッジ整理役の実行結果。Summary は実施内容の要約（統合・失効・分割・矛盾指摘）。

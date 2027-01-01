@@ -2,11 +2,16 @@ using System.ClientModel.Primitives;
 using Agent.Core.Engine.Cycle;
 using Agent.Core.Engine.FrontDesk;
 using Agent.Core.Engine.Runners.Curator.Maf;
+using Agent.Core.Engine.Runners.Curator;
 using Agent.Core.Engine.Runners.FrontDesk.Maf;
+using Agent.Core.Engine.Runners.FrontDesk;
 using Agent.Core.Engine.Runners.Planner.Maf;
+using Agent.Core.Engine.Runners.Planner;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Engine.Runners.Verifier.Maf;
+using Agent.Core.Engine.Runners.Verifier;
 using Agent.Core.Engine.Runners.Worker.Maf;
+using Agent.Core.Engine.Runners.Worker;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 using Agent.Core.Settings;
@@ -36,7 +41,7 @@ namespace Agent.Core.Engine.Runners.Maf;
 ///   FrontDeskSessions が所有し、ここ（組み立て側）で作って注入する
 /// - VerifierRunner: 方向確認（独立セッション、ツールなし）
 /// - CuratorRunner: ナレッジ整理（手動トリガー）
-/// 文面（指示文とターンプロンプト）は Runners/Prompts 配下に役割ごとに
+/// 文面（指示文とターンプロンプト）は Runners 配下の各役割フォルダに
 /// 置く（ワーカーは WorkerPrompts。Issue #53 続き）。
 /// </summary>
 public sealed class MafAgentRunner : IAgentRunner

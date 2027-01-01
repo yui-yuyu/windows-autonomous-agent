@@ -2,7 +2,7 @@ using Agent.Core.Engine.Cycle;
 using Agent.Core.Engine.FrontDesk;
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine.Runners;
+namespace Agent.Core.Engine.Runners.FrontDesk;
 
 /// <summary>
 /// 窓口エージェント（Phase C）の応答。表示する返答文と、解釈結果を分けて持つ。

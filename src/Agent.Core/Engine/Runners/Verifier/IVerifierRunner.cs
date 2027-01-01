@@ -1,6 +1,7 @@
+using Agent.Core.Engine.Runners.Worker;
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine.Runners;
+namespace Agent.Core.Engine.Runners.Verifier;
 
 /// <summary>
 /// 検証者による方向確認の判定（Issue #30）。実行とは別セッションで、目的・

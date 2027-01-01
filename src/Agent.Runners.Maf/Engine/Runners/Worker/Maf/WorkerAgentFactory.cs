@@ -14,7 +14,7 @@ namespace Agent.Core.Engine.Runners.Worker.Maf;
 /// <summary>
 /// ワーカー用エージェントの生成（Issue #53 続き）。材料収集（スキル探索、
 /// ツール組み立て、スキル本文・ツールスキル本文の読み込み、計測申告）と
-/// エージェント生成だけを担い、文面は Prompts/WorkerPrompts へ材料を
+/// エージェント生成だけを担い、文面は Worker/WorkerPrompts へ材料を
 /// 渡して受け取る。インスタンスは枠組みごとに、組み立て側（レジストリの
 /// ファクトリ）がセッションと一緒に作って WorkerSession へ注入する。
 /// </summary>

@@ -1,6 +1,6 @@
 using Agent.Core.Models;
 
-namespace Agent.Core.Engine.Runners;
+namespace Agent.Core.Engine.Runners.Worker;
 
 /// <summary>
 /// 実行結果。生出力は文脈に入れず、要約と成果物の所在だけを返す前提。

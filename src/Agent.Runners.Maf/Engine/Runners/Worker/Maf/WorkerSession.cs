@@ -36,14 +36,14 @@ internal static class WorkerSessionKindExtensions
 
 /// <summary>
 /// ワーカーのセッション履歴の保存・復元（Issue #53 続き）。所有者は
-/// 組み立て側（レジストリ）で、WorkerRunner へ注入される。
+/// 組み立て側（レジストリ）で、WorkerSessionMiddleware へ注入される。
 ///
 /// エージェントは常駐させず、実行ごとに組み立てる（指示文・ツール・
 /// スキルはその時点の材料で）。残るのはセッション履歴だけで、実行前に
 /// 保存ファイルから読み込み、実行後に保存する。メモリ上にエージェントや
 /// セッションを保持し続けないため、実行中の中止・エラー時は保存しないことで
 /// 最後に保存できた状態が残る（無効化という操作は無い）。
-/// <see cref="RunTurnAsync"/> が読み込みから保存までを枠組み単位で直列化する。
+/// <see cref="Gate"/> が読み込みから保存までを枠組み単位で直列化する。
 ///
 /// セッションはこの枠組み＋長期ゴールの版に紐づけ、短期ゴールをまたいで
 /// 文脈を維持する（同じゴールの再試行も、次のゴールも同じ履歴で続ける。
@@ -57,7 +57,7 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
     private readonly GoalFramework _framework;
     private readonly WorkerAgentFactory _agentFactory;
     private readonly string _sessionFilePath;
-    private readonly SessionGate _gate = new();
+    internal SessionGate Gate { get; } = new();
 
     internal string FrameworkId => _framework.Id;
 
@@ -72,43 +72,7 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
         _sessionFilePath = settings.WorkerSessionFilePathFor(framework.Id);
     }
 
-    private KnowledgeDistributionState Distribution => _gate.Distribution;
-
-    /// <summary>
-    /// 実行後に結果を組み立て、応答の解釈失敗を表す結果でも履歴は保存する。
-    /// 結果の組み立て自体が例外で終わったときは保存しない。
-    /// 破棄も同じロックで待つため、実行中を横から消せない。
-    /// </summary>
-    internal Task<ExecutionResult> RunTurnAsync(
-        ShortTermGoal goal,
-        Func<PreparedSession, KnowledgeDistributionState, CancellationToken, Task<ObservedAgentRun>> execute,
-        Func<PreparedSession, ObservedAgentRun, ExecutionResult> projectResult,
-        CancellationToken cancellationToken) =>
-        _gate.RunAsync(async () =>
-        {
-            try
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var selection = _agentFactory.ResolveTools(goal);
-                if (selection.Infeasibility is { } declaration)
-                {
-                    return declaration;
-                }
-                var prepared = await LoadAsync(goal, selection, cancellationToken);
-                prepared.Recorder.BeginNewAttempt();
-                var run = await execute(prepared, Distribution, cancellationToken);
-                var projected = projectResult(prepared, run);
-                cancellationToken.ThrowIfCancellationRequested();
-                await SaveAsync(prepared, goal, cancellationToken);
-                return projected;
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _observer.OnDiagnosticLog(
-                    $"ワーカーの実行でエラーのため、実行を止めます: {ex.Message}");
-                throw;
-            }
-        }, cancellationToken);
+    private KnowledgeDistributionState Distribution => Gate.Distribution;
 
     /// <summary>
     /// 1回の実行分として組み立てたエージェントと、読み込んだセッション履歴。
@@ -130,7 +94,7 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
     /// 実行中ならロックで待ち、終わってから破棄する。
     /// </summary>
     public Task DiscardAsync(CancellationToken cancellationToken = default) =>
-        _gate.RunAsync(() =>
+        Gate.RunAsync(() =>
         {
             Distribution.Forget();
             WorkerSessionFiles.Delete(
@@ -147,7 +111,7 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
     /// 版が上がった場合は、同じ短期ゴールでも次ゴール扱いにする
     /// （目的・指示が変わっているため。従来の版上げ時の扱いと同じ）。
     /// </summary>
-    private async Task<PreparedSession> LoadAsync(
+    internal async Task<PreparedSession> LoadAsync(
         ShortTermGoal goal, WorkerToolSelection selection, CancellationToken cancellationToken)
     {
         var recorder = new StepRecorder();
@@ -213,7 +177,7 @@ internal sealed class WorkerSession : IWorkerSessionLifecycle
     /// 保存に失敗しても処理は止めず、診断として通知する（次回は最後に保存
     /// できた状態から再開する）。
     /// </summary>
-    private async Task SaveAsync(
+    internal async Task SaveAsync(
         PreparedSession prepared, ShortTermGoal goal,
         CancellationToken cancellationToken)
     {

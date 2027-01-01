@@ -11,10 +11,6 @@ public enum CyclePhaseKind
     Proposing,
     /// <summary>短期ゴールの実行（ワーカー）。試行ごとに1件。</summary>
     Executing,
-    /// <summary>旧形式の自己検証（検証者）。旧 state.json の表示互換のため残す。</summary>
-    Verifying,
-    /// <summary>旧形式のエスカレーション要約。旧 state.json の表示互換のため残す。</summary>
-    EscalationSummary,
     /// <summary>方向確認（検証者。Issue #30）。実行の後に1件。</summary>
     DirectionCheck,
     /// <summary>ロードマップ評価（プランナー。ステップ状態の更新と達成判定）。</summary>
@@ -29,16 +25,15 @@ public enum CyclePhaseKind
 }
 
 /// <summary>
-/// サイクル内のフェーズ／作業1件の記録。ワーカーの実行だけでなく、提案・検証・
+/// サイクル内のフェーズ／作業1件の記録。ワーカーの実行だけでなく、提案・方向確認・
 /// 振り返りなど他フェーズの挙動と作業単位のトークン消費をゴールツリーと報告詳細で
 /// 見えるようにするために、エンジンが各ランナー呼び出しの前後で作って報告へ残す。
 /// フェーズ記録のトークン合計は、報告のサイクル合計と一致する（二重計上しない）。
-/// この記録より前に保存された旧 state.json の報告では空になる（画面は従来表示に倒す）。
 /// </summary>
 public sealed class PhaseRecord
 {
     public CyclePhaseKind Kind { get; set; }
-    /// <summary>表示名（例: 提案／実行／検証）。</summary>
+    /// <summary>表示名（例: 提案／実行／方向確認）。</summary>
     public string Name { get; set; } = string.Empty;
     /// <summary>担当の役割（例: プランナー／ワーカー／検証／エンジン）。</summary>
     public string Role { get; set; } = string.Empty;
@@ -55,7 +50,6 @@ public sealed class PhaseRecord
     /// このフェーズの役割へ渡した共有ナレッジの分類（表示名）。
     /// 継続セッションへ「変更なし」の注記だけを渡した場合は「分類名（変更なし）」と記す。
     /// どの役割にどのナレッジが渡ったか画面で見えるようにするための記録（Issue #25）。
-    /// この記録より前に保存された旧 state.json の報告では空になる。
     /// </summary>
     public List<string> KnowledgeCategories { get; set; } = new();
 
@@ -72,8 +66,7 @@ public sealed class PhaseRecord
 
     /// <summary>
     /// このフェーズ中の API 呼び出しごとの計測（Issue #42）。LLM待ち時間・
-    /// トークン・リクエスト本文の大きさと文脈内訳を持つ。計測導入前に
-    /// 保存された旧 state.json の報告では空になる。
+    /// トークン・リクエスト本文の大きさと文脈内訳を持つ。
     /// </summary>
     public List<ApiCallTiming> ApiCalls { get; set; } = new();
 

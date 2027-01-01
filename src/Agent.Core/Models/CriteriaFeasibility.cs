@@ -6,7 +6,6 @@ namespace Agent.Core.Models;
 /// ゴール自体（期待する成果物）を実現できない場合に、作業を始める前に申告する。
 /// 申告は自己申告であり、そのまま鵜呑みにはしない。プランナーが判断して
 /// ゴール修正／スキル（ツール）変更／申告の却下のいずれかを決める。
-/// 型名・フィールド名は旧 state.json の読み込み互換のため当初のまま残している。
 /// </summary>
 public sealed class CriteriaInfeasibilityDeclaration
 {
@@ -34,7 +33,6 @@ public enum CriteriaFeasibilityDecision
 /// ゴール修正は「作業開始前の是正」として扱い、修正前後の期待成果物と理由を残す。
 /// 申告が効くのは実行冒頭のみ（作業途中のゴール緩和には使わない）。
 /// 短期ゴールとサイクル報告の両方に残し、報告詳細とゴールツリーで見えるようにする。
-/// この記録より前に保存された旧 state.json では空になる。
 /// </summary>
 public sealed class CriteriaFeasibilityRecord
 {
@@ -48,7 +46,7 @@ public sealed class CriteriaFeasibilityRecord
     public CriteriaFeasibilityDecision Decision { get; set; }
     /// <summary>判断の理由（プランナーの説明）。</summary>
     public string DecisionReason { get; set; } = string.Empty;
-    /// <summary>判断前の期待成果物（修正前。旧形式では検証基準一式）。</summary>
+    /// <summary>判断前の期待成果物（修正前）。</summary>
     public List<string> CriteriaBefore { get; set; } = new();
     /// <summary>判断後の期待成果物（修正後。却下・スキル変更では判断前と同じ）。</summary>
     public List<string> CriteriaAfter { get; set; } = new();

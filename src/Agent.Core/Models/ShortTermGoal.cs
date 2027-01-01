@@ -5,20 +5,15 @@ public enum ShortTermGoalStatus
 {
     Proposed,
     Running,
-    Verifying,
     Completed,
-    Failed,
     Escalated,
     /// <summary>上司の介入（窓口の cancel_current_activity）で中止された。</summary>
     Cancelled,
-    // Verifying / Failed は旧形式（検証基準による合否判定、Issue #30 以前）の
-    // 状態値。旧 state.json の読み込み互換のため残すが、新規には使わない。
 }
 
 /// <summary>
 /// 短期ゴール。狙いと期待する成果物を持ち、完了の判断はワーカーの自己確認と
-/// プランナーのステップ評価で行う。合否の物差しとしての検証基準は持たない
-/// （Issue #30 で廃止。旧 state.json の criteria フィールドは読み捨てる）。
+/// プランナーのステップ評価で行う。
 /// </summary>
 public sealed class ShortTermGoal
 {
@@ -52,7 +47,6 @@ public sealed class ShortTermGoal
     /// <summary>
     /// ゴールの実現可能性の申告→プランナー判断の記録（Issue #27、#30 で再定義）。
     /// ゴールが作業開始前に是正された場合は、修正前後の期待成果物がここに残る。
-    /// この記録より前に保存された旧 state.json では空。
     /// </summary>
     public List<CriteriaFeasibilityRecord> FeasibilityRecords { get; set; } = new();
 }

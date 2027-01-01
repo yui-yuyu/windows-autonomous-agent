@@ -20,8 +20,6 @@ public enum DriftSeverity
 /// <summary>
 /// 検証者による方向確認の記録（Issue #30）。サイクル報告と試行記録に残し、
 /// 報告詳細とゴールツリーで見えるようにする。
-/// この記録より前に保存された旧 state.json の報告では null になる
-/// （その場合は旧形式の検証結果を表示する）。
 /// </summary>
 public sealed class DirectionCheckRecord
 {

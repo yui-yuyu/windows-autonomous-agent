@@ -6,7 +6,7 @@ namespace Agent.Core.Tools;
 /// <summary>
 /// Execute セッション中のツール呼び出しを AttemptStep として記録するレコーダ。
 /// ファイルツール／CLI ツールのホストが呼び出しをこのレコーダ経由で実行し、
-/// MafAgentRunner が実行後にまとめて ExecutionResult へ載せる。
+/// WorkerResponseParser が実行後にまとめて ExecutionResult へ載せる。
 /// state.json の肥大化を防ぐため、要約は <see cref="MaxSummaryLength"/> 字で切り詰め、
 /// 1試行あたりの記録件数も <see cref="MaxStepsPerAttempt"/> 件で打ち切る。
 /// ツール呼び出しが並行しうるため、記録はロックで直列化する。

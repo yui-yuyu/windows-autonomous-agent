@@ -1,25 +1,18 @@
-using Agent.Core.Engine.Cycle;
-using Agent.Core.Engine.FrontDesk;
 using Agent.Core.Engine.Runners.Curator.Dummy;
-using Agent.Core.Engine.Runners.Curator;
 using Agent.Core.Engine.Runners.FrontDesk;
 using Agent.Core.Engine.Runners.FrontDesk.Dummy;
 using Agent.Core.Engine.Runners.Planner.Dummy;
-using Agent.Core.Engine.Runners.Planner;
 using Agent.Core.Engine.Runners.Shared;
 using Agent.Core.Engine.Runners.Verifier.Dummy;
-using Agent.Core.Engine.Runners.Verifier;
 using Agent.Core.Engine.Runners.Worker.Dummy;
-using Agent.Core.Engine.Runners.Worker;
 using Agent.Core.Knowledge;
-using Agent.Core.Models;
 using Agent.Core.Settings;
 using Agent.Core.Tools;
 
 namespace Agent.Core.Engine.Runners.Dummy;
 
 /// <summary>
-/// 骨格用のダミー実装。MAF／Azure 接続前の配線確認に使う。
+/// ダミー実装の組み立て専用 Factory。MAF／Azure 接続前の配線確認に使う。
 /// 決定的な再現ルール:
 /// - 3の倍数のサイクルでは長期ゴール変更提案を出し、確認型報告（確認待ち）を再現する。
 /// - ロードマップは固定の3ステップを返し、評価は「そのサイクルの短期ゴールが紐づく
@@ -50,23 +43,17 @@ namespace Agent.Core.Engine.Runners.Dummy;
 ///   版に紐づく継続状態（新規／同一ゴール継続／前ゴールから引き継ぎ）を追跡し、
 ///   実行サマリーに明記する。版上げは次ゴール扱い、破棄後は新規に戻り、
 ///   中止時は保存しないため最後に保存できた継続状態が残る。
-/// </summary>
-/// 役割ごとにクラスを分け（Issue #53）、このクラスは組み立てと委譲だけを担う。
+///
+/// 生成はこの Factory、保持は RunnerSet、実行は役割別 Runner が担う（Issue #53）。
 /// 計測は DummyCallMeasurement、役割別実装は DummyPlannerRunner /
 /// DummyWorkerRunner（枠組みごとのインスタンス。文脈管理は
 /// DummyPlannerSession / DummyWorkerSession が担い、レジストリが
 /// セッションと Runner の組を生成・保持して注入する）/
 /// DummyFrontDeskRunner / DummyVerifierRunner / DummyCuratorRunner。
-public sealed class DummyAgentRunner : IAgentRunner
+/// </summary>
+public static class DummyRunnerFactory
 {
-    private readonly FrameworkRunnerRegistry<
-        DummyPlannerRunner, DummyPlannerSession,
-        DummyWorkerRunner, DummyWorkerSession> _frameworkRunners;
-    private readonly DummyFrontDeskRunner _frontDesk;
-    private readonly DummyVerifierRunner _verifier;
-    private readonly DummyCuratorRunner _curator;
-
-    public DummyAgentRunner(
+    public static RunnerSet Create(
         IAgentCallObserver observer, KnowledgeStore? knowledgeStore = null,
         AgentSettings? settings = null, ToolSetup? toolSetup = null)
     {
@@ -76,7 +63,7 @@ public sealed class DummyAgentRunner : IAgentRunner
         var distributor = new KnowledgeDistributor(knowledgeStore, safeObserver);
         // ダミーはセッション保存ファイルを持たないため、アーカイブ時の
         // ファイル削除コールバックは不要（インスタンスを外すだけ）
-        _frameworkRunners = new FrameworkRunnerRegistry<
+        var frameworkRunners = new FrameworkRunnerRegistry<
             DummyPlannerRunner, DummyPlannerSession,
             DummyWorkerRunner, DummyWorkerSession>(
             framework =>
@@ -92,65 +79,11 @@ public sealed class DummyAgentRunner : IAgentRunner
                     distributor, toolSetup, session);
                 return (runner, session);
             });
-        _frontDesk = new DummyFrontDeskRunner(
-            knowledgeStore, safeObserver, distributor, measurement, new ConversationSessions());
-        _verifier = new DummyVerifierRunner(distributor, measurement);
-        _curator = new DummyCuratorRunner(knowledgeStore, distributor, measurement);
+        var verifier = new DummyVerifierRunner(distributor, measurement);
+        var curator = new DummyCuratorRunner(knowledgeStore, distributor, measurement);
+        return new RunnerSet(
+            frameworkRunners, verifier, curator,
+            actions => new DummyFrontDeskRunner(
+                knowledgeStore, safeObserver, distributor, measurement, new ConversationSessions(), actions));
     }
-
-    // 枠組みごとのプランナー／ワーカー（レジストリへ委譲）
-    public IPlannerRunner PlannerFor(GoalFramework framework) =>
-        _frameworkRunners.PlannerFor(framework);
-
-    public IWorkerRunner WorkerFor(GoalFramework framework) =>
-        _frameworkRunners.WorkerFor(framework);
-
-    public Task DiscardFrameworkAsync(
-        GoalFramework framework, CancellationToken cancellationToken = default) =>
-        _frameworkRunners.DiscardFrameworkAsync(framework, cancellationToken);
-
-    /// <summary>
-    /// 窓口の関数ツールの作用先（枠組みへのブリッジ）。アプリ側がエンジン生成後に
-    /// 設定する。設定されている場合、ダミー窓口の作用系は本物の窓口と同じく
-    /// ブリッジ（ツール相当）経由でエンジンへ作用する。
-    /// </summary>
-    public IFrontDeskActions? FrontDeskActions
-    {
-        get => _frontDesk.FrontDeskActions;
-        set => _frontDesk.FrontDeskActions = value;
-    }
-
-    // 検証者
-    public Task<DirectionCheckResult> CheckDirectionAsync(
-        GoalFramework framework, ShortTermGoal goal, ExecutionResult result,
-        CancellationToken cancellationToken) =>
-        _verifier.CheckDirectionAsync(framework, goal, result, cancellationToken);
-
-    // 窓口
-    public Task<FrontDeskReply> ChatWithFrontDeskAsync(
-        AgentState state, string userMessage, CyclePhase currentPhase,
-        EngineRunState runState, string? loopError,
-        ConversationContext conversation,
-        CancellationToken cancellationToken) =>
-        _frontDesk.ChatWithFrontDeskAsync(
-            state, userMessage, currentPhase, runState, loopError, conversation, cancellationToken);
-
-    public Task<FrontDeskReply?> ComposeFrontReportAsync(
-        FrontReportRequest request, CancellationToken cancellationToken) =>
-        _frontDesk.ComposeFrontReportAsync(request, cancellationToken);
-
-    // 整理役
-    public Task<KnowledgeCurationResult> CurateKnowledgeAsync(
-        CancellationToken cancellationToken) =>
-        _curator.CurateKnowledgeAsync(cancellationToken);
-
-    public RunnerSet GetRunnerSet() => new(
-        _frameworkRunners,
-        _verifier,
-        _curator,
-        actions =>
-        {
-            FrontDeskActions = actions;
-            return _frontDesk;
-        });
 }

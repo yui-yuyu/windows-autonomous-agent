@@ -15,7 +15,7 @@ namespace Agent.Core.Engine.Runners.FrontDesk.Maf;
 
 /// <summary>
 /// 窓口のセッション履歴の保存・復元（Phase C / Issue #13、切り分けは
-/// Issue #53 続き）。所有者は組み立て側（MafAgentRunner）で、
+/// Issue #53 続き）。MafRunnerFactory で生成され、
 /// FrontDeskRunner へ注入される。
 ///
 /// エージェントは常駐させず、会話のたびに組み立てる（人格・ツール
@@ -25,8 +25,7 @@ namespace Agent.Core.Engine.Runners.FrontDesk.Maf;
 /// 最後に保存できた状態が残る（無効化という操作は無い）。
 /// 会話単位の直列化はこのクラスのロック（会話キーごと）が担い、実行区間
 /// （読み込み→実行→保存）を <see cref="RunTurnAsync{T}"/> で囲む。
-/// 関数ツールの作用先（FrontDeskActions）は、エージェント生成に使うため
-/// ここで保持し、アプリ側は組み立て側経由で設定する。
+/// 関数ツールの作用先（IFrontDeskActions）はコンストラクタで受け取り、エージェント生成に使う。
 ///
 /// セッションは入口・相手（会話キー）ごとに分けて文脈を混ぜない
 /// （会話層の分離は Issue #33）。人格（persona.md、無ければ既定）と
@@ -40,15 +39,17 @@ internal sealed class FrontDeskSessions
     private readonly KnowledgeStore _knowledge;
     private readonly IAgentCallObserver _observer;
     private readonly MafAgentFactory _agents;
+    private readonly IFrontDeskActions _actions;
 
     internal FrontDeskSessions(
         AgentSettings settings, KnowledgeStore knowledge, IAgentCallObserver observer,
-        MafAgentFactory agents)
+        MafAgentFactory agents, IFrontDeskActions actions)
     {
         _settings = settings;
         _knowledge = knowledge;
         _observer = observer;
         _agents = agents;
+        _actions = actions ?? throw new ArgumentNullException(nameof(actions));
     }
 
     private readonly ConversationSessions _conversations = new();
@@ -58,13 +59,6 @@ internal sealed class FrontDeskSessions
     /// 上げ、古い履歴（状況報告モードに寄った文脈等）を引き継がないようにする。
     /// </summary>
     private const int FrontSessionVersion = 3;
-
-    /// <summary>
-    /// 窓口の関数ツールの作用先（枠組みへのブリッジ）。アプリ側がエンジン生成後に
-    /// 設定する。設定されている場合だけ窓口セッションへツール一式を渡す。
-    /// 未設定の場合は会話のみ（作用系ツールなし）で動作する。
-    /// </summary>
-    internal IFrontDeskActions? FrontDeskActions { get; set; }
 
     /// <summary>
     /// 実行区間（読み込み→実行→保存）を会話単位で直列化する。
@@ -112,7 +106,7 @@ internal sealed class FrontDeskSessions
 
     /// <summary>
     /// 窓口用エージェントを作る。store=false 構成＋CompactionProvider（要約圧縮）付き。
-    /// 状態に作用する操作は、FrontDeskActions が設定されている場合に限り、
+    /// 状態に作用する操作は、通常会話で入口設定が許す場合に限り、
     /// 枠組みへの関数ツール（get_status／add_goal／list_goals／switch_goal／
     /// archive_goal／inject_directive／cancel_current_activity／pause_framework／
     /// resume_framework／respond_attention）として渡す。
@@ -127,7 +121,7 @@ internal sealed class FrontDeskSessions
         // 配達文生成（Issue #38）ではツールを持たせない。報告を書く
         // ターンで状態への作用が起きないようにするため
         var tools = ToolSetFactory.Build(new ToolExecutionContext(
-            KnowledgeRole.Front, _knowledge, Actions: FrontDeskActions,
+            KnowledgeRole.Front, _knowledge, Actions: _actions,
             OnToolCalled: toolName => _observer.OnFrontDeskToolCalled(
                 new FrontDeskToolCallInfo(toolName)),
             Channel: channel, IncludeTools: includeTools));

@@ -192,7 +192,7 @@ public sealed class AgentSettings
 
     /// <summary>
     /// Azure 接続に使える設定が揃っているか（プレースホルダのままなら false）。
-    /// App はこれを見て MafAgentRunner と DummyAgentRunner を切り替える。
+    /// App はこれを見て MafRunnerFactory と DummyRunnerFactory を切り替える。
     /// </summary>
     public bool HasAzureConfiguration =>
         !string.IsNullOrWhiteSpace(ResolvedAzureEndpoint)
@@ -210,7 +210,7 @@ public sealed class AgentSettings
 
     /// <summary>
     /// 選択中プロバイダの接続設定が揃っているか。
-    /// App はこれを見て MafAgentRunner と DummyAgentRunner を切り替える。
+    /// App はこれを見て MafRunnerFactory と DummyRunnerFactory を切り替える。
     /// </summary>
     public bool HasModelConfiguration
     {

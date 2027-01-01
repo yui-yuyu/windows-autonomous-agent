@@ -11,7 +11,7 @@ namespace Agent.Core.Engine.Runners.FrontDesk.Maf;
 
 /// <summary>
 /// 窓口（会話と報告配達文生成）の MAF 実装。セッション履歴の保存・復元と
-/// エージェント生成は所有者である組み立て側（MafAgentRunner）が作った
+/// エージェント生成は MafRunnerFactory が作った
 /// FrontDeskSessions が担い、ここへ注入される（Issue #53 続き）。
 /// Runner はプロンプトの組み立てと実行、応答解釈をセッションに渡す。
 /// </summary>

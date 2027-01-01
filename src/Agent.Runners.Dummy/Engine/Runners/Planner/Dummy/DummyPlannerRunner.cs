@@ -6,7 +6,7 @@ using Agent.Core.Models;
 namespace Agent.Core.Engine.Runners.Planner.Dummy;
 
 /// <summary>
-/// プランナーのダミー実装（決定的な再現ルールは DummyAgentRunner 参照）。
+/// プランナーのダミー実装（決定的な再現ルールは DummyRunnerFactory 参照）。
 /// 本物と同じく枠組みごとのインスタンスで、生成時に GoalFramework 実体が固定される。
 /// セッション管理は所有者である組み立て側（レジストリ）が作った
 /// DummyPlannerSession と組で保持される（ダミーは継続文脈を持たない）。

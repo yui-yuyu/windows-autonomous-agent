@@ -75,7 +75,7 @@ internal sealed class SessionLog : IDisposable
 
     /// <summary>
     /// 文脈圧縮の要約リクエストを検出するためのマーカー文字列。継続セッションの
-    /// 呼び出し側（MafAgentRunner）が、その役割の要約プロンプトに含まれる固有の
+    /// 呼び出し側（AgentCallExecutor）が、その役割の要約プロンプトに含まれる固有の
     /// 一節を Begin 直後に設定する。要約生成は CompactionProvider が裏側で行う
     /// 別リクエストであり、リクエストボディに要約プロンプトがそのまま含まれる
     /// ことがモック実測で裏付けられているため、この照合で発動を検出できる。

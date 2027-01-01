@@ -27,7 +27,7 @@ Windows向け従業員型 自律エージェント（開発中）
 ### Phase 1: 仕組みの実働化 ✅ 完了（2026-12-09）
 
 - [x] 状態の自動保存・復元の配線（起動時に前回の状態から再開できるようにする）
-- [x] Microsoft Agent Framework の実接続（`IAgentRunner` の実装差し替え、Harness 採用判断）
+- [x] Microsoft Agent Framework の実接続（Factory によるランナーの切り替え、Harness 採用判断）
 - [x] Azure OpenAI への接続（エンドポイント・認証方式の確定、GPT-6 Luna でツール呼び出し確認）
 
 ### Phase 2: 最初のスキルを動かす

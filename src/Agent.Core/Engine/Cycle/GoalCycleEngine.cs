@@ -2638,19 +2638,17 @@ public sealed class GoalCycleEngine
         string timeOfDay, DateTimeOffset? onceAt,
         ConversationOrigin? origin = null)
     {
+        var definition = ScheduleDefinition.Create(recurrence, daysOfWeek, timeOfDay, onceAt, _clock());
+        return AddSchedule(title, description, purpose, definition, origin);
+    }
+
+    internal (GoalSchedule Schedule, GoalFramework Framework) AddSchedule(
+        string title, string? description, GoalPurpose? purpose,
+        ScheduleDefinition definition, ConversationOrigin? origin)
+    {
         if (string.IsNullOrWhiteSpace(title))
         {
             throw new ArgumentException("長期ゴールのタイトルが空です。", nameof(title));
-        }
-        if (onceAt is null && daysOfWeek.Count == 0)
-        {
-            throw new ArgumentException("発火する曜日が指定されていません。", nameof(daysOfWeek));
-        }
-        if (onceAt is null && ScheduleCalculator.ParseTimeOfDay(timeOfDay) is null)
-        {
-            throw new ArgumentException(
-                $"発火時刻を解釈できません: {timeOfDay}（\"HH:mm\" 形式で指定してください）",
-                nameof(timeOfDay));
         }
         // 定期実行は回ごとの記録を残す意味があるため、明示が無ければ
         // 成果物ファイル要りが既定（Issue #48）。不要と明示されれば従う
@@ -2658,18 +2656,8 @@ public sealed class GoalCycleEngine
         effectivePurpose.ArtifactFileRequired ??= true;
         var framework = GoalFramework.Create(
             title, description ?? string.Empty, effectivePurpose);
-        var schedule = new GoalSchedule
-        {
-            FrameworkId = framework.Id,
-            Recurrence = recurrence,
-            DaysOfWeek = daysOfWeek.Distinct().ToList(),
-            TimeOfDay = onceAt is { } at
-                ? at.ToString("HH:mm")
-                : ScheduleCalculator.ParseTimeOfDay(timeOfDay)!.Value.ToString("HH:mm"),
-            OnceAt = onceAt,
-            Enabled = true,
-            CreatedAt = _clock(),
-        };
+        var schedule = definition.BuildSchedule();
+        schedule.FrameworkId = framework.Id;
         framework.ScheduleId = schedule.Id;
         FrameworkWorkspace.EnsureFolderName(framework);
         // 出所（作った入口・相手）を記録し、実行回の報告をその入口へ返す（Issue #33）
@@ -2678,7 +2666,7 @@ public sealed class GoalCycleEngine
         _state.Schedules.Add(schedule);
         RecordIntervention(framework, SupervisorInterventionKind.ScheduleAdded,
             $"定時実行を登録しました: {ScheduleCalculator.Describe(schedule)}『{framework.Goal.Title}』");
-        _state.LastUpdatedAt = _clock();
+        _state.LastUpdatedAt = schedule.CreatedAt;
         FrameworkChanged?.Invoke();
         SafeInvoke(() => ScheduleChanged?.Invoke());
         return (schedule, framework);

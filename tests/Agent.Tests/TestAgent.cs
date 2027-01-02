@@ -14,7 +14,8 @@ internal sealed class TestAgent : IDisposable
     public RunnerSet Runners { get; }
     public GoalCycleEngine Engine { get; }
 
-    public TestAgent(AgentState? state = null, bool withKnowledge = false, Func<bool>? canRun = null)
+    public TestAgent(AgentState? state = null, bool withKnowledge = false, Func<bool>? canRun = null,
+        Func<DateTimeOffset>? clock = null)
     {
         KnowledgeStore? store = null;
         if (withKnowledge)
@@ -26,7 +27,7 @@ internal sealed class TestAgent : IDisposable
         Runners = DummyRunnerFactory.Create(Events, store);
         Engine = new GoalCycleEngine(Runners.FrameworkRunners, Runners.Verifier,
             Runners.Curator, Events, state ?? new AgentState(),
-            clock: () => DateTimeOffset.UnixEpoch, frameworksRoot: root.FullName, canRun: canRun);
+            clock: clock ?? (() => DateTimeOffset.UnixEpoch), frameworksRoot: root.FullName, canRun: canRun);
     }
 
     public FrontDeskService CreateDesk()

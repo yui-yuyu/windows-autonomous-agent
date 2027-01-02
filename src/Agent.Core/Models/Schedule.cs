@@ -82,16 +82,9 @@ public static class ScheduleCalculator
     /// <summary>"HH:mm"（"H:mm" も可）を時刻として解釈する。解釈できなければ null。</summary>
     public static TimeOnly? ParseTimeOfDay(string? text)
     {
-        var value = (text ?? string.Empty).Trim();
-        var parts = value.Split(':');
-        if (parts.Length != 2
-            || !int.TryParse(parts[0], out var hour)
-            || !int.TryParse(parts[1], out var minute)
-            || hour is < 0 or > 23 || minute is < 0 or > 59)
-        {
-            return null;
-        }
-        return new TimeOnly(hour, minute);
+        return TimeOnly.TryParseExact(text?.Trim(), "H:mm",
+            System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None, out var time) ? time : null;
     }
 
     /// <summary>
@@ -106,7 +99,7 @@ public static class ScheduleCalculator
         {
             return null;
         }
-        if (value.Contains("平日"))
+        if (value == "平日")
         {
             return new List<DayOfWeek>
             {
@@ -114,7 +107,7 @@ public static class ScheduleCalculator
                 DayOfWeek.Thursday, DayOfWeek.Friday,
             };
         }
-        if (value.Contains("毎日"))
+        if (value == "毎日")
         {
             return Enum.GetValues<DayOfWeek>().ToList();
         }
@@ -138,46 +131,17 @@ public static class ScheduleCalculator
 
     private static DayOfWeek? ParseDayToken(string token)
     {
-        // 「月曜日」「月曜」→「月」に寄せる（「日曜日」→「日」）
-        var normalized = token.Trim();
-        if (normalized.EndsWith("曜日"))
+        return token.ToLowerInvariant() switch
         {
-            normalized = normalized[..^2];
-        }
-        else if (normalized.EndsWith('曜'))
-        {
-            normalized = normalized[..^1];
-        }
-        return normalized switch
-        {
-            "月" => DayOfWeek.Monday,
-            "火" => DayOfWeek.Tuesday,
-            "水" => DayOfWeek.Wednesday,
-            "木" => DayOfWeek.Thursday,
-            "金" => DayOfWeek.Friday,
-            "土" => DayOfWeek.Saturday,
-            "日" => DayOfWeek.Sunday,
-            _ => Enum.TryParse<DayOfWeek>(token, ignoreCase: true, out var parsed)
-                 || TryParseEnglishAbbreviation(token, out parsed)
-                ? parsed
-                : null,
+            "月" or "月曜" or "月曜日" or "mon" or "monday" => DayOfWeek.Monday,
+            "火" or "火曜" or "火曜日" or "tue" or "tues" or "tuesday" => DayOfWeek.Tuesday,
+            "水" or "水曜" or "水曜日" or "wed" or "wednesday" => DayOfWeek.Wednesday,
+            "木" or "木曜" or "木曜日" or "thu" or "thur" or "thurs" or "thursday" => DayOfWeek.Thursday,
+            "金" or "金曜" or "金曜日" or "fri" or "friday" => DayOfWeek.Friday,
+            "土" or "土曜" or "土曜日" or "sat" or "saturday" => DayOfWeek.Saturday,
+            "日" or "日曜" or "日曜日" or "sun" or "sunday" => DayOfWeek.Sunday,
+            _ => null,
         };
-    }
-
-    private static bool TryParseEnglishAbbreviation(string token, out DayOfWeek day)
-    {
-        day = token.Trim().ToLowerInvariant() switch
-        {
-            "mon" => DayOfWeek.Monday,
-            "tue" or "tues" => DayOfWeek.Tuesday,
-            "wed" => DayOfWeek.Wednesday,
-            "thu" or "thur" or "thurs" => DayOfWeek.Thursday,
-            "fri" => DayOfWeek.Friday,
-            "sat" => DayOfWeek.Saturday,
-            "sun" => DayOfWeek.Sunday,
-            _ => (DayOfWeek)(-1),
-        };
-        return Enum.IsDefined(day);
     }
 
     /// <summary>繰り返し方の文字列を解釈する（weekly／毎週／once／一回限り 等）。</summary>

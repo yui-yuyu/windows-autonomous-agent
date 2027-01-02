@@ -280,63 +280,14 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         {
             return Task.FromResult("長期ゴールのタイトルが空だったため、登録しませんでした。");
         }
-        var parsedRecurrence = ScheduleCalculator.ParseRecurrence(recurrence);
-        if (parsedRecurrence is null)
-        {
-            return Task.FromResult(
-                $"繰り返し方を解釈できませんでした: {recurrence}。" +
-                "weekly（毎週）または once（一回限り）で指定してください。登録していません。");
-        }
-        DateTimeOffset? parsedOnceAt = null;
-        if (!string.IsNullOrWhiteSpace(onceAt))
-        {
-            // 日時はローカル時刻の壁時計として解釈し、エンジンの現在時刻の
-            // オフセットを付ける（実行環境のタイムゾーン設定に引きずられない）
-            if (!DateTime.TryParse(onceAt.Trim(), out var wallClock))
-            {
-                return Task.FromResult(
-                    $"一回限りの発火日時を解釈できませんでした: {onceAt}。" +
-                    "\"2026-12-14 09:00\" のような形式で指定してください。登録していません。");
-            }
-            var at = new DateTimeOffset(
-                DateTime.SpecifyKind(wallClock, DateTimeKind.Unspecified),
-                _engine.Now.Offset);
-            parsedOnceAt = at;
-            parsedRecurrence = ScheduleRecurrence.Once;
-            if (at <= _engine.Now)
-            {
-                return Task.FromResult(
-                    $"一回限りの発火日時 {at:yyyy/MM/dd HH:mm} は既に過ぎているため、登録しませんでした。" +
-                    "未来の日時を指定してください。");
-            }
-        }
-        var days = new List<DayOfWeek>();
-        if (parsedOnceAt is null)
-        {
-            var parsedDays = ScheduleCalculator.ParseDaysOfWeek(daysOfWeek);
-            if (parsedDays is null)
-            {
-                return Task.FromResult(
-                    $"発火する曜日を解釈できませんでした: {daysOfWeek}。" +
-                    "「月」「月・水・金」「平日」のような形式で指定してください。登録していません。");
-            }
-            days = parsedDays;
-            if (ScheduleCalculator.ParseTimeOfDay(timeOfDay) is null)
-            {
-                return Task.FromResult(
-                    $"発火時刻を解釈できませんでした: {timeOfDay}。" +
-                    "\"09:00\" のような形式で指定してください。登録していません。");
-            }
-        }
         try
         {
+            var definition = ScheduleDefinition.Parse(
+                daysOfWeek, timeOfDay, recurrence, onceAt, _engine.Now);
             var (schedule, framework) = _engine.AddSchedule(
-                title, description, purpose, parsedRecurrence.Value, days,
-                timeOfDay ?? string.Empty, parsedOnceAt, CurrentOrigin);
-            var next = ScheduleCalculator.NextFireAt(schedule, _engine.Now);
-            var nextNote = next is { } nextAt
-                ? $"次回は {nextAt:yyyy/MM/dd}({ScheduleCalculator.DayLabel(nextAt.DayOfWeek)}) {nextAt:HH:mm} に実行します。"
-                : "次回の実行時刻は未定です。";
+                title, description, purpose, definition, CurrentOrigin);
+            var nextAt = definition.NextFireAt;
+            var nextNote = $"次回は {nextAt:yyyy/MM/dd}({ScheduleCalculator.DayLabel(nextAt.DayOfWeek)}) {nextAt:HH:mm} に実行します。";
             var purposeNote = framework.Purpose.IsEmpty
                 ? "（内部メモ: 目的は未記録。聞き取れたら update_goal_purpose で記録する）"
                 : string.Empty;

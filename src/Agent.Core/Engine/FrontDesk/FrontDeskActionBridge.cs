@@ -246,9 +246,20 @@ public sealed class FrontDeskActionBridge : IFrontDeskActions
         _engine.RecordIntervention(
             SupervisorInterventionKind.Cancel,
             cancelled ? $"実行中のサイクルを中止: {detail}" : $"中止が指示されたが実行中のサイクルなし: {detail}");
-        return Task.FromResult(cancelled
-            ? "止める指示を出しました。いまの作業は区切りのところで止まります。"
-            : "いま実行中の作業はありませんでした。");
+        if (cancelled)
+        {
+            return Task.FromResult("止める指示を出しました。いまの作業は区切りのところで止まります。");
+        }
+
+        // 再開後も過去の達成報告は残るため、現在の状態と確定済みの報告を照合する。
+        var framework = State.ActiveFramework;
+        if (framework?.Status == GoalFrameworkStatus.Achieved
+            && framework.Reports.LastOrDefault()?.LongTermGoalAchieved == true)
+        {
+            return Task.FromResult($"『{framework.Goal.Title}』はすでに完了していたため、中止できませんでした。" +
+                "完了報告は依頼元に自動配達されるため、この後に届くことがあります。");
+        }
+        return Task.FromResult("中止は適用されませんでした。いま中止できる作業はありません。");
     }
 
     public Task<string> PauseFrameworkAsync(CancellationToken cancellationToken)

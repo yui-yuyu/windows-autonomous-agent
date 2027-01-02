@@ -203,17 +203,55 @@ public class CycleTests
     }
 
     [Fact]
+    public async Task FrontDeskCancellationAfterCommitBeforePublicationExplainsCompletion()
+    {
+        using var agent = new TestAgent();
+        var engine = agent.Engine;
+        var framework = engine.AddFramework("調査", null, null);
+        framework.Roadmap = new()
+        {
+            GoalId = framework.Goal.Id, GoalVersion = framework.Goal.Version,
+            Steps = [new() { Order = 1, Title = "確認" }]
+        };
+        var bridge = new FrontDeskActionBridge(engine, agent.Runners.FrameworkRunners);
+        var token = TestContext.Current.CancellationToken;
+        Task<string>? reply = null;
+        engine.PhaseChanged += change =>
+        {
+            if (change.Phase == CyclePhase.Completed)
+                reply = bridge.CancelCurrentActivityAsync("やっぱりいいや", token);
+        };
+
+        var report = await engine.RunOneCycleAsync(token);
+
+        Assert.True(report.LongTermGoalAchieved);
+        Assert.NotNull(reply);
+        var message = await reply;
+        Assert.Contains("すでに完了", message);
+        Assert.Contains("中止できませんでした", message);
+        Assert.Contains("完了報告", message);
+        Assert.Equal(message, await bridge.CancelCurrentActivityAsync("中止", token));
+
+        await engine.ReopenFrameworkAsync(framework.Id, null, null, "追加調査", null, cancellationToken: token);
+        var idle = await bridge.CancelCurrentActivityAsync("中止", token);
+        Assert.Contains("中止は適用されませんでした", idle);
+        Assert.DoesNotContain("完了", idle);
+    }
+
+    [Fact]
     public async Task SupervisorCancellationStoresOneCancelledReportBeforePublishing()
     {
         using var agent = new TestAgent();
         var engine = agent.Engine;
         var framework = engine.AddFramework("調査", null, null);
+        var bridge = new FrontDeskActionBridge(engine, agent.Runners.FrameworkRunners);
+        Task<string>? reply = null;
         var events = new List<(CyclePhase Phase, int Count, CycleReport? Published)>();
         engine.PhaseChanged += change =>
         {
             if (change.Phase == CyclePhase.Executing)
             {
-                engine.CancelCurrentActivity("中断");
+                reply = bridge.CancelCurrentActivityAsync("中断", TestContext.Current.CancellationToken);
             }
             if (change.Phase == CyclePhase.Completed)
             {
@@ -224,6 +262,8 @@ public class CycleTests
 
         var result = await engine.RunOneCycleAsync(TestContext.Current.CancellationToken);
 
+        Assert.NotNull(reply);
+        Assert.Contains("止める指示を出しました", await reply);
         Assert.Equal(ShortTermGoalStatus.Cancelled, result.Outcome);
         Assert.Same(result, Assert.Single(framework.Reports));
         Assert.Equal([(CyclePhase.Completed, 1, null), (CyclePhase.Completed, 1, result)], events);

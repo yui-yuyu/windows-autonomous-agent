@@ -16,16 +16,39 @@ public sealed class AgentState
     /// <summary>エンジンが現在作業する枠組みの Id。登録が無ければ null。</summary>
     public string? ActiveFrameworkId { get; set; }
 
+    private readonly Lock _usageLock = new();
+    private TokenUsage _usage = TokenUsage.Zero;
+
     /// <summary>全体の累計トークン消費（入力）。枠組み横断で数える。再起動後も引き継ぐ。</summary>
-    public long TotalInputTokens { get; set; }
+    public long TotalInputTokens
+    {
+        get => GetUsageSnapshot().InputTokens;
+        set { lock (_usageLock) _usage = _usage with { InputTokens = value }; }
+    }
     /// <summary>全体の累計トークン消費（出力）。</summary>
-    public long TotalOutputTokens { get; set; }
+    public long TotalOutputTokens
+    {
+        get => GetUsageSnapshot().OutputTokens;
+        set { lock (_usageLock) _usage = _usage with { OutputTokens = value }; }
+    }
     /// <summary>全体の累計トークン消費（合計）。</summary>
-    public long TotalTokens { get; set; }
+    public long TotalTokens
+    {
+        get => GetUsageSnapshot().TotalTokens;
+        set { lock (_usageLock) _usage = _usage with { TotalTokens = value }; }
+    }
     /// <summary>全体の累計のうちキャッシュから読まれたトークン（入力の内訳）。</summary>
-    public long TotalCachedReadTokens { get; set; }
+    public long TotalCachedReadTokens
+    {
+        get => GetUsageSnapshot().CachedReadTokens;
+        set { lock (_usageLock) _usage = _usage with { CachedReadTokens = value }; }
+    }
     /// <summary>全体の累計のうちキャッシュへ書かれたトークン（入力の内訳）。</summary>
-    public long TotalCacheWriteTokens { get; set; }
+    public long TotalCacheWriteTokens
+    {
+        get => GetUsageSnapshot().CacheWriteTokens;
+        set { lock (_usageLock) _usage = _usage with { CacheWriteTokens = value }; }
+    }
 
     /// <summary>
     /// 窓口チャットの会話履歴。窓口は枠組み横断で1つのため、会話も枠組みに分けず
@@ -41,7 +64,11 @@ public sealed class AgentState
     /// </summary>
     public List<ConversationChannelConfig> ConversationChannels { get; set; } = new();
 
-    public DateTimeOffset LastUpdatedAt { get; set; } = DateTimeOffset.Now;
+    public DateTimeOffset LastUpdatedAt
+    {
+        get { lock (_usageLock) return field; }
+        set { lock (_usageLock) field = value; }
+    } = DateTimeOffset.Now;
 
     /// <summary>
     /// 一時停止中かどうか（Issue #31）。ループはアプリ起動時から常駐し、
@@ -107,11 +134,27 @@ public sealed class AgentState
     public void AddUsage(TokenUsage usage)
     {
         var normalized = usage.Normalized();
-        TotalInputTokens += normalized.InputTokens;
-        TotalOutputTokens += normalized.OutputTokens;
-        TotalTokens += normalized.TotalTokens;
-        TotalCachedReadTokens += normalized.CachedReadTokens;
-        TotalCacheWriteTokens += normalized.CacheWriteTokens;
-        LastUpdatedAt = DateTimeOffset.Now;
+        lock (_usageLock)
+        {
+            _usage = _usage.Add(normalized);
+            LastUpdatedAt = DateTimeOffset.Now;
+        }
+    }
+
+    /// <summary>全体の累計5項目を同じ時点で取得する。個別プロパティはJSON互換用。</summary>
+    public TokenUsage GetUsageSnapshot()
+    {
+        lock (_usageLock) return _usage;
+    }
+
+    internal void RestoreUsage(TokenUsage usage)
+    {
+        lock (_usageLock) _usage = usage;
+    }
+
+    // 保存中に累計が進んでも5項目が混在しないようにする。リストは従来どおり共有する。
+    internal AgentState ShallowCopyForSave()
+    {
+        lock (_usageLock) return (AgentState)MemberwiseClone();
     }
 }

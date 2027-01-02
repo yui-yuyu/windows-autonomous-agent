@@ -81,8 +81,8 @@ public sealed partial class GoalCycleEngine
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _instructionLock = new();
 
-    // ランナー通知と外部からの中止要求だけが実行中の文脈を参照する。
-    private volatile CycleExecutionContext? _activeCycle;
+    private readonly FrameworkLifecycleCoordinator _lifecycle;
+    private CycleExecutionContext? _activeCycle => _lifecycle.Cycle;
 
     internal sealed class CycleExecutionContext(GoalFramework framework, CancellationTokenSource cancellation)
     {
@@ -153,7 +153,6 @@ public sealed partial class GoalCycleEngine
     // 定時実行の発火判定は、サイクル実行中でもキューへ溜められるよう
     // ループ本体とは別のタスクで定期的に回す（Issue #32）
     private Task? _scheduleCheckTask;
-    private readonly object _scheduleLock = new();
     private EngineRunState _runState = EngineRunState.Waiting;
     private string? _loopError;
 
@@ -174,6 +173,7 @@ public sealed partial class GoalCycleEngine
         _curator = curator ?? throw new ArgumentNullException(nameof(curator));
         _runnerEvents = runnerEvents ?? throw new ArgumentNullException(nameof(runnerEvents));
         _state = state ?? throw new ArgumentNullException(nameof(state));
+        _lifecycle = new FrameworkLifecycleCoordinator(_state);
         _maxFeasibilityRounds = Math.Max(0, maxFeasibilityRounds);
         _stagnationCycleLimit = Math.Max(0, stagnationCycleLimit);
         // 枠組み専用フォルダの親（Issue #39）。未指定なら sessions／logs と
@@ -329,7 +329,10 @@ public sealed partial class GoalCycleEngine
     public int StagnationCycleLimit => _stagnationCycleLimit;
 
     /// <summary>アクティブな枠組み（無ければ null）。</summary>
-    public GoalFramework? ActiveFramework => _state.ActiveFramework;
+    public GoalFramework? ActiveFramework
+    {
+        get { lock (_lifecycle.Gate) return _state.ActiveFramework; }
+    }
 
     /// <summary>サイクル消費を全体累計と枠組み累計の両方へ積む。</summary>
     private void AddUsageTotals(GoalFramework framework, TokenUsage usage)
@@ -373,11 +376,11 @@ public sealed partial class GoalCycleEngine
     /// 維持される。別の枠組みに残った確認待ちは、その枠組みへ戻るまで待機する。
     /// </summary>
     public bool IsAwaitingSupervisorResponse =>
-        _state.ActiveFramework?.PendingAttentionCycleNumber is not null;
+        ActiveFramework?.PendingAttentionCycleNumber is not null;
 
     /// <summary>アクティブな枠組みの確認待ち中の報告（なければ null）。</summary>
     public CycleReport? PendingAttentionReport =>
-        _state.ActiveFramework?.PendingAttentionReport;
+        ActiveFramework?.PendingAttentionReport;
 
     /// <summary>フェーズ遷移や判断理由のログ（「相談しなかった理由」の記録先も兼ねる）。</summary>
     public event Action<string>? Log;
@@ -482,13 +485,7 @@ public sealed partial class GoalCycleEngine
     /// </summary>
     private bool HasRunnableFramework()
     {
-        var framework = _state.ActiveFramework;
-        return framework is not null
-               && framework.Status != GoalFrameworkStatus.Archived
-               && framework.Status != GoalFrameworkStatus.Achieved
-               && framework.Goal.Status != LongTermGoalStatus.Achieved
-               && (framework.ScheduleId is null
-                   || framework.CurrentScheduleRunNumber is not null);
+        lock (_lifecycle.Gate) return _lifecycle.HasRunnableFramework();
     }
 
     /// <summary>
@@ -527,7 +524,7 @@ public sealed partial class GoalCycleEngine
     /// </summary>
     private void ReconcileScheduleInbox()
     {
-        lock (_scheduleLock)
+        lock (_lifecycle.Gate)
         {
             foreach (var item in _state.InboxEvents.Where(e =>
                          e.Kind == InboxEventKind.ScheduleFired
@@ -759,14 +756,15 @@ public sealed partial class GoalCycleEngine
     /// 従来どおり OperationCanceledException として伝播する。
     /// </summary>
     public async Task<CycleReport> RunOneCycleAsync(CancellationToken cancellationToken = default)
+        => (await ExecuteCycleAsync(cancellationToken, fromLoop: false))!;
+
+    private async Task<CycleReport?> ExecuteCycleAsync(CancellationToken cancellationToken, bool fromLoop)
     {
-        var framework = PrepareCycleFramework();
-        var cycleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var cycle = new CycleExecutionContext(framework, cycleCts);
-        _activeCycle = cycle;
+        var cycle = _lifecycle.BeginCycle(cancellationToken, fromLoop, out var cycleToken);
+        if (cycle is null) return null;
         try
         {
-            return await RunOneCycleCoreAsync(cycle, cycleCts.Token);
+            return await RunOneCycleCoreAsync(cycle, cycleToken);
         }
         catch (OperationCanceledException)
         {
@@ -781,41 +779,9 @@ public sealed partial class GoalCycleEngine
         finally
         {
             cycle.TryClose(out _); // 例外終了時も、取得済みの参照からの新規受付を防ぐ。
-            _activeCycle = null;
+            _lifecycle.EndCycle();
             cycle.Release();
         }
-    }
-
-    private GoalFramework PrepareCycleFramework()
-    {
-        // このサイクルの対象枠組みを捕捉する。途中で切り替えが起きても、
-        // このサイクルの報告・進捗は捕捉した枠組みへ帰属する。
-        var framework = _state.ActiveFramework
-            ?? throw new InvalidOperationException(
-                "アクティブな枠組み（長期ゴール）がありません。先にゴールを登録してください。");
-        if (framework.Status == GoalFrameworkStatus.Archived)
-        {
-            throw new InvalidOperationException(
-                $"枠組み『{framework.Goal.Title}』はアーカイブ済みのため、サイクルは実行しません。");
-        }
-        if (framework.Goal.Status == LongTermGoalStatus.Achieved
-            || framework.Status == GoalFrameworkStatus.Achieved)
-        {
-            throw new InvalidOperationException("長期ゴールは達成済みです。これ以上サイクルは実行しません。");
-        }
-        if (framework.Status != GoalFrameworkStatus.Active)
-        {
-            // 下書き・休止中の枠組みがアクティブに指定されている場合は
-            // 作業対象として有効化してから回す
-            ActivateFramework(framework);
-        }
-        if (framework.PendingAttentionCycleNumber is not null)
-        {
-            throw new InvalidOperationException(
-                $"サイクル {framework.PendingAttentionCycleNumber} の報告が確認待ちです。上司役の応答があるまで次サイクルへ進めません。");
-        }
-
-        return framework;
     }
 
     private async Task<CycleReport> RunOneCycleCoreAsync(
@@ -992,10 +958,7 @@ public sealed partial class GoalCycleEngine
     {
         var cycleNumber = report.CycleNumber;
         report.RoadmapNote += $"\n長期ゴール『{framework.Goal.Title}』の完了条件を満たし、達成と判定しました。";
-        framework.Goal.Status = LongTermGoalStatus.Achieved;
-        framework.Goal.UpdatedAt = DateTimeOffset.Now;
-        framework.Status = GoalFrameworkStatus.Achieved;
-        framework.UpdatedAt = DateTimeOffset.Now;
+        _lifecycle.Achieve(framework);
         if (framework.ScheduleId is not null && framework.CurrentScheduleRunNumber is { } runNumber)
         {
             // 定時実行: 今回分が達成したら次回待ちへ戻る。次回発火までは
@@ -1484,12 +1447,7 @@ public sealed partial class GoalCycleEngine
         // 枠組み専用の作業フォルダを割り当てる（Issue #35。実フォルダは
         // ランナーが初回実行時に作る）
         FrameworkWorkspace.EnsureFolderName(framework);
-        var activate = CanActivateNewFramework();
-        _state.Frameworks.Add(framework);
-        if (activate)
-        {
-            ActivateFramework(framework);
-        }
+        var activate = _lifecycle.Register(framework);
         RecordIntervention(framework, SupervisorInterventionKind.GoalAdded,
             $"新しい長期ゴールを登録しました: 『{framework.Goal.Title}』" +
             (activate ? "（アクティブにして開始）" : "（下書きとして登録。切り替えで開始）"));
@@ -1512,75 +1470,22 @@ public sealed partial class GoalCycleEngine
         ConversationOrigin? origin = null,
         CancellationToken cancellationToken = default)
     {
-        var target = FindFramework(frameworkIdOrTitle)
-            ?? throw new InvalidOperationException(
-                $"枠組みが見つかりません: {frameworkIdOrTitle}");
-        if (target.ScheduleId is not null)
+        using var reservation = _lifecycle.ReserveChange(frameworkIdOrTitle, FrameworkLifecycleCoordinator.Change.Reopen);
+        var target = reservation.Target;
+        if (IsCycleRunning)
         {
-            throw new InvalidOperationException(
-                $"枠組み『{target.Goal.Title}』は定時実行のため再開・版上げできません。" +
-                "内容を変えたい場合はスケジュールを取り消してから通常ゴールとして登録してください。");
+            CancelCurrentActivity(
+                $"枠組みの切り替え（『{target.Goal.Title}』へ）のため、現在の活動を中止します");
+            await WaitForCycleIdleAsync(cancellationToken);
         }
-        if (_activeCycle?.Framework.Id == target.Id)
-        {
-            throw new InvalidOperationException(
-                $"枠組み『{target.Goal.Title}』は現在実行中のため、再開・版上げはできません。" +
-                "追加の指示は inject_directive で差し込んでください。");
-        }
+        var previous = _lifecycle.Reopen(reservation, newTitle, newDescription, reason, purposeUpdate, origin);
         var goal = target.Goal;
-        var fromVersion = goal.Version;
-        if (!string.IsNullOrWhiteSpace(newTitle))
-        {
-            goal.Title = newTitle.Trim();
-        }
-        if (!string.IsNullOrWhiteSpace(newDescription))
-        {
-            goal.Description = newDescription.Trim();
-        }
-        goal.Version = fromVersion + 1;
-        goal.Status = LongTermGoalStatus.Active;
-        goal.UpdatedAt = DateTimeOffset.Now;
-        goal.ChangeHistory.Add(new GoalChangeRecord
-        {
-            ChangedAt = DateTimeOffset.Now,
-            FromVersion = fromVersion,
-            ToVersion = goal.Version,
-            Reason = string.IsNullOrWhiteSpace(reason)
-                ? "追加の依頼による再開・版上げ"
-                : reason.Trim(),
-            ApprovedBy = "上司役",
-        });
-        // ロードマップと完了条件は作り直す。目的・報告・教訓・作業フォルダ・
-        // セッション文脈は引き継ぐ（セッションは版が上がっても同じ枠組み分を
-        // 復元する。Issue #35）
-        target.Roadmap = null;
-        goal.CompletionCriteria = new List<string>();
-        target.PendingAttentionCycleNumber = null;
-        target.PendingRetryGoalId = null;
-        if (purposeUpdate is not null)
-        {
-            target.Purpose.MergeFrom(purposeUpdate);
-        }
-        if (origin is not null)
-        {
-            target.Origin = origin.Clone();
-        }
-        FrameworkWorkspace.EnsureFolderName(target);
-        target.Status = GoalFrameworkStatus.Suspended;
+        var fromVersion = goal.Version - 1;
         RecordIntervention(target, SupervisorInterventionKind.GoalReopened,
             $"枠組み『{goal.Title}』を再開し、長期ゴールを v{fromVersion} → v{goal.Version} にしました" +
             (string.IsNullOrWhiteSpace(reason) ? "。" : $"（理由: {reason.Trim()}）。"));
         _state.LastUpdatedAt = DateTimeOffset.Now;
-        // アクティブ化（実行中の別枠組みがあれば中止して切り替える。
-        // 既にアクティブな枠組みの再開は切り替えが早期リターンするため直接起こす）
-        if (_state.ActiveFrameworkId == target.Id)
-        {
-            ActivateFramework(target);
-        }
-        else
-        {
-            await SwitchFrameworkAsync(target.Id, cancellationToken);
-        }
+        if (previous != target) RecordSwitch(target, previous);
         FrameworkChanged?.Invoke();
         return target;
     }
@@ -1625,12 +1530,7 @@ public sealed partial class GoalCycleEngine
             })
             .ToList();
         FrameworkWorkspace.EnsureFolderName(framework);
-        var activate = CanActivateNewFramework();
-        _state.Frameworks.Add(framework);
-        if (activate)
-        {
-            ActivateFramework(framework);
-        }
+        var activate = _lifecycle.Register(framework);
         RecordIntervention(framework, SupervisorInterventionKind.GoalDerived,
             $"枠組み『{parent.Goal.Title}』から派生して『{framework.Goal.Title}』を登録しました" +
             (activate ? "（アクティブにして開始）。" : "（下書きとして登録。切り替えで開始）。"));
@@ -1724,16 +1624,9 @@ public sealed partial class GoalCycleEngine
     public async Task<GoalFramework> SwitchFrameworkAsync(
         string frameworkIdOrTitle, CancellationToken cancellationToken = default)
     {
-        var target = FindFramework(frameworkIdOrTitle)
-            ?? throw new InvalidOperationException(
-                $"枠組みが見つかりません: {frameworkIdOrTitle}");
-        if (target.Status == GoalFrameworkStatus.Archived)
-        {
-            throw new InvalidOperationException(
-                $"枠組み『{target.Goal.Title}』はアーカイブ済みのため、切り替えられません。");
-        }
-        var previous = _state.ActiveFramework;
-        if (previous is not null && previous.Id == target.Id)
+        using var reservation = _lifecycle.ReserveChange(frameworkIdOrTitle, FrameworkLifecycleCoordinator.Change.Switch);
+        var target = reservation.Target;
+        if (_state.ActiveFrameworkId == target.Id)
         {
             return target;
         }
@@ -1747,17 +1640,14 @@ public sealed partial class GoalCycleEngine
             await WaitForCycleIdleAsync(cancellationToken);
         }
 
-        if (previous is not null && previous.Status == GoalFrameworkStatus.Active)
-        {
-            previous.Status = GoalFrameworkStatus.Suspended;
-            if (previous.Goal.Status == LongTermGoalStatus.Active)
-            {
-                previous.Goal.Status = LongTermGoalStatus.Suspended;
-                previous.Goal.UpdatedAt = DateTimeOffset.Now;
-            }
-            previous.UpdatedAt = DateTimeOffset.Now;
-        }
-        ActivateFramework(target);
+        var previous = _lifecycle.Switch(reservation);
+        RecordSwitch(target, previous);
+        FrameworkChanged?.Invoke();
+        return target;
+    }
+
+    private void RecordSwitch(GoalFramework target, GoalFramework? previous)
+    {
         var detail = previous is null
             ? $"アクティブな枠組みを『{target.Goal.Title}』にしました。"
             : $"アクティブな枠組みを『{previous.Goal.Title}』から『{target.Goal.Title}』へ切り替えました。";
@@ -1767,8 +1657,6 @@ public sealed partial class GoalCycleEngine
             RecordIntervention(previous, SupervisorInterventionKind.GoalSwitched, detail);
         }
         _state.LastUpdatedAt = DateTimeOffset.Now;
-        FrameworkChanged?.Invoke();
-        return target;
     }
 
     /// <summary>
@@ -1780,9 +1668,8 @@ public sealed partial class GoalCycleEngine
     public async Task<GoalFramework> ArchiveFrameworkAsync(
         string frameworkIdOrTitle, CancellationToken cancellationToken = default)
     {
-        var target = FindFramework(frameworkIdOrTitle)
-            ?? throw new InvalidOperationException(
-                $"枠組みが見つかりません: {frameworkIdOrTitle}");
+        using var reservation = _lifecycle.ReserveChange(frameworkIdOrTitle, FrameworkLifecycleCoordinator.Change.Archive);
+        var target = reservation.Target;
         if (target.Status == GoalFrameworkStatus.Archived)
         {
             return target;
@@ -1794,30 +1681,7 @@ public sealed partial class GoalCycleEngine
                 $"枠組み『{target.Goal.Title}』のアーカイブのため、現在の活動を中止します");
             await WaitForCycleIdleAsync(cancellationToken);
         }
-        target.Status = GoalFrameworkStatus.Archived;
-        if (target.Goal.Status == LongTermGoalStatus.Active)
-        {
-            target.Goal.Status = LongTermGoalStatus.Suspended;
-            target.Goal.UpdatedAt = DateTimeOffset.Now;
-        }
-        // 定時実行の枠組みをアーカイブしたら、スケジュールも止めて
-        // 実行待ち分を取り除く（記録は残る）
-        if (target.ScheduleId is { } scheduleId
-            && _state.FindSchedule(scheduleId) is { } schedule)
-        {
-            schedule.Enabled = false;
-            schedule.CancelledAt ??= _clock();
-            _state.ScheduleQueue.RemoveAll(q => q.ScheduleId == scheduleId);
-            MailboxState.MarkScheduleFailed(
-                _state, scheduleId, null, "枠組みのアーカイブにより実行しません。");
-            target.CurrentScheduleRunNumber = null;
-            target.CurrentScheduleRunScheduledFor = null;
-        }
-        target.UpdatedAt = DateTimeOffset.Now;
-        if (wasActive)
-        {
-            _state.ActiveFrameworkId = null;
-        }
+        _lifecycle.Archive(reservation, target.ScheduleId is null ? default : _clock());
         RecordIntervention(target, SupervisorInterventionKind.GoalArchived,
             $"枠組み『{target.Goal.Title}』をアーカイブしました。");
         _state.LastUpdatedAt = DateTimeOffset.Now;
@@ -1833,44 +1697,7 @@ public sealed partial class GoalCycleEngine
     /// <summary>Id の完全一致、次にタイトルの完全一致で枠組みを探す（無ければ null）。</summary>
     public GoalFramework? FindFramework(string? frameworkIdOrTitle)
     {
-        if (string.IsNullOrWhiteSpace(frameworkIdOrTitle))
-        {
-            return null;
-        }
-        var key = frameworkIdOrTitle.Trim();
-        return _state.Frameworks.FirstOrDefault(f => f.Id == key)
-               ?? _state.Frameworks.FirstOrDefault(f => f.Goal.Title == key);
-    }
-
-    /// <summary>
-    /// 新規・派生枠組みをそのまま開始してよいか。アクティブな枠組みが無い場合に
-    /// 加え、達成済み・アーカイブ済みだけがアクティブに残っている場合も開始する
-    /// （達成後もアクティブポインタは残るため、null 判定だけだと新規依頼が
-    /// 下書きになって切り替え指示なしに始まらない）。作業中（未完了）の
-    /// 枠組みがある場合は従来どおり下書きとして積む。
-    /// </summary>
-    private bool CanActivateNewFramework()
-    {
-        var active = _state.ActiveFramework;
-        return active is null
-               || active.Status is GoalFrameworkStatus.Achieved or GoalFrameworkStatus.Archived
-               || active.Goal.Status == LongTermGoalStatus.Achieved;
-    }
-
-    /// <summary>枠組みをアクティブにする（状態と長期ゴール側の状態を揃える）。</summary>
-    private void ActivateFramework(GoalFramework framework)
-    {
-        _state.ActiveFrameworkId = framework.Id;
-        if (framework.Status is GoalFrameworkStatus.Draft or GoalFrameworkStatus.Suspended)
-        {
-            framework.Status = GoalFrameworkStatus.Active;
-        }
-        if (framework.Goal.Status is LongTermGoalStatus.Draft or LongTermGoalStatus.Suspended)
-        {
-            framework.Goal.Status = LongTermGoalStatus.Active;
-            framework.Goal.UpdatedAt = DateTimeOffset.Now;
-        }
-        framework.UpdatedAt = DateTimeOffset.Now;
+        lock (_lifecycle.Gate) return _lifecycle.FindFramework(frameworkIdOrTitle);
     }
 
     /// <summary>実行中サイクルが閉じるまで待つ（切り替え・アーカイブの前処理）。</summary>
@@ -1924,8 +1751,7 @@ public sealed partial class GoalCycleEngine
         FrameworkWorkspace.EnsureFolderName(framework);
         // 出所（作った入口・相手）を記録し、実行回の報告をその入口へ返す（Issue #33）
         framework.Origin = origin?.Clone();
-        _state.Frameworks.Add(framework);
-        _state.Schedules.Add(schedule);
+        _lifecycle.Register(framework, schedule);
         RecordIntervention(framework, SupervisorInterventionKind.ScheduleAdded,
             $"定時実行を登録しました: {ScheduleCalculator.Describe(schedule)}『{framework.Goal.Title}』");
         _state.LastUpdatedAt = schedule.CreatedAt;
@@ -1942,21 +1768,28 @@ public sealed partial class GoalCycleEngine
     public (GoalSchedule Schedule, GoalFramework? Framework) CancelSchedule(
         string scheduleIdOrFrameworkIdOrTitle)
     {
-        var schedule = FindSchedule(scheduleIdOrFrameworkIdOrTitle)
-                       ?? throw new InvalidOperationException(
-                           $"スケジュールが見つかりません: {scheduleIdOrFrameworkIdOrTitle}");
-        var framework = _state.FindFramework(schedule.FrameworkId);
-        var queued = _state.ScheduleQueue
-            .Where(q => q.ScheduleId == schedule.Id).ToList();
-        var removed = _state.ScheduleQueue.RemoveAll(q => q.ScheduleId == schedule.Id);
-        foreach (var item in queued)
+        var now = _clock();
+        GoalSchedule schedule;
+        GoalFramework? framework;
+        int removed;
+        lock (_lifecycle.Gate)
         {
-            MailboxState.MarkScheduleFailed(
-                _state, schedule.Id, item.ScheduledFor,
-                "スケジュール取消により実行しません。");
+            schedule = FindSchedule(scheduleIdOrFrameworkIdOrTitle)
+                           ?? throw new InvalidOperationException(
+                               $"スケジュールが見つかりません: {scheduleIdOrFrameworkIdOrTitle}");
+            framework = _state.FindFramework(schedule.FrameworkId);
+            var queued = _state.ScheduleQueue
+                .Where(q => q.ScheduleId == schedule.Id).ToList();
+            removed = _state.ScheduleQueue.RemoveAll(q => q.ScheduleId == schedule.Id);
+            foreach (var item in queued)
+            {
+                MailboxState.MarkScheduleFailed(
+                    _state, schedule.Id, item.ScheduledFor,
+                    "スケジュール取消により実行しません。");
+            }
+            schedule.Enabled = false;
+            schedule.CancelledAt = now;
         }
-        schedule.Enabled = false;
-        schedule.CancelledAt = _clock();
         RecordIntervention(framework, SupervisorInterventionKind.ScheduleCancelled,
             $"定時実行を取り消しました: {ScheduleCalculator.Describe(schedule)}" +
             $"『{framework?.Goal.Title ?? schedule.FrameworkId}』" +
@@ -1989,10 +1822,11 @@ public sealed partial class GoalCycleEngine
     /// </summary>
     public void CheckSchedules()
     {
-        lock (_scheduleLock)
+        var now = _clock();
+        var messages = new List<string>();
+        var changed = false;
+        lock (_lifecycle.Gate)
         {
-            var now = _clock();
-            var changed = false;
             foreach (var schedule in _state.Schedules.Where(s => s.Enabled).ToList())
             {
                 var due = ScheduleCalculator.DueOccurrence(schedule, now);
@@ -2033,7 +1867,7 @@ public sealed partial class GoalCycleEngine
                                 schedule.Id, due.Value),
                         });
                     }
-                    Log?.Invoke($"定時実行『{framework?.Goal.Title ?? schedule.FrameworkId}』は" +
+                    messages.Add($"定時実行『{framework?.Goal.Title ?? schedule.FrameworkId}』は" +
                                 "枠組みが無い／アーカイブ済みのため、スケジュールを無効化しました。");
                     continue;
                 }
@@ -2045,7 +1879,7 @@ public sealed partial class GoalCycleEngine
                     aggregated.CompletedAt = now;
                     aggregated.LastError = "既存の実行待ちへ集約しました。";
                     MailboxState.Prune(_state);
-                    Log?.Invoke($"定時実行『{framework.Goal.Title}』が発火しましたが、" +
+                    messages.Add($"定時実行『{framework.Goal.Title}』が発火しましたが、" +
                                 "実行待ちが既にあるため1件に集約しました。");
                     continue;
                 }
@@ -2058,15 +1892,16 @@ public sealed partial class GoalCycleEngine
                 });
                 MailboxState.EnqueueScheduleFired(
                     _state, schedule, framework, due.Value, now);
-                Log?.Invoke($"定時実行『{framework.Goal.Title}』が発火し、実行キューへ入りました" +
+                messages.Add($"定時実行『{framework.Goal.Title}』が発火し、実行キューへ入りました" +
                             $"（予定 {due:yyyy/MM/dd HH:mm}／キュー {_state.ScheduleQueue.Count} 件）。");
             }
             if (changed)
             {
                 _state.LastUpdatedAt = now;
-                SafeInvoke(() => ScheduleChanged?.Invoke());
             }
         }
+        foreach (var message in messages) Log?.Invoke(message);
+        if (changed) SafeInvoke(() => ScheduleChanged?.Invoke());
     }
 
     /// <summary>
@@ -2075,79 +1910,12 @@ public sealed partial class GoalCycleEngine
     /// </summary>
     private bool TryStartNextQueuedRun()
     {
-        lock (_scheduleLock)
-        {
-            while (_state.ScheduleQueue.Count > 0)
-            {
-                var item = _state.ScheduleQueue[0];
-                var schedule = _state.FindSchedule(item.ScheduleId);
-                var framework = _state.FindFramework(item.FrameworkId);
-                _state.ScheduleQueue.RemoveAt(0);
-                if (schedule is null || framework is null
-                    || framework.Status == GoalFrameworkStatus.Archived
-                    || (!schedule.Enabled && schedule.CancelledAt is not null))
-                {
-                    MailboxState.MarkScheduleFailed(
-                        _state, item.ScheduleId, item.ScheduledFor,
-                        "スケジュール取消／枠組み不在のため実行しません。");
-                    Log?.Invoke($"実行キューの定時実行（予定 {item.ScheduledFor:yyyy/MM/dd HH:mm}）は" +
-                                "スケジュール取消／枠組み不在のため実行しません。");
-                    SafeInvoke(() => ScheduleChanged?.Invoke());
-                    continue;
-                }
-                StartScheduledRun(schedule, framework, item);
-                return true;
-            }
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// 定時実行の新しい実行回を開始する。実行回を数え上げ、ロードマップを
-    /// 作り直せる状態（前回の達成を解く）にして枠組みをアクティブにする。
-    /// ワーカー／プランナーの文脈は枠組み単位で維持されるため、回をまたいで
-    /// 引き継がれる。一回限りは実行開始で無効化する。
-    /// </summary>
-    private void StartScheduledRun(
-        GoalSchedule schedule, GoalFramework framework, ScheduledRunQueueItem item)
-    {
-        var previous = _state.ActiveFramework;
-        if (previous is not null && previous.Id != framework.Id
-            && previous.Status == GoalFrameworkStatus.Active)
-        {
-            previous.Status = GoalFrameworkStatus.Suspended;
-            if (previous.Goal.Status == LongTermGoalStatus.Active)
-            {
-                previous.Goal.Status = LongTermGoalStatus.Suspended;
-                previous.Goal.UpdatedAt = DateTimeOffset.Now;
-            }
-            previous.UpdatedAt = DateTimeOffset.Now;
-        }
-
-        MailboxState.MarkScheduleStarted(
-            _state, schedule.Id, item.ScheduledFor);
-        framework.ScheduleRunCount++;
-        framework.CurrentScheduleRunNumber = framework.ScheduleRunCount;
-        framework.CurrentScheduleRunScheduledFor = item.ScheduledFor;
-        framework.Roadmap = null;
-        framework.PendingRetryGoalId = null;
-        // 前回の落選候補は今回の計画へ持ち込まない
-        framework.Backlog.RemoveAll(b => b.Status == BacklogItemStatus.Pending);
-        framework.Goal.Status = LongTermGoalStatus.Active;
-        framework.Goal.UpdatedAt = DateTimeOffset.Now;
-        framework.Status = GoalFrameworkStatus.Active;
-        framework.UpdatedAt = DateTimeOffset.Now;
-        _state.ActiveFrameworkId = framework.Id;
-        if (schedule.Recurrence == ScheduleRecurrence.Once)
-        {
-            schedule.Enabled = false;
-        }
-        _state.LastUpdatedAt = _clock();
-        Log?.Invoke($"定時実行 第{framework.CurrentScheduleRunNumber}回『{framework.Goal.Title}』を" +
-                    $"開始します（予定 {item.ScheduledFor:yyyy/MM/dd HH:mm}）。" +
-                    "ロードマップは今回分として作り直します。");
-        FrameworkChanged?.Invoke();
-        SafeInvoke(() => ScheduleChanged?.Invoke());
+        var messages = new List<string>();
+        var started = _lifecycle.TryStartNextQueuedRun(_clock(), messages);
+        foreach (var message in messages) Log?.Invoke(message);
+        if (started) FrameworkChanged?.Invoke();
+        if (messages.Count > 0) SafeInvoke(() => ScheduleChanged?.Invoke());
+        return started;
     }
 
     /// <summary>
@@ -2204,7 +1972,7 @@ public sealed partial class GoalCycleEngine
                 announcedWaiting = false;
 
                 SetRunState(EngineRunState.Running);
-                await RunOneCycleAsync(cancellationToken);
+                await ExecuteCycleAsync(cancellationToken, fromLoop: true);
 
                 // 暴走防止に短い待機を挟む（待機中はLLMを回さない設計）
                 await Task.Delay(1000, cancellationToken);

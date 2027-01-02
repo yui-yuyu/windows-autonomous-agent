@@ -8,6 +8,7 @@ namespace Agent.Tests;
 public sealed class FileAccessBoundaryTests : IDisposable
 {
     private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory();
+    private readonly List<FileSystemInfo> _links = [];
     private readonly string _input;
     private readonly string _output;
     private readonly FileTools _files;
@@ -26,7 +27,7 @@ public sealed class FileAccessBoundaryTests : IDisposable
         var path = Path.Combine(_output, name);
         if (!OperatingSystem.IsWindows())
         {
-            Directory.CreateSymbolicLink(path, _input);
+            _links.Add(Directory.CreateSymbolicLink(path, _input));
             return;
         }
         // 一時フォルダのパスを cmd のコマンド文字列に展開しない。
@@ -41,6 +42,7 @@ public sealed class FileAccessBoundaryTests : IDisposable
         var error = process.StandardError.ReadToEnd();
         process.WaitForExit();
         Assert.True(process.ExitCode == 0, $"mklink /J failed ({process.ExitCode}): {error}");
+        _links.Add(new DirectoryInfo(path));
         Assert.True(File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint));
         Assert.Equal("original", File.ReadAllText(Path.Combine(path, "data.txt")));
     }
@@ -110,8 +112,8 @@ public sealed class FileAccessBoundaryTests : IDisposable
         var token = TestContext.Current.CancellationToken;
         var source = Path.Combine(_input, "data.txt");
         var missing = Path.Combine(_input, "missing");
-        File.CreateSymbolicLink(Path.Combine(_output, "link"), source);
-        File.CreateSymbolicLink(Path.Combine(_output, "dangling"), missing);
+        _links.Add(File.CreateSymbolicLink(Path.Combine(_output, "link"), source));
+        _links.Add(File.CreateSymbolicLink(Path.Combine(_output, "dangling"), missing));
         await Assert.ThrowsAsync<InvalidOperationException>(() => _files.CopyFileAsync("link", "copy", TransferApproval.Approve(), TestContext.Current.CancellationToken));
         await Assert.ThrowsAsync<InvalidOperationException>(() => _files.CopyFileAsync(source, "dangling", TransferApproval.Approve(), TestContext.Current.CancellationToken));
         await Assert.ThrowsAsync<InvalidOperationException>(() => _files.WriteTextAsync("link", "new", token));
@@ -134,5 +136,13 @@ public sealed class FileAccessBoundaryTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_input, "target")));
     }
 
-    public void Dispose() => _root.Delete(true);
+    public void Dispose()
+    {
+        // Windows のジャンクションを再帰削除に含めず、先にリンク自体だけを削除する。
+        foreach (var link in _links)
+        {
+            link.Delete();
+        }
+        _root.Delete(recursive: true);
+    }
 }

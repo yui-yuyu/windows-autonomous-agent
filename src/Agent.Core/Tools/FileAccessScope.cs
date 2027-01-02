@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
 
 namespace Agent.Core.Tools;
@@ -42,7 +43,7 @@ internal sealed class FileAccessScope : IDisposable
         return current;
     }
 
-    public FileStream OpenFile(string path, FileAccess access)
+    public FileStream OpenFile(string path, FileAccess access, bool createNew = false)
     {
         var name = Path.GetFileName(path);
         if (name.Length == 0)
@@ -51,7 +52,7 @@ internal sealed class FileAccessScope : IDisposable
         }
         var create = access == FileAccess.Write;
         var parent = DirectoryPath(Path.GetDirectoryName(path)!, create);
-        var handle = Open(Path.Combine(parent, name), directory: false, create, access);
+        var handle = Open(Path.Combine(parent, name), directory: false, create, access, createNew);
         try
         {
             return new FileStream(handle, access);
@@ -66,15 +67,15 @@ internal sealed class FileAccessScope : IDisposable
     private static InvalidOperationException Denied(string path) =>
         new($"安全にアクセスできないパスです: {path}");
 
-    private static SafeFileHandle Open(string path, bool directory, bool create, FileAccess access)
+    private static SafeFileHandle Open(string path, bool directory, bool create, FileAccess access, bool createNew = false)
     {
         if (OperatingSystem.IsWindows())
         {
-            return OpenWindows(path, directory, create, access);
+            return OpenWindows(path, directory, create, access, createNew);
         }
         if (OperatingSystem.IsLinux())
         {
-            return OpenLinux(path, directory, create, access);
+            return OpenLinux(path, directory, create, access, createNew);
         }
         throw new PlatformNotSupportedException();
     }
@@ -86,25 +87,61 @@ internal sealed class FileAccessScope : IDisposable
         _ => new IOException(path, new Win32Exception(error))
     };
 
+    internal sealed record FileState(ulong Volume, ulong Id, long Modified, uint Nanoseconds,
+        long Length, string Digest)
+    {
+        public static FileState Capture(FileStream file)
+        {
+            var handle = file.SafeFileHandle;
+            var digest = Convert.ToHexString(SHA256.HashData(file));
+            file.Position = 0;
+            if (OperatingSystem.IsWindows())
+            {
+                if (!GetFileInformationByHandle(handle, out var info))
+                    throw new IOException("ファイル情報を取得できません。");
+                return new(info.Volume, info.Index, info.Modified, 0, file.Length, digest);
+            }
+            const int emptyPath = 0x1000;
+            const uint inodeAndMtime = 0x100 | 0x40;
+            if (statx(handle, "", emptyPath, inodeAndMtime, out var stat) != 0
+                || (stat.Mask & inodeAndMtime) != inodeAndMtime)
+                throw new IOException("ファイル情報を取得できません。");
+            return new(stat.Device, stat.Inode, stat.Modified, stat.Nanoseconds, file.Length, digest);
+        }
+
+        public void Verify(FileStream file)
+        {
+            if (this != Capture(file))
+                throw new IOException("承認待ちの間にファイルが変更されたため中断しました。");
+        }
+    }
+
+    internal sealed record TransferState(FileState Source, FileState? Destination);
+
     // 承認待ちの間はハンドルを占有しない。実行時には改めて検査する。
-    public static void ValidateTransfer(string source, string destination)
+    public static TransferState? ValidateTransfer(string source, string destination, bool requireApproval, bool move)
     {
         using var scope = new FileAccessScope();
         using var input = scope.OpenFile(source, FileAccess.Read);
+        var original = requireApproval ? FileState.Capture(input) : null;
+        FileState? existing = null;
         if (Path.GetFileName(destination).Length == 0)
             throw Denied(destination);
         if (OperatingSystem.IsWindows()) ValidateWindowsName(destination);
         try
         {
             using var target = scope.OpenFile(destination, FileAccess.Read);
+            if (move) throw new IOException($"移動先が既に存在します: {destination}");
+            if (requireApproval) existing = FileState.Capture(target);
         }
         catch (IOException error) when (error is DirectoryNotFoundException or FileNotFoundException)
         {
             // 未作成の保存先は承認後に作成する。
         }
+        return original is null ? null : new(original, existing);
     }
 
-    public void MoveFile(string source, string destination)
+    public void MoveFile(string source, string destination, FileState? expected)
     {
         var parent = DirectoryPath(Path.GetDirectoryName(source)!);
         var from = Path.Combine(parent, Path.GetFileName(source));
@@ -113,6 +150,8 @@ internal sealed class FileAccessScope : IDisposable
         {
             ValidateWindowsName(destination);
             using var handle = OpenWindows(from, false, false, FileAccess.Read, rename: true);
+            using var stream = new FileStream(handle, FileAccess.Read);
+            expected?.Verify(stream);
             DirectoryPath(Path.GetDirectoryName(destination)!, create: true);
             // FILE_RENAME_INFO: ReplaceIfExists=false, RootDirectory=NULL, 絶対パス。
             var bytes = Encoding.Unicode.GetBytes(destination);
@@ -127,6 +166,8 @@ internal sealed class FileAccessScope : IDisposable
         }
 
         using var input = Open(from, false, false, FileAccess.Read);
+        using var sourceStream = new FileStream(input, FileAccess.Read);
+        expected?.Verify(sourceStream);
         var to = Path.Combine(DirectoryPath(Path.GetDirectoryName(destination)!, create: true), name);
         const int currentDirectory = -100, noReplace = 1;
         if (renameat2(currentDirectory, from, currentDirectory, to, noReplace) != 0)
@@ -149,7 +190,7 @@ internal sealed class FileAccessScope : IDisposable
     }
 
     // Windows では祖先の書き換え・削除を共有せず、最終要素も再解析せずに開く。
-    private static SafeFileHandle OpenWindows(string path, bool directory, bool create, FileAccess access, bool rename = false)
+    private static SafeFileHandle OpenWindows(string path, bool directory, bool create, FileAccess access, bool createNew = false, bool rename = false)
     {
         ValidateWindowsName(path);
         const uint openReparsePoint = 0x00200000, backupSemantics = 0x02000000;
@@ -166,7 +207,7 @@ internal sealed class FileAccessScope : IDisposable
         const uint delete = 0x10000;
         if (rename) rights |= delete;
         SafeFileHandle Acquire() => CreateFileW(path, rights, FileShare.Read, 0,
-            create && !directory ? FileMode.OpenOrCreate : FileMode.Open,
+            createNew ? FileMode.CreateNew : create && !directory ? FileMode.OpenOrCreate : FileMode.Open,
             openReparsePoint | backupSemantics, 0);
 
         var handle = Acquire();
@@ -219,7 +260,10 @@ internal sealed class FileAccessScope : IDisposable
     private struct HandleInfo
     {
         [FieldOffset(0)] public FileAttributes Attributes;
+        [FieldOffset(20)] public long Modified;
+        [FieldOffset(28)] public uint Volume;
         [FieldOffset(40)] public uint Links;
+        [FieldOffset(44)] public ulong Index;
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
@@ -236,7 +280,7 @@ internal sealed class FileAccessScope : IDisposable
     private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path,
         uint size, uint flags);
 
-    private static SafeFileHandle OpenLinux(string path, bool directory, bool create, FileAccess access)
+    private static SafeFileHandle OpenLinux(string path, bool directory, bool create, FileAccess access, bool createNew = false)
     {
         const int noFollow = 0x20000, closeOnExec = 0x80000, nonBlock = 0x800, pathOnly = 0x200000;
         const int createFile = 0x40, emptyPath = 0x1000;
@@ -250,7 +294,8 @@ internal sealed class FileAccessScope : IDisposable
         var flags = noFollow | closeOnExec | (directory ? pathOnly : nonBlock | mode);
         if (create && !directory)
         {
-            flags |= createFile;
+            const int exclusive = 0x80;
+            flags |= createFile | (createNew ? exclusive : 0);
         }
         var fd = open(path, flags, 0x1b6);
         if (fd < 0 && create && directory && Marshal.GetLastPInvokeError() == 2)
@@ -289,6 +334,10 @@ internal sealed class FileAccessScope : IDisposable
         [FieldOffset(0)] public uint Mask;
         [FieldOffset(16)] public uint Links;
         [FieldOffset(28)] public ushort Mode;
+        [FieldOffset(32)] public ulong Inode;
+        [FieldOffset(112)] public long Modified;
+        [FieldOffset(120)] public uint Nanoseconds;
+        [FieldOffset(136)] public ulong Device;
     }
 
     [DllImport("libc", SetLastError = true)]

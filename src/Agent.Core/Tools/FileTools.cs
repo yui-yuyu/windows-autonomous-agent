@@ -355,23 +355,25 @@ public sealed class FileTools
         return count;
     }
 
-    private async Task ApproveTransferAsync(string source, string destination, bool move,
+    private async Task<FileAccessScope.TransferState?> ApproveTransferAsync(string source, string destination, bool move,
         ToolApprovalService? approvals, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        FileAccessScope.ValidateTransfer(source, destination);
         var access = _ownFolder is not null && IsUnderPath(source, _ownFolder)
             && IsUnderPath(destination, _ownFolder) ? ToolAccess.Allow : ToolAccess.RequireApproval;
+        var state = FileAccessScope.ValidateTransfer(source, destination, access == ToolAccess.RequireApproval, move);
         if (approvals is null)
         {
             if (access != ToolAccess.Allow)
                 throw new InvalidOperationException("承認サービスが利用できません。");
-            return;
+            return null;
         }
         var operation = move ? "移動" : "コピー";
         var details = $"{operation}元: {source}\n{operation}先: {destination}"
-            + (move ? "" : "\n既存ファイルは上書きします。");
+            + (move ? "\n移動先は上書きしません。" : state?.Destination is null ? "\n新規作成します。" : "\n既存ファイルは上書きします。")
+            + "\n承認待ちの間に元または先が変更された場合は中断します。";
         await approvals.EnforceAsync(access, move ? "file_move" : "file_copy", details, token);
+        return state;
     }
 
     public async Task<string> MoveFileAsync(string sourcePath, string destinationPath,
@@ -384,10 +386,10 @@ public sealed class FileTools
         if (File.Exists(destination))
             throw new IOException($"移動先が既に存在します: {destination}");
 
-        await ApproveTransferAsync(source, destination, true, approvals, token);
+        var state = await ApproveTransferAsync(source, destination, true, approvals, token);
         token.ThrowIfCancellationRequested();
         using var scope = new FileAccessScope();
-        scope.MoveFile(source, destination);
+        scope.MoveFile(source, destination, state?.Source);
         return destination;
     }
 
@@ -399,11 +401,16 @@ public sealed class FileTools
         if (source == destination)
             throw new IOException("コピー元とコピー先が同じです。");
 
-        await ApproveTransferAsync(source, destination, false, approvals, token);
+        var state = await ApproveTransferAsync(source, destination, false, approvals, token);
         token.ThrowIfCancellationRequested();
         using var scope = new FileAccessScope();
         using var input = scope.OpenFile(source, FileAccess.Read);
-        using var output = scope.OpenFile(destination, FileAccess.Write);
+        state?.Source.Verify(input);
+        // 承認時に存在した先は再作成せず、未作成なら排他的に新規作成する。
+        using var output = state?.Destination is not null
+            ? scope.OpenFile(destination, FileAccess.ReadWrite)
+            : scope.OpenFile(destination, FileAccess.Write, createNew: state is not null);
+        state?.Destination?.Verify(output);
         output.SetLength(0);
         input.CopyTo(output);
         return destination;

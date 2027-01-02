@@ -1,3 +1,7 @@
+using Agent.Core.Engine.Runners.Verifier;
+using Agent.Core.Engine.Runners.Worker;
+using Agent.Core.Knowledge;
+
 namespace Agent.Tests;
 
 public class CycleTests
@@ -128,5 +132,92 @@ public class CycleTests
         Assert.Empty(framework.Reports);
         Assert.Equal(0, framework.CycleCount);
         Assert.False(engine.IsCycleRunning);
+    }
+
+    private sealed class TestVerifier(Action<GoalFramework, CancellationToken> check) : IVerifierRunner
+    {
+        public Task<DirectionCheckResult> CheckDirectionAsync(
+            GoalFramework framework, ShortTermGoal goal, ExecutionResult result,
+            CancellationToken cancellationToken)
+        {
+            check(framework, cancellationToken);
+            return Task.FromResult(new DirectionCheckResult(
+                true, default, "", "", "", new TokenUsage(7, 3, 10)));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InterruptedCycleLeavesNoLiveStateForAnotherFramework(bool cancel)
+    {
+        using var agent = new TestAgent();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var first = agent.Engine.AddFramework("前回", null, null);
+        var next = agent.Engine.AddFramework("次回", null, null);
+        var verifier = new TestVerifier((framework, token) =>
+        {
+            if (framework == first)
+            {
+                agent.Events.OnKnowledgeDistributed(new KnowledgeDistributionInfo(
+                    KnowledgeRole.Verifier, ["前回のみ"], false, DateTimeOffset.Now));
+                agent.Events.OnApiCallCompleted(new TokenUsage(90, 9, 99));
+                if (cancel) stop.Cancel();
+                token.ThrowIfCancellationRequested();
+                throw new InvalidOperationException("検証中断");
+            }
+            agent.Events.OnApiCallCompleted(new TokenUsage(7, 3, 10));
+        });
+        var engine = new GoalCycleEngine(agent.Runners.FrameworkRunners, verifier, agent.Runners.Curator,
+            agent.Events, agent.Engine.State, frameworksRoot: agent.Engine.FrameworksRoot);
+        var reports = new List<CycleReport>();
+        var progress = new List<long>();
+        engine.ReportProduced += reports.Add;
+        engine.TokenUsageUpdated += info => progress.Add(info.TotalsToDate.TotalTokens);
+
+        if (cancel)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.RunOneCycleAsync(stop.Token));
+        else
+            await Assert.ThrowsAsync<InvalidOperationException>(() => engine.RunOneCycleAsync(stop.Token));
+
+        Assert.False(engine.IsCycleRunning);
+        Assert.Equal(99, progress.Last());
+        progress.Clear();
+        agent.Events.OnApiCallCompleted(new TokenUsage(1, 0, 1));
+        Assert.Empty(progress);
+        await engine.SwitchFrameworkAsync(next.Id, TestContext.Current.CancellationToken);
+
+        var events = new List<string>();
+        engine.PhaseChanged += info =>
+        {
+            if (info.Phase == CyclePhase.Assessing)
+            {
+                events.Add($"start:{info.CycleNumber}:{info.GoalTitle}");
+                // 処理中に選択が変わっても、実行対象は変わらない。
+                engine.State.ActiveFrameworkId = first.Id;
+            }
+            if (info.Phase == CyclePhase.Completed) events.Add("completed");
+        };
+        engine.PhaseRecorded += info =>
+        {
+            if (info.Record.Kind == CyclePhaseKind.CycleResultReport)
+                events.Add($"phase:{next.Reports.Count}:{next.TotalTokens}");
+        };
+        engine.TokenUsageUpdated += info =>
+            events.Add($"tokens:{info.TotalsToDate.TotalTokens}:{engine.State.TotalTokens}:{next.TotalTokens}");
+        engine.ReportProduced += _ => events.Add("report");
+
+        var result = await engine.RunOneCycleAsync(TestContext.Current.CancellationToken);
+
+        Assert.Empty(first.Reports);
+        Assert.Equal(0, first.TotalTokens);
+        Assert.Same(result, Assert.Single(next.Reports));
+        Assert.Same(result, Assert.Single(reports));
+        Assert.Equal(10, result.TotalTokens);
+        Assert.Single(result.Attempts);
+        Assert.DoesNotContain("前回のみ", result.Phases.SelectMany(p => p.KnowledgeCategories));
+        Assert.Equal("start:1:", events.First());
+        Assert.Contains("tokens:10:0:0", events);
+        Assert.Equal(["phase:1:0", "tokens:10:10:10", "completed", "report"], events.TakeLast(4));
     }
 }

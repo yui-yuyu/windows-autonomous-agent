@@ -81,33 +81,25 @@ public sealed class GoalCycleEngine
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _instructionLock = new();
 
-    // ライブ更新用の実行中コンテキスト（サイクルは同時に1つだけ走る前提）
-    private int _activeCycleNumber;
-    private int _activeAttemptNumber;
-    private string? _activeGoalTitle;
-    private TokenUsage _liveUsage = TokenUsage.Zero;
+    // ランナー通知と外部からの中止要求だけが実行中の文脈を参照する。
+    private volatile CycleExecutionContext? _activeCycle;
 
-    // 窓口からの協調的キャンセル用: 実行中サイクルへのリンク CTS と中止理由、
-    // 中止報告を組み立てるための実行中コンテキスト
-    // 実行中サイクルが対象とする枠組み。切り替えが起きても、実行中サイクルの
-    // 報告・進捗はこの枠組みへ帰属させる（切り替えは次サイクルから効く）。
-    private GoalFramework? _cycleFramework;
-
-    private CancellationTokenSource? _activeCycleCts;
-    private string? _supervisorCancelReason;
-    private DateTimeOffset _activeCycleStartedAt;
-    private List<CycleAttempt> _activeAttempts = new();
-    private TokenUsage _activeAttemptsUsage = TokenUsage.Zero;
-    private List<PhaseRecord> _activePhases = new();
-
-    // 実行中フェーズの役割へ渡された共有ナレッジ分類（フェーズ記録へ添付して消費する）。
-    // 窓口・整理役への配布はフェーズに属さないため、ここには積まず画面へだけ流す。
-    private readonly List<string> _phaseKnowledgeCategories = new();
-
-    // 実行中フェーズの API 呼び出し計測（Issue #42）。ランナーの計測イベントで
-    // 積み、フェーズ記録へ添付して消費する。窓口・整理役の呼び出しはフェーズに
-    // 属さないため積まない（計測ログには残る）。
-    private readonly List<ApiCallTiming> _phaseApiCalls = new();
+    private sealed class CycleExecutionContext(GoalFramework framework, CancellationTokenSource cancellation)
+    {
+        public GoalFramework Framework { get; } = framework;
+        public int CycleNumber { get; } = framework.CycleCount + 1;
+        public DateTimeOffset StartedAt { get; } = DateTimeOffset.Now;
+        public CancellationTokenSource Cancellation { get; } = cancellation;
+        public string? SupervisorCancelReason { get; set; }
+        public int AttemptNumber { get; set; }
+        public string? GoalTitle { get; set; }
+        public List<CycleAttempt> Attempts { get; } = new();
+        public List<PhaseRecord> Phases { get; } = new();
+        public TokenUsage AttemptsUsage { get; set; } = TokenUsage.Zero;
+        public TokenUsage LiveUsage { get; set; } = TokenUsage.Zero;
+        public List<string> PhaseKnowledgeCategories { get; } = new();
+        public List<ApiCallTiming> PhaseApiCalls { get; } = new();
+    }
 
     // 常駐ループ（Issue #31）: 所有は画面ではなくエンジン。アプリ起動時に
     // StartLoop で開始し、完全終了時に StopLoopAsync で協調的に止める。
@@ -154,26 +146,29 @@ public sealed class GoalCycleEngine
 
         // ランナーからの途中経過（ステップ記録・API 呼び出し完了）を、
         // サイクルの文脈を付けて画面向けイベントへ中継する
-        _runnerEvents.StepRecorded += step => SafeInvoke(() =>
-            StepRecorded?.Invoke(new StepRecordedInfo(
-                _activeCycleNumber, Math.Max(1, _activeAttemptNumber), _activeGoalTitle, step)));
+        _runnerEvents.StepRecorded += step =>
+        {
+            var cycle = _activeCycle;
+            SafeInvoke(() => StepRecorded?.Invoke(new StepRecordedInfo(
+                cycle?.CycleNumber ?? 0, Math.Max(1, cycle?.AttemptNumber ?? 0), cycle?.GoalTitle, step)));
+        };
         _runnerEvents.ApiCallCompleted += usage =>
         {
-            if (_activeCycleNumber <= 0)
+            if (_activeCycle is not { } cycle)
             {
                 return;
             }
-            _liveUsage = _liveUsage.Add(usage).Normalized();
-            EmitTokenProgress();
+            cycle.LiveUsage = cycle.LiveUsage.Add(usage).Normalized();
+            EmitTokenProgress(cycle);
         };
         _runnerEvents.ApiCallMeasured += timing =>
         {
-            if (_activeCycleNumber > 0
+            if (_activeCycle is { } cycle
                 && timing.Role is "プランナー" or "ワーカー" or "検証者")
             {
-                lock (_phaseApiCalls)
+                lock (cycle.PhaseApiCalls)
                 {
-                    _phaseApiCalls.Add(timing);
+                    cycle.PhaseApiCalls.Add(timing);
                 }
             }
         };
@@ -188,14 +183,15 @@ public sealed class GoalCycleEngine
     /// </summary>
     private void OnRunnerKnowledgeDistributed(KnowledgeDistributionInfo info)
     {
-        if (info.Role is KnowledgeRole.Planner or KnowledgeRole.Worker or KnowledgeRole.Verifier)
+        if (_activeCycle is { } cycle
+            && info.Role is KnowledgeRole.Planner or KnowledgeRole.Worker or KnowledgeRole.Verifier)
         {
             foreach (var title in info.CategoryTitles)
             {
                 var entry = info.Unchanged ? $"{title}（変更なし）" : title;
-                if (!_phaseKnowledgeCategories.Contains(entry))
+                if (!cycle.PhaseKnowledgeCategories.Contains(entry))
                 {
-                    _phaseKnowledgeCategories.Add(entry);
+                    cycle.PhaseKnowledgeCategories.Add(entry);
                 }
             }
         }
@@ -226,14 +222,15 @@ public sealed class GoalCycleEngine
     /// </summary>
     private void OnRunnerCompactionDetected(CompactionDetectedInfo info)
     {
-        var inCycle = _activeCycleNumber > 0
+        var cycle = _activeCycle;
+        var inCycle = cycle is not null
                       && Phase is not CyclePhase.Completed and not CyclePhase.WaitingForSupervisor;
         var compactionEvent = new CompactionEvent
         {
             Role = info.Role,
-            CycleNumber = inCycle ? _activeCycleNumber : 0,
+            CycleNumber = inCycle ? cycle!.CycleNumber : 0,
             AttemptNumber = info.Role == CompactionRole.Worker && inCycle
-                ? Math.Max(1, _activeAttemptNumber)
+                ? Math.Max(1, cycle!.AttemptNumber)
                 : null,
             OccurredAt = DateTimeOffset.Now,
             SummaryInputTokens = info.SummaryInputTokens,
@@ -241,7 +238,7 @@ public sealed class GoalCycleEngine
         };
         // 記録先は対象の枠組み（実行中サイクルの枠組み、無ければアクティブな枠組み）。
         // 枠組みが1つも無い場合（ゴール未登録での窓口チャット等）は記録を残さない。
-        var compactionFramework = _cycleFramework ?? _state.ActiveFramework;
+        var compactionFramework = cycle?.Framework ?? _state.ActiveFramework;
         if (compactionFramework is not null)
         {
             compactionFramework.CompactionEvents.Add(compactionEvent);
@@ -262,7 +259,7 @@ public sealed class GoalCycleEngine
             var marker = CompactionMarker.CreateStep(
                 info.SummaryInputTokens, info.PostCompactionInputTokens);
             SafeInvoke(() => StepRecorded?.Invoke(new StepRecordedInfo(
-                compactionEvent.CycleNumber, attemptNumber, _activeGoalTitle, marker)));
+                compactionEvent.CycleNumber, attemptNumber, cycle?.GoalTitle, marker)));
         }
         SafeInvoke(() => CompactionRecorded?.Invoke(compactionEvent));
     }
@@ -291,21 +288,6 @@ public sealed class GoalCycleEngine
 
     /// <summary>アクティブな枠組み（無ければ null）。</summary>
     public GoalFramework? ActiveFramework => _state.ActiveFramework;
-
-    /// <summary>
-    /// 現在の作業対象の枠組み。サイクル実行中はそのサイクルの枠組み、
-    /// それ以外はアクティブな枠組みを返す。どちらも無ければ例外にする
-    /// （枠組みが無い状態でサイクル処理へ進まないためのガード）。
-    /// </summary>
-    private GoalFramework Fw => _cycleFramework ?? _state.ActiveFramework
-        ?? throw new InvalidOperationException(
-            "アクティブな枠組み（長期ゴール）がありません。先にゴールを登録してください。");
-
-    /// <summary>現在の作業対象枠組みのプランナー（枠組みごとのインスタンス）。</summary>
-    private IPlannerRunner Planner => _frameworkRunners.PlannerFor(Fw);
-
-    /// <summary>現在の作業対象枠組みのワーカー（枠組みごとのインスタンス）。</summary>
-    private IWorkerRunner Worker => _frameworkRunners.WorkerFor(Fw);
 
     /// <summary>サイクル消費を全体累計と枠組み累計の両方へ積む。</summary>
     private void AddUsageTotals(GoalFramework framework, TokenUsage usage)
@@ -601,7 +583,7 @@ public sealed class GoalCycleEngine
     }
 
     /// <summary>サイクルが実行中かどうか（切り替え・アーカイブの中止判断用）。</summary>
-    public bool IsCycleRunning => _activeCycleCts is not null;
+    public bool IsCycleRunning => _activeCycle is not null;
 
     /// <summary>診断メッセージを Log イベントへ流す（FrontDeskService 等の周辺コンポーネント用）。</summary>
     public void LogForDiagnostics(string message) => Log?.Invoke(message);
@@ -620,22 +602,24 @@ public sealed class GoalCycleEngine
     }
 
     /// <summary>フェーズを遷移させ、ライブ更新イベントを発行する。</summary>
-    private void SetPhase(CyclePhase phase, int? attemptNumber = null)
+    private void SetPhase(CycleExecutionContext cycle, CyclePhase phase, int? attemptNumber = null) =>
+        SetPhase(new PhaseChangedInfo(cycle.CycleNumber, phase, attemptNumber, cycle.GoalTitle));
+
+    private void SetPhase(PhaseChangedInfo change)
     {
-        Phase = phase;
-        SafeInvoke(() => PhaseChanged?.Invoke(new PhaseChangedInfo(
-            _activeCycleNumber, phase, attemptNumber, _activeGoalTitle)));
+        Phase = change.Phase;
+        SafeInvoke(() => PhaseChanged?.Invoke(change));
     }
 
     /// <summary>現在の見込み累計（状態の累計＋今サイクルの消費途中分）を発行する。</summary>
-    private void EmitTokenProgress()
+    private void EmitTokenProgress(CycleExecutionContext cycle)
     {
         var totals = new TokenUsage(
             _state.TotalInputTokens, _state.TotalOutputTokens, _state.TotalTokens,
             _state.TotalCachedReadTokens, _state.TotalCacheWriteTokens)
-            .Add(_liveUsage).Normalized();
+            .Add(cycle.LiveUsage).Normalized();
         SafeInvoke(() => TokenUsageUpdated?.Invoke(
-            new TokenUsageProgressInfo(_activeCycleNumber, totals)));
+            new TokenUsageProgressInfo(cycle.CycleNumber, totals)));
     }
 
     /// <summary>フェーズ計測の開始（開始時刻とストップウォッチの組）。</summary>
@@ -649,7 +633,7 @@ public sealed class GoalCycleEngine
     /// 必ず1件の記録に対応させる。
     /// </summary>
     private void RecordPhase(
-        List<PhaseRecord> phases,
+        CycleExecutionContext cycle,
         CyclePhaseKind kind,
         string name,
         string role,
@@ -671,9 +655,9 @@ public sealed class GoalCycleEngine
             AttemptNumber = attemptNumber,
             Summary = summary,
             // このフェーズの役割へ渡した共有ナレッジ分類を添付して消費する
-            KnowledgeCategories = new List<string>(_phaseKnowledgeCategories),
+            KnowledgeCategories = new List<string>(cycle.PhaseKnowledgeCategories),
             // このフェーズ中の API 呼び出し計測を添付して消費する（Issue #42）
-            ApiCalls = ConsumePhaseApiCalls(),
+            ApiCalls = ConsumePhaseApiCalls(cycle),
             ToolMilliseconds = toolMilliseconds,
             InputTokens = normalized.InputTokens,
             OutputTokens = normalized.OutputTokens,
@@ -682,18 +666,18 @@ public sealed class GoalCycleEngine
             CacheWriteTokens = normalized.CacheWriteTokens,
         };
         record.LlmWaitMilliseconds = record.ApiCalls.Sum(c => c.DurationMilliseconds);
-        phases.Add(record);
-        _phaseKnowledgeCategories.Clear();
-        SafeInvoke(() => PhaseRecorded?.Invoke(new PhaseRecordedInfo(_activeCycleNumber, record)));
+        cycle.Phases.Add(record);
+        cycle.PhaseKnowledgeCategories.Clear();
+        SafeInvoke(() => PhaseRecorded?.Invoke(new PhaseRecordedInfo(cycle.CycleNumber, record)));
     }
 
     /// <summary>積み上がった API 呼び出し計測を取り出して空にする（フェーズ記録への添付用）。</summary>
-    private List<ApiCallTiming> ConsumePhaseApiCalls()
+    private static List<ApiCallTiming> ConsumePhaseApiCalls(CycleExecutionContext cycle)
     {
-        lock (_phaseApiCalls)
+        lock (cycle.PhaseApiCalls)
         {
-            var calls = new List<ApiCallTiming>(_phaseApiCalls);
-            _phaseApiCalls.Clear();
+            var calls = new List<ApiCallTiming>(cycle.PhaseApiCalls);
+            cycle.PhaseApiCalls.Clear();
             return calls;
         }
     }
@@ -719,28 +703,28 @@ public sealed class GoalCycleEngine
     /// </summary>
     public async Task<CycleReport> RunOneCycleAsync(CancellationToken cancellationToken = default)
     {
+        var framework = PrepareCycleFramework();
         using var cycleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        _activeCycleCts = cycleCts;
+        var cycle = new CycleExecutionContext(framework, cycleCts);
+        _activeCycle = cycle;
         try
         {
-            return await RunOneCycleCoreAsync(cycleCts.Token);
+            return await RunOneCycleCoreAsync(cycle, cycleCts.Token);
         }
         catch (OperationCanceledException) when (
-            _supervisorCancelReason is not null && !cancellationToken.IsCancellationRequested)
+            cycle.SupervisorCancelReason is not null && !cancellationToken.IsCancellationRequested)
         {
             // 中止時は中断ターンの履歴を保存しないため、次回は最後に保存できた
             // 状態から再開する（中断ターンの履歴を引き継がない。Issue #29）
-            return BuildSupervisorCancelledReport(_supervisorCancelReason);
+            return BuildSupervisorCancelledReport(cycle, cycle.SupervisorCancelReason);
         }
         finally
         {
-            _activeCycleCts = null;
-            _supervisorCancelReason = null;
-            _cycleFramework = null;
+            _activeCycle = null;
         }
     }
 
-    private async Task<CycleReport> RunOneCycleCoreAsync(CancellationToken cancellationToken)
+    private GoalFramework PrepareCycleFramework()
     {
         // このサイクルの対象枠組みを捕捉する。途中で切り替えが起きても、
         // このサイクルの報告・進捗は捕捉した枠組みへ帰属する。
@@ -763,45 +747,39 @@ public sealed class GoalCycleEngine
             // 作業対象として有効化してから回す
             ActivateFramework(framework);
         }
-        _cycleFramework = framework;
-        if (IsAwaitingSupervisorResponse)
+        if (framework.PendingAttentionCycleNumber is not null)
         {
             throw new InvalidOperationException(
                 $"サイクル {framework.PendingAttentionCycleNumber} の報告が確認待ちです。上司役の応答があるまで次サイクルへ進めません。");
         }
 
-        var startedAt = DateTimeOffset.Now;
-        var cycleNumber = Fw.CycleCount + 1;
+        return framework;
+    }
 
-        // ライブ更新用の文脈をこのサイクルに切り替える
-        _activeCycleNumber = cycleNumber;
-        _activeAttemptNumber = 0;
-        _activeGoalTitle = null;
-        _liveUsage = TokenUsage.Zero;
-        _activeCycleStartedAt = startedAt;
-        _activeAttempts = new List<CycleAttempt>();
-        _activeAttemptsUsage = TokenUsage.Zero;
-        var phases = new List<PhaseRecord>();
-        _activePhases = phases;
-        ConsumePhaseApiCalls();
+    private async Task<CycleReport> RunOneCycleCoreAsync(
+        CycleExecutionContext cycle, CancellationToken cancellationToken)
+    {
+        var framework = cycle.Framework;
+        var startedAt = cycle.StartedAt;
+        var cycleNumber = cycle.CycleNumber;
 
         // 1. 現状把握
         var assessingTiming = BeginPhaseTiming();
-        SetPhase(CyclePhase.Assessing);
-        Log?.Invoke($"[cycle {cycleNumber}] 現状把握: 長期ゴール v{Fw.Goal.Version} " +
-                    $"『{Fw.Goal.Title}』 / バックログ {Fw.Backlog.Count(i => i.Status == BacklogItemStatus.Pending)} 件");
-        RecordPhase(phases, CyclePhaseKind.Assessing, "現状把握", "エンジン", null,
+        SetPhase(cycle, CyclePhase.Assessing);
+        Log?.Invoke($"[cycle {cycleNumber}] 現状把握: 長期ゴール v{framework.Goal.Version} " +
+                    $"『{framework.Goal.Title}』 / バックログ {framework.Backlog.Count(i => i.Status == BacklogItemStatus.Pending)} 件");
+        RecordPhase(cycle, CyclePhaseKind.Assessing, "現状把握", "エンジン", null,
             assessingTiming, TokenUsage.Zero,
-            $"長期ゴール v{Fw.Goal.Version}『{Fw.Goal.Title}』／" +
-            $"未完了バックログ {Fw.Backlog.Count(i => i.Status == BacklogItemStatus.Pending)} 件");
+            $"長期ゴール v{framework.Goal.Version}『{framework.Goal.Title}』／" +
+            $"未完了バックログ {framework.Backlog.Count(i => i.Status == BacklogItemStatus.Pending)} 件");
 
         // 1.5 ロードマップの用意: 長期ゴールが有効でロードマップが無い（または陳腐化した）
         // 場合は、短期ゴールを切り出す前に生成する。既存の進行中ゴールでも、ここで
         // 初めて生成される。
-        var roadmapUsage = await EnsureRoadmapAsync(cycleNumber, phases, cancellationToken);
+        var roadmapUsage = await EnsureRoadmapAsync(cycle, cancellationToken);
         // 停滞検知（Issue #37）の基準: このサイクル開始時点の完了ステップ数。
         // 評価後に増えていなければ「進んでいないサイクル」として数える
-        var completedStepsBefore = Fw.Roadmap?.CompletedCount;
+        var completedStepsBefore = framework.Roadmap?.CompletedCount;
 
         ShortTermGoal goal;
         ProposalsResult? proposalsResult = null;
@@ -809,30 +787,30 @@ public sealed class GoalCycleEngine
         string? roadmapRevisionNote = null;
         string? blockedRevisionText = null;
 
-        if (Fw.PendingRetryGoalId is { } retryGoalId)
+        if (framework.PendingRetryGoalId is { } retryGoalId)
         {
             // やり直し: 提案をやり直さず、同じ短期ゴールを再実行する
-            goal = Fw.ShortTermGoals.FirstOrDefault(g => g.Id == retryGoalId)
+            goal = framework.ShortTermGoals.FirstOrDefault(g => g.Id == retryGoalId)
                    ?? throw new InvalidOperationException("やり直し対象の短期ゴールが見つかりません。");
-            Fw.PendingRetryGoalId = null;
+            framework.PendingRetryGoalId = null;
             goal.Status = ShortTermGoalStatus.Running;
-            _activeGoalTitle = goal.Title;
+            cycle.GoalTitle = goal.Title;
             goal.StartedAt = DateTimeOffset.Now;
             goal.CompletedAt = null;
             goal.ResultSummary = string.Empty;
             goal.Evidence = new List<string>();
-            MarkStepInProgress(goal);
+            MarkStepInProgress(framework, goal);
             Log?.Invoke($"[cycle {cycleNumber}] やり直し: 短期ゴール『{goal.Title}』を再実行");
-            RecordPhase(phases, CyclePhaseKind.Proposing, "提案", "プランナー", null,
+            RecordPhase(cycle, CyclePhaseKind.Proposing, "提案", "プランナー", null,
                 BeginPhaseTiming(), TokenUsage.Zero,
                 $"やり直しのため提案を省略し、短期ゴール『{goal.Title}』を再実行");
         }
         else
         {
             // 2. 短期ゴール生成（候補→優先順位付け、落選はバックログへ）
-            SetPhase(CyclePhase.Proposing);
+            SetPhase(cycle, CyclePhase.Proposing);
             var proposingTiming = BeginPhaseTiming();
-            proposalsResult = await Planner.ProposeShortTermGoalsAsync(cancellationToken);
+            proposalsResult = await _frameworkRunners.PlannerFor(framework).ProposeShortTermGoalsAsync(cancellationToken);
             var proposals = proposalsResult.Proposals;
             if (proposals.Count == 0)
             {
@@ -844,12 +822,12 @@ public sealed class GoalCycleEngine
             // 完了条件の変更、長期ゴールの完了条件の変更など）は適用せず、長期ゴール変更
             // 提案として確認待ちへ回す。
             if (proposalsResult.RoadmapRevision is { Revisions.Count: > 0 } revision
-                && Fw.Roadmap is { } currentRoadmap)
+                && framework.Roadmap is { } currentRoadmap)
             {
                 if (IsMinorRevision(currentRoadmap, revision, out var blockedReason))
                 {
                     roadmapRevisionNote = ApplyRoadmapRevision(
-                        currentRoadmap, revision, cycleNumber);
+                        framework, currentRoadmap, revision, cycleNumber);
                 }
                 else
                 {
@@ -864,11 +842,11 @@ public sealed class GoalCycleEngine
             var chosen = proposals[0];
             foreach (var rest in proposals.Skip(1))
             {
-                Fw.Backlog.Add(new BacklogItem
+                framework.Backlog.Add(new BacklogItem
                 {
                     Title = rest.Title,
                     Reason = $"落選候補として保持: {rest.Rationale}",
-                    Priority = 100 + Fw.Backlog.Count,
+                    Priority = 100 + framework.Backlog.Count,
                 });
             }
 
@@ -882,16 +860,16 @@ public sealed class GoalCycleEngine
                 BudgetSteps = chosen.BudgetSteps,
                 SkillName = chosen.SkillName,
                 ToolIds = chosen.ToolIds.ToList(),
-                RoadmapStepId = ResolveStepLink(chosen.RoadmapStepId),
+                RoadmapStepId = ResolveStepLink(framework, chosen.RoadmapStepId),
                 Status = ShortTermGoalStatus.Running,
                 StartedAt = DateTimeOffset.Now,
             };
-            Fw.ShortTermGoals.Add(goal);
-            _activeGoalTitle = goal.Title;
-            MarkStepInProgress(goal);
+            framework.ShortTermGoals.Add(goal);
+            cycle.GoalTitle = goal.Title;
+            MarkStepInProgress(framework, goal);
             Log?.Invoke($"[cycle {cycleNumber}] 短期ゴール決定: 『{goal.Title}』" +
                         (goal.RoadmapStepId is not null
-                            ? $" / ロードマップ: ステップ『{ResolveStepTitle(goal.RoadmapStepId)}』を前進させる"
+                            ? $" / ロードマップ: ステップ『{ResolveStepTitle(framework, goal.RoadmapStepId)}』を前進させる"
                             : string.Empty));
             var proposingSummary =
                 $"候補 {proposals.Count} 件から『{chosen.Title}』を採用";
@@ -903,7 +881,7 @@ public sealed class GoalCycleEngine
             {
                 proposingSummary += "／ロードマップ改訂案は自動適用せず確認待ちへ回した";
             }
-            RecordPhase(phases, CyclePhaseKind.Proposing, "提案", "プランナー", null,
+            RecordPhase(cycle, CyclePhaseKind.Proposing, "提案", "プランナー", null,
                 proposingTiming, proposalsResult.Usage, proposingSummary);
         }
 
@@ -916,29 +894,27 @@ public sealed class GoalCycleEngine
         // 作業開始前の是正として記録し、作業途中の緩和には使わない。往復には上限が
         // あり、上限まで解消しない場合は実行へ進まず確認待ち（提案形式）へ回す。
         // 実行自体の例外は従来どおり呼び出し側へ伝播させる。
-        var attempts = new List<CycleAttempt>();
-        _activeAttempts = attempts;
-        var attemptsUsage = TokenUsage.Zero;
+        var attempts = cycle.Attempts;
         var feasibilityRecords = new List<GoalFeasibilityRecord>();
         var feasibilityRounds = 0;
         var feasibilityExhausted = false;
         string? feasibilityDirective = null;
         ExecutionResult execution;
-        _activeAttemptNumber = 1;
+        cycle.AttemptNumber = 1;
 
         // 実行。実現可能性の申告が出たらプランナーの判断を挟んで実行し直す
         // （申告ターンは試行として数えない）。
         while (true)
         {
-            SetPhase(CyclePhase.Executing, 1);
+            SetPhase(cycle, CyclePhase.Executing, 1);
             var executingTiming = BeginPhaseTiming();
-            execution = await Worker.ExecuteAsync(
+            execution = await _frameworkRunners.WorkerFor(framework).ExecuteAsync(
                 goal, feasibilityDirective, cancellationToken);
             feasibilityDirective = null;
             var declarations = FilterFeasibilityDeclarations(execution.GoalInfeasibility);
             if (declarations.Count == 0)
             {
-                RecordPhase(phases, CyclePhaseKind.Executing, "実行", "ワーカー", 1,
+                RecordPhase(cycle, CyclePhaseKind.Executing, "実行", "ワーカー", 1,
                     executingTiming, execution.Usage,
                     $"ステップ {execution.Steps?.Count ?? 0} 件／{TruncateText(execution.Summary, 140)}",
                     execution.Steps?.Sum(step => step.DurationMilliseconds) ?? 0);
@@ -946,12 +922,11 @@ public sealed class GoalCycleEngine
             }
 
             feasibilityRounds++;
-            attemptsUsage = attemptsUsage.Add(execution.Usage);
-            _activeAttemptsUsage = attemptsUsage;
+            cycle.AttemptsUsage = cycle.AttemptsUsage.Add(execution.Usage);
             Log?.Invoke($"[cycle {cycleNumber}] ゴールの実現可能性の申告（{feasibilityRounds} 回目）: " +
                         string.Join(" / ", declarations.Select(
                             d => $"「{TruncateText(d.Target, 60)}」: {TruncateText(d.Reason, 80)}")));
-            RecordPhase(phases, CyclePhaseKind.FeasibilityCheck, "ゴールの実現可能性確認", "ワーカー",
+            RecordPhase(cycle, CyclePhaseKind.FeasibilityCheck, "ゴールの実現可能性確認", "ワーカー",
                 1, executingTiming, execution.Usage,
                 $"実現可能性の申告 {declarations.Count} 件: " +
                 string.Join(" / ", declarations.Select(d => $"「{TruncateText(d.Target, 60)}」")),
@@ -983,10 +958,9 @@ public sealed class GoalCycleEngine
             }
 
             var judgingTiming = BeginPhaseTiming();
-            var judgment = await Planner.JudgeGoalFeasibilityAsync(
+            var judgment = await _frameworkRunners.PlannerFor(framework).JudgeGoalFeasibilityAsync(
                 goal, declarations, cancellationToken);
-            attemptsUsage = attemptsUsage.Add(judgment.Usage);
-            _activeAttemptsUsage = attemptsUsage;
+            cycle.AttemptsUsage = cycle.AttemptsUsage.Add(judgment.Usage);
 
             // 判断の適用。成立しない判断（空の修正後ゴール、変更になっていない
             // スキル変更）は却下として扱い、理由を記録に残す
@@ -1058,7 +1032,7 @@ public sealed class GoalCycleEngine
             goal.FeasibilityRecords.Add(record);
             Log?.Invoke($"[cycle {cycleNumber}] 実現可能性の判断: {FeasibilityDecisionLabel(decision)}" +
                         $" - {TruncateText(decisionReason, 120)}");
-            RecordPhase(phases, CyclePhaseKind.FeasibilityCheck, "ゴールの実現可能性確認", "プランナー",
+            RecordPhase(cycle, CyclePhaseKind.FeasibilityCheck, "ゴールの実現可能性確認", "プランナー",
                 1, judgingTiming, judgment.Usage,
                 $"{FeasibilityDecisionLabel(decision)}: {TruncateText(decisionReason, 140)}");
             // 判断を添えて実行し直す
@@ -1069,10 +1043,10 @@ public sealed class GoalCycleEngine
         DirectionCheckResult? direction = null;
         if (!feasibilityExhausted)
         {
-            SetPhase(CyclePhase.DirectionChecking, 1);
+            SetPhase(cycle, CyclePhase.DirectionChecking, 1);
             var directionTiming = BeginPhaseTiming();
-            direction = await _verifier.CheckDirectionAsync(Fw, goal, execution, cancellationToken);
-            RecordPhase(phases, CyclePhaseKind.DirectionCheck, "方向確認", "検証者", 1,
+            direction = await _verifier.CheckDirectionAsync(framework, goal, execution, cancellationToken);
+            RecordPhase(cycle, CyclePhaseKind.DirectionCheck, "方向確認", "検証者", 1,
                 directionTiming, direction.Usage, BuildDirectionPhaseSummary(direction));
             Log?.Invoke($"[cycle {cycleNumber}] 方向確認: " +
                         $"{(direction.OnTrack ? "軌道上" : DirectionText.SeverityLabel(direction.Severity))}" +
@@ -1095,8 +1069,7 @@ public sealed class GoalCycleEngine
         // （フェーズ合計＝サイクル合計を保つ）
         var attemptUsage = (feasibilityExhausted ? TokenUsage.Zero : execution.Usage)
             .Add(direction?.Usage ?? TokenUsage.Zero).Normalized();
-        attemptsUsage = attemptsUsage.Add(attemptUsage);
-        _activeAttemptsUsage = attemptsUsage;
+        cycle.AttemptsUsage = cycle.AttemptsUsage.Add(attemptUsage);
         attempts.Add(new CycleAttempt
         {
             AttemptNumber = 1,
@@ -1127,15 +1100,15 @@ public sealed class GoalCycleEngine
         // （紐づけ不一致）・枠組みアーカイブ・実行中止のときだけ
 
         // 5. 振り返りと状態更新
-        SetPhase(CyclePhase.Updating);
-        Fw.CycleCount = cycleNumber;
+        SetPhase(cycle, CyclePhase.Updating);
+        framework.CycleCount = cycleNumber;
         _state.LastUpdatedAt = DateTimeOffset.Now;
 
         // トークン消費: サイクル合計（提案＋実行・方向確認＋ロードマップ生成）を
         // 報告へ、累計を状態へ積む。ロードマップ評価の分は評価後に加算し直すため、
         // 状態への累計反映とログ出力は報告の確定後（評価の後）に行う。
         var cycleUsage = (proposalsResult?.Usage ?? TokenUsage.Zero)
-            .Add(attemptsUsage).Add(roadmapUsage).Normalized();
+            .Add(cycle.AttemptsUsage).Add(roadmapUsage).Normalized();
 
         // 確認型事項の判定: ゴールの実現可能性が往復上限まで解消しない場合、
         // 重大な逸脱が検知された場合、実行自体が完了しなかった場合、または
@@ -1186,14 +1159,14 @@ public sealed class GoalCycleEngine
             DirectionCheck = directionRecord,
             Attempts = attempts,
             GoalFeasibilityRecords = feasibilityRecords,
-            Phases = phases,
-            ProgressNote = $"長期ゴール『{Fw.Goal.Title}』へ1サイクル前進（通算 {cycleNumber} サイクル）。",
+            Phases = cycle.Phases,
+            ProgressNote = $"長期ゴール『{framework.Goal.Title}』へ1サイクル前進（通算 {cycleNumber} サイクル）。",
             RoadmapStepId = goal.RoadmapStepId,
-            RoadmapStepTitle = ResolveStepTitle(goal.RoadmapStepId),
+            RoadmapStepTitle = ResolveStepTitle(framework, goal.RoadmapStepId),
             // 定時実行のサイクルには実行回と発火時刻を刻む（Issue #32）
-            ScheduleRunNumber = Fw.CurrentScheduleRunNumber,
-            ScheduleScheduledFor = Fw.CurrentScheduleRunScheduledFor,
-            NextProposal = Fw.Backlog
+            ScheduleRunNumber = framework.CurrentScheduleRunNumber,
+            ScheduleScheduledFor = framework.CurrentScheduleRunScheduledFor,
+            NextProposal = framework.Backlog
                 .Where(i => i.Status == BacklogItemStatus.Pending)
                 .OrderBy(i => i.Priority)
                 .Select(i => i.Title)
@@ -1209,20 +1182,20 @@ public sealed class GoalCycleEngine
             CachedReadTokens = cycleUsage.CachedReadTokens,
             CacheWriteTokens = cycleUsage.CacheWriteTokens,
         };
-        Fw.Reports.Add(report);
+        framework.Reports.Add(report);
 
         // ロードマップ評価: ステップ状態の更新と長期ゴールの達成判定。
         // 確認待ちに入るサイクルでは行わない（上司役の判断でゴール自体が変わりうるため、
         // 評価は次サイクル以降に持ち越す）。評価に失敗してもサイクルは止めず、
         // ステップ状態を据え置いて次サイクルで再評価する。
-        if (Fw.Roadmap is { } roadmap)
+        if (framework.Roadmap is { } roadmap)
         {
             if (escalation is not null)
             {
                 report.RoadmapNote =
                     $"ロードマップ v{roadmap.Version}: ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
                     "（確認待ちのためステップ評価は次サイクル以降に持ち越し）";
-                RecordPhase(phases, CyclePhaseKind.RoadmapEvaluation, "ロードマップ評価", "プランナー", null,
+                RecordPhase(cycle, CyclePhaseKind.RoadmapEvaluation, "ロードマップ評価", "プランナー", null,
                     BeginPhaseTiming(), TokenUsage.Zero,
                     "確認待ちのためステップ評価は次サイクル以降に持ち越し");
             }
@@ -1233,9 +1206,9 @@ public sealed class GoalCycleEngine
                 var evaluationFailed = false;
                 try
                 {
-                    evaluation = await Planner.EvaluateRoadmapAsync(report, cancellationToken);
+                    evaluation = await _frameworkRunners.PlannerFor(framework).EvaluateRoadmapAsync(report, cancellationToken);
                     cycleUsage = cycleUsage.Add(evaluation.Usage).Normalized();
-                    ApplyRoadmapEvaluation(roadmap, evaluation, report, cycleNumber);
+                    ApplyRoadmapEvaluation(framework, roadmap, evaluation, report, cycleNumber);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -1253,7 +1226,7 @@ public sealed class GoalCycleEngine
                       (evaluation is not null && !string.IsNullOrWhiteSpace(evaluation.RevisionNote)
                           ? "／ロードマップ改訂の申し送りあり（教訓に記録）"
                           : string.Empty);
-                RecordPhase(phases, CyclePhaseKind.RoadmapEvaluation, "ロードマップ評価", "プランナー", null,
+                RecordPhase(cycle, CyclePhaseKind.RoadmapEvaluation, "ロードマップ評価", "プランナー", null,
                     evaluationTiming, evaluation?.Usage ?? TokenUsage.Zero, evaluationSummary);
             }
             // 進捗メモにもロードマップの現在地を残す（評価の成否にかかわらず）
@@ -1261,10 +1234,10 @@ public sealed class GoalCycleEngine
                 (report.ScheduleRunNumber is { } runNumber
                     ? $"定時実行 第{runNumber}回（発火 {report.ScheduleScheduledFor:yyyy/MM/dd HH:mm}）: "
                     : string.Empty) +
-                $"長期ゴール『{Fw.Goal.Title}』へ1サイクル前進（通算 {cycleNumber} サイクル）。" +
+                $"長期ゴール『{framework.Goal.Title}』へ1サイクル前進（通算 {cycleNumber} サイクル）。" +
                 $"ロードマップはステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了。" +
                 (report.LongTermGoalAchieved
-                    ? Fw.ScheduleId is not null
+                    ? framework.ScheduleId is not null
                         ? "今回分を達成し、次回待ちへ戻ります。"
                         : "長期ゴールを達成しました。"
                     : string.Empty);
@@ -1291,19 +1264,19 @@ public sealed class GoalCycleEngine
         // （改訂で検知を逃れられないようにするため）。確認待ちに入るサイクルは
         // 評価を持ち越すため数えず、既に止まっているので検知もしない。
         // 閾値に達したら、無限ループを止めて確認待ちへ回し、配達で伝える。
-        if (escalation is null && Fw.Roadmap is { } roadmapNow
+        if (escalation is null && framework.Roadmap is { } roadmapNow
             && completedStepsBefore is { } completedBefore)
         {
             if (report.LongTermGoalAchieved
                 || roadmapNow.CompletedCount > completedBefore)
             {
-                Fw.CyclesWithoutStepProgress = 0;
+                framework.CyclesWithoutStepProgress = 0;
             }
             else
             {
-                Fw.CyclesWithoutStepProgress++;
+                framework.CyclesWithoutStepProgress++;
                 if (_stagnationCycleLimit > 0
-                    && Fw.CyclesWithoutStepProgress >= _stagnationCycleLimit)
+                    && framework.CyclesWithoutStepProgress >= _stagnationCycleLimit)
                 {
                     var currentStep = roadmapNow.CurrentStep;
                     report.StagnationDetected = true;
@@ -1312,7 +1285,7 @@ public sealed class GoalCycleEngine
                         (currentStep is not null
                             ? $"『{currentStep.Title}』"
                             : string.Empty) +
-                        $"で、完了ステップ数が増えないまま {Fw.CyclesWithoutStepProgress} サイクル回っています" +
+                        $"で、完了ステップ数が増えないまま {framework.CyclesWithoutStepProgress} サイクル回っています" +
                         $"（ステップ {roadmapNow.CompletedCount}/{roadmapNow.Steps.Count} 完了）。" +
                         "このままでは同じ作業を繰り返すおそれがあるため、確認待ちにしました。" +
                         "方向修正（進め方の指示）／やり直し／ゴール更新のいずれかで応答してください。" +
@@ -1322,7 +1295,7 @@ public sealed class GoalCycleEngine
                     report.EscalationReason = escalation;
                     report.NoEscalationReason = null;
                     Log?.Invoke($"[cycle {cycleNumber}] 停滞検知: 完了ステップ数が増えないまま " +
-                                $"{Fw.CyclesWithoutStepProgress} サイクル回ったため確認待ちへ回します。");
+                                $"{framework.CyclesWithoutStepProgress} サイクル回ったため確認待ちへ回します。");
                 }
             }
         }
@@ -1334,7 +1307,7 @@ public sealed class GoalCycleEngine
         var feedFailed = false;
         try
         {
-            feedUsage = await Planner.ReportCycleResultAsync(report, cancellationToken);
+            feedUsage = await _frameworkRunners.PlannerFor(framework).ReportCycleResultAsync(report, cancellationToken);
             if (feedUsage.TotalTokens > 0 || feedUsage.InputTokens > 0 || feedUsage.OutputTokens > 0)
             {
                 cycleUsage = cycleUsage.Add(feedUsage).Normalized();
@@ -1351,7 +1324,7 @@ public sealed class GoalCycleEngine
             Log?.Invoke($"[cycle {cycleNumber}] プランナーへのサイクル結果報告に失敗しました" +
                         $"（この回の文脈蓄積はスキップします）: {ex.Message}");
         }
-        RecordPhase(phases, CyclePhaseKind.CycleResultReport, "プランナーへの結果報告", "プランナー", null,
+        RecordPhase(cycle, CyclePhaseKind.CycleResultReport, "プランナーへの結果報告", "プランナー", null,
             feedTiming, feedUsage,
             feedFailed
                 ? "プランナーへの報告に失敗（この回の文脈蓄積はスキップ）"
@@ -1359,35 +1332,32 @@ public sealed class GoalCycleEngine
 
         // トークン消費の累計を状態へ反映する（ロードマップ評価分を含む最終値で。
         // 全体累計と、この枠組みの累計の両方へ積む）
-        AddUsageTotals(Fw, cycleUsage);
+        AddUsageTotals(framework, cycleUsage);
         Log?.Invoke($"[cycle {cycleNumber}] トークン消費: 入力 {cycleUsage.InputTokens}" +
                     $"（読 {cycleUsage.CachedReadTokens}／書 {cycleUsage.CacheWriteTokens}） / " +
                     $"出力 {cycleUsage.OutputTokens} / 合計 {cycleUsage.TotalTokens}" +
                     $"（累計 {_state.TotalTokens}）");
 
         // 状態へ累計を反映したので、途中経過の見込みは確定値に一致させる
-        _liveUsage = TokenUsage.Zero;
-        EmitTokenProgress();
+        cycle.LiveUsage = TokenUsage.Zero;
+        EmitTokenProgress(cycle);
 
         if (escalation is not null)
         {
             // 確認待ちに入る。応答があるまで次サイクルへ進まない（状態に保存され、再起動後も維持される）
-            Fw.PendingAttentionCycleNumber = cycleNumber;
-            SetPhase(CyclePhase.WaitingForSupervisor);
+            framework.PendingAttentionCycleNumber = cycleNumber;
+            SetPhase(cycle, CyclePhase.WaitingForSupervisor);
             Log?.Invoke($"[cycle {cycleNumber}] 確認待ち: {escalation}");
         }
         else
         {
-            SetPhase(CyclePhase.Completed);
+            SetPhase(cycle, CyclePhase.Completed);
         }
         ReportProduced?.Invoke(report);
         if (escalation is not null)
         {
             AttentionRequired?.Invoke(report);
         }
-        _activeCycleNumber = 0;
-        _activeAttemptNumber = 0;
-        _activeGoalTitle = null;
         return report;
     }
 
@@ -1397,14 +1367,16 @@ public sealed class GoalCycleEngine
     /// 生成に失敗してもサイクル自体は止めず、次サイクルで再試行する。
     /// </summary>
     private async Task<TokenUsage> EnsureRoadmapAsync(
-        int cycleNumber, List<PhaseRecord> phases, CancellationToken cancellationToken)
+        CycleExecutionContext cycle, CancellationToken cancellationToken)
     {
-        var goal = Fw.Goal;
+        var framework = cycle.Framework;
+        var cycleNumber = cycle.CycleNumber;
+        var goal = framework.Goal;
         if (goal.Status != LongTermGoalStatus.Active)
         {
             return TokenUsage.Zero;
         }
-        var roadmap = Fw.Roadmap;
+        var roadmap = framework.Roadmap;
         if (roadmap is not null && roadmap.GoalId == goal.Id && roadmap.GoalVersion == goal.Version)
         {
             return TokenUsage.Zero;
@@ -1412,26 +1384,26 @@ public sealed class GoalCycleEngine
         var timing = BeginPhaseTiming();
         try
         {
-            var created = await Planner.CreateRoadmapAsync(cancellationToken);
+            var created = await _frameworkRunners.PlannerFor(framework).CreateRoadmapAsync(cancellationToken);
             // 生成結果の紐づけはエンジン側でも保証する（ランナーの返し間違いに引きずられない）
             created.Roadmap.GoalId = goal.Id;
             created.Roadmap.GoalVersion = goal.Version;
             // 定時実行ではロードマップを実行回ごとに作り直すため、版を実行回に揃える
-            if (Fw.CurrentScheduleRunNumber is { } runNumber)
+            if (framework.CurrentScheduleRunNumber is { } runNumber)
             {
                 created.Roadmap.Version = runNumber;
             }
-            Fw.Roadmap = created.Roadmap;
+            framework.Roadmap = created.Roadmap;
             // ロードマップを作り直した（新規・版上げ・定時実行の新しい実行回）場合は
             // 停滞カウンタも仕切り直す（Issue #37）
-            Fw.CyclesWithoutStepProgress = 0;
+            framework.CyclesWithoutStepProgress = 0;
             if (created.GoalCompletionCriteria.Count > 0)
             {
                 goal.CompletionCriteria = created.GoalCompletionCriteria.ToList();
             }
             Log?.Invoke($"[cycle {cycleNumber}] ロードマップ生成: ステップ {created.Roadmap.Steps.Count} 件" +
                         $"（現在のステップ: {created.Roadmap.CurrentStep?.Title ?? "（なし）"}）");
-            RecordPhase(phases, CyclePhaseKind.RoadmapCreation, "ロードマップ生成", "プランナー", null,
+            RecordPhase(cycle, CyclePhaseKind.RoadmapCreation, "ロードマップ生成", "プランナー", null,
                 timing, created.Usage,
                 $"ステップ {created.Roadmap.Steps.Count} 件を生成" +
                 $"（現在のステップ: {created.Roadmap.CurrentStep?.Title ?? "（なし）"}）");
@@ -1440,7 +1412,7 @@ public sealed class GoalCycleEngine
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log?.Invoke($"[cycle {cycleNumber}] ロードマップ生成に失敗しました（次サイクルで再試行します）: {ex.Message}");
-            RecordPhase(phases, CyclePhaseKind.RoadmapCreation, "ロードマップ生成", "プランナー", null,
+            RecordPhase(cycle, CyclePhaseKind.RoadmapCreation, "ロードマップ生成", "プランナー", null,
                 timing, TokenUsage.Zero,
                 "ロードマップ生成に失敗（次サイクルで再試行）");
             return TokenUsage.Zero;
@@ -1451,9 +1423,9 @@ public sealed class GoalCycleEngine
     /// 候補が示したステップリンクを検証して確定する。リンクが無い／対象ステップが
     /// 見つからない／既に完了している場合は、現在のステップ（最も手前の未完了）へ倒す。
     /// </summary>
-    private string? ResolveStepLink(string? proposedStepId)
+    private string? ResolveStepLink(GoalFramework framework, string? proposedStepId)
     {
-        var roadmap = Fw.Roadmap;
+        var roadmap = framework.Roadmap;
         if (roadmap is null)
         {
             return null;
@@ -1468,25 +1440,25 @@ public sealed class GoalCycleEngine
     }
 
     /// <summary>短期ゴールが紐づくステップを、未着手なら進行中にする。</summary>
-    private void MarkStepInProgress(ShortTermGoal goal)
+    private void MarkStepInProgress(GoalFramework framework, ShortTermGoal goal)
     {
-        if (goal.RoadmapStepId is null || Fw.Roadmap is null)
+        if (goal.RoadmapStepId is null || framework.Roadmap is null)
         {
             return;
         }
-        var step = Fw.Roadmap.Steps.FirstOrDefault(s => s.Id == goal.RoadmapStepId);
+        var step = framework.Roadmap.Steps.FirstOrDefault(s => s.Id == goal.RoadmapStepId);
         if (step is { Status: RoadmapStepStatus.NotStarted })
         {
             step.Status = RoadmapStepStatus.InProgress;
-            Fw.Roadmap.UpdatedAt = DateTimeOffset.Now;
+            framework.Roadmap.UpdatedAt = DateTimeOffset.Now;
         }
     }
 
     /// <summary>ステップ Id からタイトルを引く（表示用）。</summary>
-    private string? ResolveStepTitle(string? stepId) =>
-        stepId is null || Fw.Roadmap is null
+    private string? ResolveStepTitle(GoalFramework framework, string? stepId) =>
+        stepId is null || framework.Roadmap is null
             ? null
-            : Fw.Roadmap.Steps.FirstOrDefault(s => s.Id == stepId)?.Title;
+            : framework.Roadmap.Steps.FirstOrDefault(s => s.Id == stepId)?.Title;
 
     /// <summary>
     /// ロードマップ評価を状態と報告へ反映する。ステップ状態の更新、報告への進捗メモ、
@@ -1494,7 +1466,7 @@ public sealed class GoalCycleEngine
     /// 達成は「評価が達成と言い、かつ全ステップ完了」の両方が揃った場合のみ遷移させる。
     /// </summary>
     private void ApplyRoadmapEvaluation(
-        Roadmap roadmap, RoadmapEvaluationResult evaluation, CycleReport report, int cycleNumber)
+        GoalFramework framework, Roadmap roadmap, RoadmapEvaluationResult evaluation, CycleReport report, int cycleNumber)
     {
         foreach (var stepEval in evaluation.StepEvaluations)
         {
@@ -1521,37 +1493,37 @@ public sealed class GoalCycleEngine
 
         var achievedNow = evaluation.LongTermGoalAchieved
                           && roadmap.AllStepsCompleted
-                          && Fw.Goal is { Status: LongTermGoalStatus.Active };
+                          && framework.Goal is { Status: LongTermGoalStatus.Active };
         if (achievedNow)
         {
-            Fw.Goal.Status = LongTermGoalStatus.Achieved;
-            Fw.Goal.UpdatedAt = DateTimeOffset.Now;
-            Fw.Status = GoalFrameworkStatus.Achieved;
-            Fw.UpdatedAt = DateTimeOffset.Now;
+            framework.Goal.Status = LongTermGoalStatus.Achieved;
+            framework.Goal.UpdatedAt = DateTimeOffset.Now;
+            framework.Status = GoalFrameworkStatus.Achieved;
+            framework.UpdatedAt = DateTimeOffset.Now;
             report.LongTermGoalAchieved = true;
-            if (Fw.ScheduleId is not null && Fw.CurrentScheduleRunNumber is { } runNumber)
+            if (framework.ScheduleId is not null && framework.CurrentScheduleRunNumber is { } runNumber)
             {
                 // 定時実行: 今回分が達成したら次回待ちへ戻る。次回発火までは
                 // 待機して LLM を呼ばず、発火で新しい実行回が始まる（Issue #32）
-                Fw.LastScheduleRunCompletedAt = DateTimeOffset.Now;
-                if (Fw.CurrentScheduleRunScheduledFor is { } scheduledFor)
+                framework.LastScheduleRunCompletedAt = DateTimeOffset.Now;
+                if (framework.CurrentScheduleRunScheduledFor is { } scheduledFor)
                 {
                     MailboxState.MarkScheduleCompleted(
-                        _state, Fw.ScheduleId, scheduledFor);
+                        _state, framework.ScheduleId, scheduledFor);
                 }
-                Fw.CurrentScheduleRunNumber = null;
-                Fw.CurrentScheduleRunScheduledFor = null;
-                var schedule = _state.FindSchedule(Fw.ScheduleId);
+                framework.CurrentScheduleRunNumber = null;
+                framework.CurrentScheduleRunScheduledFor = null;
+                var schedule = _state.FindSchedule(framework.ScheduleId);
                 var nextNote = schedule is { Enabled: true }
                                && ScheduleCalculator.NextFireAt(schedule, _clock()) is { } next
                     ? $"次回は {next:yyyy/MM/dd HH:mm} に発火します。"
                     : "有効な次回発火はありません。";
-                Log?.Invoke($"[cycle {cycleNumber}] 定時実行 第{runNumber}回『{Fw.Goal.Title}』が" +
+                Log?.Invoke($"[cycle {cycleNumber}] 定時実行 第{runNumber}回『{framework.Goal.Title}』が" +
                             $"今回分を達成し、次回待ちへ戻ります。{nextNote}");
             }
             else
             {
-                Log?.Invoke($"[cycle {cycleNumber}] 長期ゴール『{Fw.Goal.Title}』を達成しました。" +
+                Log?.Invoke($"[cycle {cycleNumber}] 長期ゴール『{framework.Goal.Title}』を達成しました。" +
                             "全ステップ完了かつ完了条件を満たしたため、完了報告を出して待機へ戻ります。");
             }
         }
@@ -1569,12 +1541,12 @@ public sealed class GoalCycleEngine
         }
         if (achievedNow)
         {
-            noteLines.Add($"長期ゴール『{Fw.Goal.Title}』の完了条件を満たし、達成と判定しました。");
+            noteLines.Add($"長期ゴール『{framework.Goal.Title}』の完了条件を満たし、達成と判定しました。");
         }
         if (!string.IsNullOrWhiteSpace(evaluation.RevisionNote))
         {
             // ロードマップの大幅な組み替えは自動実行せず、申し送りとして教訓に残す
-            Fw.Lessons.Add($"[ロードマップ改訂の申し送り サイクル {cycleNumber}] {evaluation.RevisionNote}");
+            framework.Lessons.Add($"[ロードマップ改訂の申し送り サイクル {cycleNumber}] {evaluation.RevisionNote}");
             noteLines.Add($"改訂の申し送り: {evaluation.RevisionNote}（教訓に記録。自動では組み替えません）");
         }
         report.RoadmapNote = string.Join("\n", noteLines);
@@ -1707,7 +1679,7 @@ public sealed class GoalCycleEngine
     /// IsMinorRevision で軽微と分類された改訂だけがここへ来る前提。
     /// </summary>
     private string ApplyRoadmapRevision(
-        Roadmap roadmap, RoadmapRevisionProposal revision, int cycleNumber)
+        GoalFramework framework, Roadmap roadmap, RoadmapRevisionProposal revision, int cycleNumber)
     {
         var summaryLines = new List<string>();
         foreach (var item in revision.Revisions)
@@ -1787,7 +1759,7 @@ public sealed class GoalCycleEngine
             Summary = summary,
             RoadmapVersion = roadmap.Version,
         });
-        Fw.Lessons.Add(
+        framework.Lessons.Add(
             $"[ロードマップ改訂 サイクル {cycleNumber}] 理由: {revision.Reason} / 変更: {summary}");
         Log?.Invoke($"[cycle {cycleNumber}] ロードマップ改訂を自律適用しました" +
                     $"（v{roadmap.Version}）: {summary}（理由: {revision.Reason}）");
@@ -1991,24 +1963,25 @@ public sealed class GoalCycleEngine
     /// </summary>
     public bool CancelCurrentActivity(string reason)
     {
-        var cts = _activeCycleCts;
-        if (cts is null || cts.IsCancellationRequested)
+        var cycle = _activeCycle;
+        if (cycle is null || cycle.Cancellation.IsCancellationRequested)
         {
             return false;
         }
-        _supervisorCancelReason = string.IsNullOrWhiteSpace(reason)
+        cycle.SupervisorCancelReason = string.IsNullOrWhiteSpace(reason)
             ? "上司指示による中止"
             : reason.Trim();
-        Log?.Invoke($"上司の介入により実行中のサイクル #{_activeCycleNumber} を中止します: {_supervisorCancelReason}");
-        cts.Cancel();
+        Log?.Invoke($"上司の介入により実行中のサイクル #{cycle.CycleNumber} を中止します: {cycle.SupervisorCancelReason}");
+        cycle.Cancellation.Cancel();
         return true;
     }
 
     /// <summary>上司の介入で中止されたサイクルの報告を組み立て、状態へ反映する。</summary>
-    private CycleReport BuildSupervisorCancelledReport(string reason)
+    private CycleReport BuildSupervisorCancelledReport(CycleExecutionContext cycle, string reason)
     {
-        var cycleNumber = Math.Max(1, _activeCycleNumber);
-        var goal = Fw.ShortTermGoals.LastOrDefault(g =>
+        var framework = cycle.Framework;
+        var cycleNumber = cycle.CycleNumber;
+        var goal = framework.ShortTermGoals.LastOrDefault(g =>
             g.Status is ShortTermGoalStatus.Running or ShortTermGoalStatus.Running
                 or ShortTermGoalStatus.Proposed);
         if (goal is not null)
@@ -2018,22 +1991,22 @@ public sealed class GoalCycleEngine
             goal.ResultSummary = $"上司の介入により中止: {reason}";
         }
 
-        var usage = _activeAttemptsUsage.Normalized();
+        var usage = cycle.AttemptsUsage.Normalized();
         var report = new CycleReport
         {
             CycleNumber = cycleNumber,
-            StartedAt = _activeCycleStartedAt == default ? DateTimeOffset.Now : _activeCycleStartedAt,
+            StartedAt = cycle.StartedAt,
             FinishedAt = DateTimeOffset.Now,
-            ShortTermGoalTitle = goal?.Title ?? _activeGoalTitle ?? "（短期ゴール決定前）",
+            ShortTermGoalTitle = goal?.Title ?? cycle.GoalTitle ?? "（短期ゴール決定前）",
             ShortTermGoalId = goal?.Id,
             Outcome = ShortTermGoalStatus.Cancelled,
             CompletedSummary = "上司の介入により、このサイクルは中止されました。",
             DirectionCheck = null,
-            Attempts = new List<CycleAttempt>(_activeAttempts),
-            Phases = new List<PhaseRecord>(_activePhases),
+            Attempts = new List<CycleAttempt>(cycle.Attempts),
+            Phases = new List<PhaseRecord>(cycle.Phases),
             ProgressNote = "上司の介入で中止しました。次サイクルで改めて計画します。",
-            ScheduleRunNumber = Fw.CurrentScheduleRunNumber,
-            ScheduleScheduledFor = Fw.CurrentScheduleRunScheduledFor,
+            ScheduleRunNumber = framework.CurrentScheduleRunNumber,
+            ScheduleScheduledFor = framework.CurrentScheduleRunScheduledFor,
             InterventionNote = $"上司の介入により中止: {reason}",
             InputTokens = usage.InputTokens,
             OutputTokens = usage.OutputTokens,
@@ -2042,11 +2015,11 @@ public sealed class GoalCycleEngine
             CacheWriteTokens = usage.CacheWriteTokens,
         };
 
-        Fw.Reports.Add(report);
-        Fw.CycleCount = cycleNumber;
-        AddUsageTotals(Fw, usage);
+        framework.Reports.Add(report);
+        framework.CycleCount = cycleNumber;
+        AddUsageTotals(framework, usage);
         _state.LastUpdatedAt = DateTimeOffset.Now;
-        SetPhase(CyclePhase.Completed);
+        SetPhase(cycle, CyclePhase.Completed);
         Log?.Invoke($"[cycle {cycleNumber}] 上司の介入により中止されました: {reason}");
         SafeInvoke(() => ReportProduced?.Invoke(report));
         return report;
@@ -2092,7 +2065,8 @@ public sealed class GoalCycleEngine
     /// </summary>
     public Task RespondToSupervisorAsync(SupervisorResponseKind kind, string? note = null)
     {
-        var report = PendingAttentionReport
+        var framework = _state.ActiveFramework;
+        var report = framework?.PendingAttentionReport
                      ?? throw new InvalidOperationException("確認待ちの報告がありません。");
         var trimmedNote = note?.Trim() ?? string.Empty;
 
@@ -2105,7 +2079,7 @@ public sealed class GoalCycleEngine
             }
         }
         if (kind == SupervisorResponseKind.Retry && report.ShortTermGoalId is null &&
-            !Fw.ShortTermGoals.Any(g => g.Title == report.ShortTermGoalTitle))
+            !framework.ShortTermGoals.Any(g => g.Title == report.ShortTermGoalTitle))
         {
             throw new InvalidOperationException("やり直し対象の短期ゴールが見つかりません。");
         }
@@ -2127,19 +2101,19 @@ public sealed class GoalCycleEngine
             case SupervisorResponseKind.Redirect:
                 if (trimmedNote.Length > 0)
                 {
-                    Fw.Lessons.Add($"[方向修正 サイクル {report.CycleNumber}] {trimmedNote}");
+                    framework.Lessons.Add($"[方向修正 サイクル {report.CycleNumber}] {trimmedNote}");
                 }
                 Log?.Invoke($"[cycle {report.CycleNumber}] 上司役の応答: 方向修正。メモを教訓に残して続行します。");
                 break;
             case SupervisorResponseKind.Retry:
                 var retryGoal = report.ShortTermGoalId is not null
-                    ? Fw.ShortTermGoals.FirstOrDefault(g => g.Id == report.ShortTermGoalId)
-                    : Fw.ShortTermGoals.LastOrDefault(g => g.Title == report.ShortTermGoalTitle);
-                Fw.PendingRetryGoalId = retryGoal!.Id;
+                    ? framework.ShortTermGoals.FirstOrDefault(g => g.Id == report.ShortTermGoalId)
+                    : framework.ShortTermGoals.LastOrDefault(g => g.Title == report.ShortTermGoalTitle);
+                framework.PendingRetryGoalId = retryGoal!.Id;
                 Log?.Invoke($"[cycle {report.CycleNumber}] 上司役の応答: やり直し。次サイクルで『{retryGoal.Title}』を再実行します。");
                 break;
             case SupervisorResponseKind.UpdateGoal:
-                var goal = Fw.Goal;
+                var goal = framework.Goal;
                 var fromVersion = goal.Version;
                 if (!string.IsNullOrWhiteSpace(report.ProposedGoalTitle))
                 {
@@ -2161,7 +2135,7 @@ public sealed class GoalCycleEngine
                 });
                 // ゴールが変わったため、旧ゴールのロードマップと完了条件は破棄し、
                 // 次サイクル開始時に新しいゴールで作り直す。
-                Fw.Roadmap = null;
+                framework.Roadmap = null;
                 goal.CompletionCriteria = new List<string>();
                 Log?.Invoke($"[cycle {report.CycleNumber}] 上司役の応答: ゴール更新。長期ゴールを v{fromVersion} → v{goal.Version} にしました（ロードマップは作り直します）。");
                 break;
@@ -2171,15 +2145,13 @@ public sealed class GoalCycleEngine
         // カウンタをリセットする（再開後に新しい猶予サイクルを与える。Issue #37）
         if (report.StagnationDetected)
         {
-            Fw.CyclesWithoutStepProgress = 0;
+            framework.CyclesWithoutStepProgress = 0;
         }
-        Fw.PendingAttentionCycleNumber = null;
+        framework.PendingAttentionCycleNumber = null;
         _state.LastUpdatedAt = DateTimeOffset.Now;
         if (Phase == CyclePhase.WaitingForSupervisor)
         {
-            _activeCycleNumber = report.CycleNumber;
-            SetPhase(CyclePhase.Completed);
-            _activeCycleNumber = 0;
+            SetPhase(new PhaseChangedInfo(report.CycleNumber, CyclePhase.Completed, null, null));
         }
         SupervisorResponded?.Invoke(report, record);
         // ワーカー文脈は短期ゴールをまたいで維持するため、確認応答でゴールが
@@ -2256,7 +2228,7 @@ public sealed class GoalCycleEngine
                 $"枠組み『{target.Goal.Title}』は定時実行のため再開・版上げできません。" +
                 "内容を変えたい場合はスケジュールを取り消してから通常ゴールとして登録してください。");
         }
-        if (IsCycleRunning && _cycleFramework?.Id == target.Id)
+        if (IsCycleRunning && _activeCycle?.Framework.Id == target.Id)
         {
             throw new InvalidOperationException(
                 $"枠組み『{target.Goal.Title}』は現在実行中のため、再開・版上げはできません。" +

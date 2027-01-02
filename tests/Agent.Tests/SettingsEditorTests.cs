@@ -146,7 +146,42 @@ public sealed class SettingsEditorTests : IDisposable
         Assert.Empty(result.Entries);
     }
 
+    [Fact]
+    public void UneditedArgumentListsPreserveEmptyStringsAndEmbeddedNewlines()
+    {
+        var editor = new SettingsEditor(Load());
+        Directory.CreateDirectory(Path.GetDirectoryName(editor.ToolsPath)!);
+        File.WriteAllText(editor.ToolsPath, """
+            {"tools":[{"id":"abc","path":"a.exe","allowedArguments":[""],
+                       "versionArgs":["a\nb",""]}]}
+            """);
+        var item = Assert.Single(editor.LoadToolsForEditing().Entries);
+        editor.SaveTools([item]);
+        var tool = ToolRegistry.LoadFromFile(editor.ToolsPath).GetRequired("abc");
+        Assert.Equal([""], tool.AllowedArguments);
+        Assert.Equal(["a\nb", ""], tool.VersionArgs);
+
+        item.AllowedArguments = "read";
+        editor.SaveTools([item]);
+        tool = ToolRegistry.LoadFromFile(editor.ToolsPath).GetRequired("abc");
+        Assert.Equal(["read"], tool.AllowedArguments);
+        Assert.Equal(["a\nb", ""], tool.VersionArgs);
+    }
+
+    [Fact]
+    public void MaximumWholeSecondTimeoutCanBeSavedAndScheduled()
+    {
+        var editor = new SettingsEditor(Load());
+        editor.SaveTools([new ToolEditItem { Id = "abc", Path = "a.exe", TimeoutSeconds = "4294967" }]);
+        var tool = ToolRegistry.LoadFromFile(editor.ToolsPath).GetRequired("abc");
+        Assert.Equal(4_294_967, tool.TimeoutSeconds);
+        using var deadline = new CancellationTokenSource();
+        deadline.CancelAfter(TimeSpan.FromSeconds(tool.TimeoutSeconds));
+    }
+
     [Theory]
+    [InlineData("b", "b.exe", "4294968")]
+    [InlineData("b", "b.exe", "5000000")]
     [InlineData("ABC", "b.exe", "60")]
     [InlineData(" ", "b.exe", "60")]
     [InlineData("b", " ", "60")]

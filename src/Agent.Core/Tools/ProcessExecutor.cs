@@ -8,6 +8,9 @@ namespace Agent.Core.Tools;
 
 internal static partial class ProcessExecutor
 {
+    // CancelAfter の最大待機時間は uint.MaxValue - 1 ミリ秒。整数秒に切り捨てる。
+    internal const int MaxTimeoutSeconds = (int)((uint.MaxValue - 1) / 1000);
+
     internal static async Task<CliToolResult> RunAsync(
         string toolId, string path, IReadOnlyList<string> arguments, string? workingDirectory,
         TimeSpan timeout, CancellationToken cancellationToken)

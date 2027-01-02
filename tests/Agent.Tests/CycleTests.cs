@@ -202,14 +202,34 @@ public class CycleTests
         Assert.Equal(["waiting:3", "report", "attention"], events);
     }
 
+    private static void SetFinalStep(GoalFramework framework)
+    {
+        framework.Roadmap = new()
+        {
+            GoalId = framework.Goal.Id, GoalVersion = framework.Goal.Version,
+            Steps = [new() { Order = 1, Title = "確認" }]
+        };
+    }
+
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task CancellationBlockedInLogWinsBeforeCommit(bool releaseAfterCycle)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, true, true)]
+    public async Task CancellationBlockedInLogWinsBeforeCommit(
+        bool releaseAfterCycle, bool finalStep, bool scheduled = false)
     {
         using var agent = new TestAgent();
         var engine = agent.Engine;
         var framework = engine.AddFramework("調査", null, null);
+        if (finalStep) SetFinalStep(framework);
+        if (scheduled)
+        {
+            framework.ScheduleId = "daily";
+            framework.CurrentScheduleRunNumber = 2;
+            framework.CurrentScheduleRunScheduledFor = DateTimeOffset.UnixEpoch;
+        }
         var bridge = new FrontDeskActionBridge(engine, agent.Runners.FrameworkRunners);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
@@ -254,6 +274,30 @@ public class CycleTests
         Assert.Same(result, Assert.Single(framework.Reports));
         Assert.Same(result, Assert.Single(published));
         Assert.Equal(1, framework.CycleCount);
+        Assert.False(result.LongTermGoalAchieved);
+        Assert.Equal(ShortTermGoalStatus.Cancelled, Assert.Single(framework.ShortTermGoals).Status);
+        Assert.Equal(LongTermGoalStatus.Active, framework.Goal.Status);
+        Assert.Equal(GoalFrameworkStatus.Active, framework.Status);
+        Assert.Equal(result.TotalTokens, framework.TotalTokens);
+        if (finalStep)
+        {
+            Assert.True(framework.Roadmap!.AllStepsCompleted);
+            Assert.DoesNotContain("達成と判定", result.RoadmapNote);
+        }
+        if (scheduled)
+        {
+            Assert.Equal(2, framework.CurrentScheduleRunNumber);
+            Assert.Equal(2, result.ScheduleRunNumber);
+            Assert.Equal(DateTimeOffset.UnixEpoch, result.ScheduleScheduledFor);
+            Assert.Null(framework.LastScheduleRunCompletedAt);
+        }
+        var desk = agent.CreateDesk();
+        var screen = new FrontDeskTests.Screen();
+        desk.RegisterAdapter(screen);
+        await desk.DeliverCycleReportAsync(result, token);
+        Assert.Empty(engine.State.InboxEvents);
+        Assert.Empty(engine.State.OutboxMessages);
+        Assert.Empty(screen.Posts);
         Assert.False(engine.IsCycleRunning);
     }
 
@@ -263,11 +307,7 @@ public class CycleTests
         using var agent = new TestAgent();
         var engine = agent.Engine;
         var framework = engine.AddFramework("調査", null, null);
-        framework.Roadmap = new()
-        {
-            GoalId = framework.Goal.Id, GoalVersion = framework.Goal.Version,
-            Steps = [new() { Order = 1, Title = "確認" }]
-        };
+        SetFinalStep(framework);
         var bridge = new FrontDeskActionBridge(engine, agent.Runners.FrameworkRunners);
         var token = TestContext.Current.CancellationToken;
         Task<string>? reply = null;
@@ -279,6 +319,19 @@ public class CycleTests
 
         var report = await engine.RunOneCycleAsync(token);
 
+        Assert.Equal(ShortTermGoalStatus.Completed, report.Outcome);
+        Assert.Equal(ShortTermGoalStatus.Completed, Assert.Single(framework.ShortTermGoals).Status);
+        Assert.Equal(LongTermGoalStatus.Achieved, framework.Goal.Status);
+        Assert.Equal(GoalFrameworkStatus.Achieved, framework.Status);
+        var desk = agent.CreateDesk();
+        var screen = new FrontDeskTests.Screen();
+        desk.RegisterAdapter(screen);
+        await desk.DeliverCycleReportAsync(report, token);
+        Assert.Equal(nameof(ReportDeliveryKind.Completed), Assert.Single(engine.State.InboxEvents).ReportKind);
+        Assert.Equal(OutboxMessageKind.Completed, Assert.Single(engine.State.OutboxMessages).Kind);
+        var delivered = Assert.Single(screen.Posts);
+        Assert.Contains("依頼の作業が終わりました", delivered);
+        Assert.DoesNotContain("中止", delivered);
         Assert.True(report.LongTermGoalAchieved);
         Assert.NotNull(reply);
         var message = await reply;

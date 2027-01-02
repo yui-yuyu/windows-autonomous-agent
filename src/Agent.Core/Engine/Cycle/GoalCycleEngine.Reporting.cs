@@ -146,7 +146,7 @@ public sealed partial class GoalCycleEngine
                 var evaluationSummary = evaluationFailed
                     ? "評価に失敗したためステップ状態は据え置き（次サイクルで再評価）"
                     : $"ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
-                      (report.LongTermGoalAchieved ? "／長期ゴールを達成と判定" : string.Empty) +
+                      (report.LongTermGoalAchieved ? "／長期ゴールの達成条件を満たす" : string.Empty) +
                       (evaluation is not null && !string.IsNullOrWhiteSpace(evaluation.RevisionNote)
                           ? "／ロードマップ改訂の申し送りあり（教訓に記録）"
                           : string.Empty);
@@ -293,6 +293,9 @@ public sealed partial class GoalCycleEngine
         // トークン消費の累計を状態へ反映する（ロードマップ評価分を含む最終値で。
         // 全体累計と、この枠組みの累計の両方へ積む）
         CommitCycle(cycle, cycleUsage, report);
+        if (report.LongTermGoalAchieved)
+            CommitAchievement(framework, report);
+
         Log?.Invoke($"[cycle {cycleNumber}] トークン消費: 入力 {cycleUsage.InputTokens}" +
                     $"（読 {cycleUsage.CachedReadTokens}／書 {cycleUsage.CacheWriteTokens}） / " +
                     $"出力 {cycleUsage.OutputTokens} / 合計 {cycleUsage.TotalTokens}" +

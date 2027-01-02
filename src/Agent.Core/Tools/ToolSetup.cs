@@ -1,6 +1,3 @@
-using System.Diagnostics;
-using System.Text;
-
 namespace Agent.Core.Tools;
 
 /// <summary>起動時検証の結果区分。</summary>
@@ -233,8 +230,10 @@ public sealed class ToolSetup
         var results = new Dictionary<string, ToolValidationResult>(StringComparer.OrdinalIgnoreCase);
         foreach (var def in Registry.All)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             results[def.Id] = await ValidateOneAsync(def, cancellationToken);
         }
+        cancellationToken.ThrowIfCancellationRequested();
         _statuses = results;
     }
 
@@ -254,72 +253,31 @@ public sealed class ToolSetup
         }
 
         // バージョン確認は CliToolRunner の許可引数チェック対象外なので直接実行する
-        var startInfo = CreateVersionCheckStartInfo(def);
-
         try
         {
-            using var process = new Process { StartInfo = startInfo };
-            process.Start();
-            var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-            var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(VersionCheckTimeout);
-            try
+            var result = await ProcessExecutor.RunAsync(def.Id, def.Path, def.VersionArgs,
+                null, VersionCheckTimeout, cancellationToken);
+            if (result.TimedOut)
             {
-                await process.WaitForExitAsync(timeoutCts.Token);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { /* 終了済み */ }
                 return new ToolValidationResult(
                     def.Id, ToolStatus.Error,
                     $"バージョン確認がタイムアウトしました（{VersionCheckTimeout.TotalSeconds:0}秒）", def.Path);
             }
 
-            var output = (await SafeReadAsync(stdoutTask) + await SafeReadAsync(stderrTask)).Trim();
+            var output = (result.StandardOutput + result.StandardError).Trim();
             var firstLine = output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
                 .Select(l => l.Trim()).FirstOrDefault() ?? string.Empty;
-            return process.ExitCode == 0
+            return result.ExitCode == 0
                 ? new ToolValidationResult(def.Id, ToolStatus.Ok,
                     firstLine.Length > 0 ? firstLine : "疎通確認OK", def.Path)
                 : new ToolValidationResult(def.Id, ToolStatus.Error,
-                    $"バージョン確認が終了コード {process.ExitCode} で失敗しました", def.Path);
+                    $"バージョン確認が終了コード {result.ExitCode} で失敗しました", def.Path);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new ToolValidationResult(
                 def.Id, ToolStatus.Error, $"バージョン確認を実行できませんでした: {ex.Message}", def.Path);
         }
-    }
-
-    /// <summary>
-    /// バージョン確認用の起動情報を作る。本体の実行（CliToolRunner）と同様、
-    /// 出力は UTF-8 で読むことを明示する（未指定だと Windows のコードページで
-    /// 解釈され、UTF-8 を出すツールの出力が文字化けする）。
-    /// </summary>
-    internal static ProcessStartInfo CreateVersionCheckStartInfo(ToolDefinition def)
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = def.Path,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-        };
-        foreach (var arg in def.VersionArgs)
-        {
-            startInfo.ArgumentList.Add(arg);
-        }
-        return startInfo;
-    }
-
-    private static async Task<string> SafeReadAsync(Task<string> task)
-    {
-        try { return await task; }
-        catch (OperationCanceledException) { return string.Empty; }
     }
 
     /// <summary>検証結果を返す。未検証なら Unknown の結果を返す。</summary>

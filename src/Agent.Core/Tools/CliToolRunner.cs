@@ -1,6 +1,3 @@
-using System.Diagnostics;
-using System.Text;
-
 namespace Agent.Core.Tools;
 
 /// <summary>CLI実行の構造化結果。生出力は文脈へ直接入れず、成果物+要約で渡す前提。</summary>
@@ -49,74 +46,7 @@ public sealed class CliToolRunner
             }
         }
 
-        var startInfo = CreateStartInfo(def.Path, _workingDirectory);
-        foreach (var arg in arguments)
-        {
-            startInfo.ArgumentList.Add(arg);
-        }
-
-        using var process = new Process { StartInfo = startInfo };
-        var stopwatch = Stopwatch.StartNew();
-        process.Start();
-
-        var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-
-        var timedOut = false;
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, def.TimeoutSeconds)));
-        try
-        {
-            await process.WaitForExitAsync(timeoutCts.Token);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            timedOut = true;
-            try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { /* 終了済み */ }
-        }
-
-        stopwatch.Stop();
-        var stdout = await SafeReadAsync(stdoutTask);
-        var stderr = await SafeReadAsync(stderrTask);
-
-        return new CliToolResult(
-            ToolId: toolId,
-            ExitCode: timedOut ? null : process.ExitCode,
-            StandardOutput: stdout,
-            StandardError: stderr,
-            TimedOut: timedOut,
-            Duration: stopwatch.Elapsed);
-    }
-
-    /// <summary>
-    /// 子プロセスの起動情報を作る。標準出力／標準エラーは UTF-8 で読むことを明示する。
-    /// 未指定だと Windows ではコンソールのコードページ（日本語環境では CP932）で
-    /// 解釈され、UTF-8 を出すツール（xleak 等の Rust 製ツール）の日本語が文字化けする。
-    /// 引数は ArgumentList 経由で Unicode のまま渡るため、日本語ファイル名は化けない。
-    /// </summary>
-    internal static ProcessStartInfo CreateStartInfo(string fileName, string? workingDirectory)
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = fileName,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-        };
-        if (workingDirectory is not null)
-        {
-            // 相対パスはこのフォルダ基準で解決される（アプリの CWD は継承しない）
-            startInfo.WorkingDirectory = workingDirectory;
-        }
-        return startInfo;
-    }
-
-    private static async Task<string> SafeReadAsync(Task<string> task)
-    {
-        try { return await task; }
-        catch (OperationCanceledException) { return string.Empty; }
+        return await ProcessExecutor.RunAsync(def.Id, def.Path, arguments, _workingDirectory,
+            TimeSpan.FromSeconds(Math.Max(1, def.TimeoutSeconds)), cancellationToken);
     }
 }

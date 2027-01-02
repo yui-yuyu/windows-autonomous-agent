@@ -1,0 +1,200 @@
+using System.Diagnostics;
+using System.Text.Json;
+using Agent.Core.Engine.Runners.Planner;
+using Agent.Core.Engine.Runners.Worker;
+using Agent.Core.Tools;
+
+namespace Agent.Tests;
+
+public sealed class CliProcessTests : IDisposable
+{
+    private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("CLI 日本語 ");
+    private string Marker => Path.Combine(_root.FullName, "started");
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+    private static string Shell => OperatingSystem.IsWindows()
+        ? Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe")
+        : "/bin/sh";
+
+    private static string[] Script(string windows, string unix) => OperatingSystem.IsWindows()
+        ? ["-NoProfile", "-NonInteractive", "-Command", windows]
+        : ["-c", unix];
+
+    private string[] Slow(string marker) => Script(
+        $"[IO.File]::WriteAllText('{marker.Replace("'", "''")}', [string]$PID); Start-Sleep 30",
+        "echo $$ > \"$1\"; exec sleep 30").Concat(OperatingSystem.IsWindows() ? [] : new[] { "test", marker }).ToArray();
+
+    private CliToolRunner Runner(int timeout = 60) => new(new ToolRegistry(
+        [new ToolDefinition { Id = "test", Path = Shell, TimeoutSeconds = timeout }]), _root.FullName);
+
+    private ToolSetup Setup(params string[][] scripts)
+    {
+        var config = Path.Combine(_root.FullName, "tools.json");
+        File.WriteAllText(config, JsonSerializer.Serialize(new ToolCatalog
+        {
+            Tools = scripts.Select((args, i) => new ToolDefinition
+            {
+                Id = i.ToString(), Path = Shell, VersionArgs = [.. args], AllowedArguments = ["only"]
+            }).ToList()
+        }));
+        return ToolSetup.Load([config]);
+    }
+
+    private async Task<Process> StartedAsync()
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        limit.CancelAfter(TimeSpan.FromSeconds(10));
+        while (true)
+        {
+            await Task.Delay(20, limit.Token);
+            try
+            {
+                if (int.TryParse(File.ReadAllText(Marker), out var pid))
+                    return Process.GetProcessById(pid);
+            }
+            catch (IOException) { }
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(7)]
+    public async Task CapturesBothStreamsAndExitCode(int code)
+    {
+        var args = Script(
+            $"[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::WriteLine('結果'); [Console]::Error.WriteLine('err'); Set-Content marker ok; exit {code}",
+            $"echo 結果; echo err >&2; touch marker; exit {code}");
+        var result = await Runner().RunAsync("test", args, Token);
+        Assert.Equal(code, result.ExitCode);
+        Assert.False(result.TimedOut);
+        Assert.Equal("結果", result.StandardOutput.Trim());
+        Assert.Equal("err", result.StandardError.Trim());
+        Assert.True(File.Exists(Path.Combine(_root.FullName, "marker")));
+    }
+
+    [Fact]
+    public async Task TimeoutWaitsForExit()
+    {
+        var run = Runner(3).RunAsync("test", Slow(Marker), Token);
+        using var process = await StartedAsync();
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(6), Token);
+        Assert.True(result.TimedOut);
+        Assert.Null(result.ExitCode);
+        Assert.True(process.HasExited);
+    }
+
+    [Fact]
+    public async Task DeadlineIncludesPipesInheritedAfterParentExit()
+    {
+        var args = Script(
+            "$p = Start-Process ping.exe '-n 15 127.0.0.1' -NoNewWindow -PassThru; Set-Content started $p.Id -Encoding Ascii",
+            "sleep 15 & echo $! > started");
+        var run = Runner(3).RunAsync("test", args, Token);
+        using var holder = await StartedAsync();
+        try
+        {
+            var result = await run.WaitAsync(TimeSpan.FromSeconds(6), Token);
+            Assert.True(result.TimedOut);
+        }
+        finally
+        {
+            if (!holder.HasExited) holder.Kill();
+        }
+    }
+
+    [Fact]
+    public async Task PreCancelledFunctionDoesNotStart()
+    {
+        var function = new CliToolFunction(Runner(), "test");
+        using var source = new CancellationTokenSource();
+        source.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => function.RunAsync(Slow(Marker), source.Token));
+        Assert.False(File.Exists(Marker));
+    }
+
+    [Fact]
+    public async Task CancellationStopsValidationAndSkipsRemainingTools()
+    {
+        var next = Marker + "2";
+        var setup = Setup(Slow(Marker), Slow(next));
+        using var source = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        var run = setup.ValidateAsync(source.Token);
+        using var process = await StartedAsync();
+        source.Cancel();
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(TimeSpan.FromSeconds(5), Token));
+        Assert.Equal(source.Token, error.CancellationToken);
+        Assert.True(process.HasExited);
+        Assert.False(File.Exists(next));
+        Assert.All(setup.AllStatuses, status => Assert.Equal(ToolStatus.Unknown, status.Status));
+    }
+
+    [Fact]
+    public async Task ValidationDistinguishesSuccessFailureAndTimeout()
+    {
+        var setup = Setup(Script("echo version", "echo version"), Script("exit 7", "exit 7"), Slow(Marker));
+        var run = setup.ValidateAsync(Token);
+        using var process = await StartedAsync();
+        await run.WaitAsync(TimeSpan.FromSeconds(15), Token);
+        Assert.True(process.HasExited);
+        Assert.True(setup.IsUsable("0"));
+        Assert.Equal("version", setup.GetStatus("0").Detail);
+        Assert.Equal(ToolStatus.Error, setup.GetStatus("1").Status);
+        Assert.Contains("終了コード 7", setup.GetStatus("1").Detail);
+        Assert.Equal(ToolStatus.Error, setup.GetStatus("2").Status);
+        Assert.Contains("タイムアウト", setup.GetStatus("2").Detail);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SupervisorCancelAndLoopShutdownReachPublicFunction(bool shutdown)
+    {
+        using var agent = new TestAgent();
+        var registry = new CliRegistry(agent.Runners.FrameworkRunners, new CliToolFunction(Runner(), "test"), Slow(Marker));
+        var engine = new GoalCycleEngine(registry, agent.Runners.Verifier, agent.Runners.Curator,
+            agent.Events, new AgentState(), frameworksRoot: _root.FullName);
+        engine.AddFramework("調査", null, null);
+        var bridge = new FrontDeskActionBridge(engine, registry);
+        try
+        {
+            if (shutdown) engine.StartLoop();
+            var cycle = shutdown ? null : engine.RunOneCycleAsync(Token);
+            using var process = await StartedAsync();
+            if (cycle != null)
+            {
+                await bridge.CancelCurrentActivityAsync("中止", Token);
+                var report = await cycle.WaitAsync(TimeSpan.FromSeconds(5), Token);
+                Assert.Equal(ShortTermGoalStatus.Cancelled, report.Outcome);
+            }
+            else
+            {
+                await engine.StopLoopAsync().WaitAsync(TimeSpan.FromSeconds(5), Token);
+            }
+            Assert.True(process.HasExited);
+        }
+        finally
+        {
+            await engine.StopLoopAsync();
+        }
+    }
+
+    private sealed class CliRegistry(IFrameworkRunnerRegistry inner, CliToolFunction function, string[] args)
+        : IFrameworkRunnerRegistry
+    {
+        public IPlannerRunner PlannerFor(GoalFramework framework) => inner.PlannerFor(framework);
+        public IWorkerRunner WorkerFor(GoalFramework framework) => new Worker(framework.Id, function, args);
+        public Task DiscardFrameworkAsync(GoalFramework framework, CancellationToken cancellationToken) =>
+            inner.DiscardFrameworkAsync(framework, cancellationToken);
+    }
+
+    private sealed class Worker(string id, CliToolFunction function, string[] args) : IWorkerRunner
+    {
+        public string FrameworkId => id;
+        public async Task<ExecutionResult> ExecuteAsync(ShortTermGoal goal, string? directive, CancellationToken cancellationToken)
+        {
+            await function.RunAsync(args, cancellationToken);
+            throw new InvalidOperationException("CLI が中止されませんでした");
+        }
+    }
+
+    public void Dispose() => _root.Delete(true);
+}

@@ -26,12 +26,13 @@ public sealed class CliToolFunction
 
     [Description("登録済みCLIツールを引数配列で実行し、終了コードと出力を返す。")]
     public async Task<string> RunAsync(
-        [Description("引数の配列（並び順と形式はツールの使い方に従う）")] string[] arguments)
+        [Description("引数の配列（並び順と形式はツールの使い方に従う）")] string[] arguments,
+        CancellationToken cancellationToken = default)
     {
         var succeeded = true;
         async Task<string> Core()
         {
-            var result = await _runner.RunAsync(_toolId, arguments);
+            var result = await _runner.RunAsync(_toolId, arguments, cancellationToken);
             // ランナーは例外にしないが、タイムアウトと終了コード≠0 はステップとして失敗扱いにする
             succeeded = !result.TimedOut && result.ExitCode == 0;
             var status = result.TimedOut

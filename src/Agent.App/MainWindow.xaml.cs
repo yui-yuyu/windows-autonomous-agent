@@ -101,7 +101,11 @@ public partial class MainWindow : System.Windows.Window
         // ツールの起動時検証（存在チェック＋バージョン確認）。失敗しても起動は継続する
         try
         {
-            await _toolSetup.ValidateAsync();
+            await _runtime.ValidateToolsAsync();
+        }
+        catch (OperationCanceledException) when (_exitRequested)
+        {
+            return;
         }
         catch (Exception ex)
         {

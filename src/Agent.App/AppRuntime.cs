@@ -83,6 +83,10 @@ internal sealed class AppRuntime
     private TaskScheduler? _scheduler;
     private Task? _stop;
     private Task? _resume;
+    private readonly CancellationTokenSource _startup = new();
+    private Task? _validation;
+
+    public Task ValidateToolsAsync() => _validation ??= Tools.ValidateAsync(_startup.Token);
 
     // 画面の初期表示と購読が済んでから、永続化の購読と常駐処理を開始する。
     public void Start()
@@ -101,6 +105,13 @@ internal sealed class AppRuntime
 
     private async Task StopCoreAsync()
     {
+        _startup.Cancel();
+        if (_validation != null)
+        {
+            try { await _validation; }
+            catch (OperationCanceledException) when (_startup.IsCancellationRequested) { }
+        }
+        _startup.Dispose();
         await FrontDesk.StopTurnsAsync();
         if (_resume != null)
         {

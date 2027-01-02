@@ -13,6 +13,15 @@ namespace Agent.Core.Settings;
 /// </summary>
 public sealed class AgentSettings
 {
+    private readonly Func<string?> _findFolders = WorkFolders.FindExistingPath;
+    private readonly Func<string?> _findPersona = FrontPersona.FindExistingPath;
+
+    internal AgentSettings(string baseDirectory, string appDataDirectory) : this()
+    {
+        _findFolders = () => WorkFolders.CandidatePaths(baseDirectory, appDataDirectory).FirstOrDefault(File.Exists);
+        _findPersona = () => FrontPersona.CandidatePaths(baseDirectory, appDataDirectory).FirstOrDefault(File.Exists);
+    }
+
     public AgentSettings()
     {
         // 初期化時に .env を読み、未設定の項目を補えるようにする
@@ -287,7 +296,7 @@ public sealed class AgentSettings
     /// （変更の反映は再起動）。
     /// </summary>
     public WorkFoldersConfig ResolvedWorkFolders =>
-        _workFolders ??= WorkFolders.Load(FallbackWorkRoot);
+        _workFolders ??= WorkFolders.LoadFrom(_findFolders(), FallbackWorkRoot);
 
     /// <summary>
     /// 実際に使う作業ルート（主フォルダ）。folders.json が効いていればその
@@ -328,7 +337,26 @@ public sealed class AgentSettings
     /// 人格＋ルールの合成で作る。
     /// </summary>
     public FrontPersonaConfig ResolvedFrontPersona =>
-        _frontPersona ??= FrontPersona.Load();
+        _frontPersona ??= FrontPersona.LoadFrom(_findPersona());
+
+    // 編集対象は次回起動用のファイル。実行中の設定を更新せず、毎回探索する。
+    public (string? SourcePath, IReadOnlyList<WorkFolderEntry> Entries, bool ReadFailed) LoadFoldersForEditing()
+    {
+        var path = _findFolders();
+        if (path is null)
+        {
+            return (null, [new WorkFolderEntry(ResolvedWorkRoot, WorkFolderMode.ReadWrite)], false);
+        }
+        var entries = WorkFolders.LoadRawEntries(path, out var failed);
+        return (path, entries, failed);
+    }
+
+    public (string? SourcePath, string Text, bool ReadFailed) LoadPersonaForEditing()
+    {
+        var path = _findPersona();
+        var persona = FrontPersona.LoadFrom(path, out var failed);
+        return (path, persona.Text, failed);
+    }
 
     /// <summary>枠組み専用フォルダの親フォルダ（直接指定する場合のみ）。</summary>
     public string FrameworksRoot { get; set; } = string.Empty;

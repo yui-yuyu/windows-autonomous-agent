@@ -122,14 +122,10 @@ public partial class SettingsWindow : System.Windows.Window
         OpenConfigFile(DotEnv.SourcePath, ".env");
 
     private void OpenFoldersJsonButton_Click(object sender, System.Windows.RoutedEventArgs e) =>
-        OpenConfigFile(
-            _settings.ResolvedWorkFolders.SourcePath ?? WorkFolders.FindExistingPath(),
-            "folders.json");
+        OpenConfigFile(WorkFolders.FindExistingPath(), "folders.json");
 
     private void OpenPersonaButton_Click(object sender, System.Windows.RoutedEventArgs e) =>
-        OpenConfigFile(
-            _settings.ResolvedFrontPersona.SourcePath ?? FrontPersona.FindExistingPath(),
-            "persona.md");
+        OpenConfigFile(FrontPersona.FindExistingPath(), "persona.md");
 
     /// <summary>設定ファイルを既定のエディタで開く。無ければその旨を表示する。</summary>
     private void OpenConfigFile(string? path, string displayName)
@@ -192,13 +188,17 @@ public partial class SettingsWindow : System.Windows.Window
     private void InitializeFolderEditor()
     {
         FolderEditList.ItemsSource = _folderEditItems;
-        var folders = _settings.ResolvedWorkFolders;
-        if (folders.SourcePath is { } sourcePath)
+        var folders = _settings.LoadFoldersForEditing();
+        foreach (var entry in folders.Entries)
         {
-            foreach (var entry in WorkFolders.LoadRawEntries(sourcePath))
-            {
-                _folderEditItems.Add(new FolderEditItem(entry.Path, entry.Mode));
-            }
+            _folderEditItems.Add(new FolderEditItem(entry.Path, entry.Mode));
+        }
+        if (folders.ReadFailed)
+        {
+            FolderEditStatusText.Text = $"{folders.SourcePath} を読み込めませんでした。";
+        }
+        else if (folders.SourcePath is { } sourcePath)
+        {
             FolderEditStatusText.Text = string.Equals(
                     sourcePath, WorkFolders.CanonicalPath, StringComparison.OrdinalIgnoreCase)
                 ? $"保存先: {sourcePath}（exe と同じフォルダ）。保存しても反映は再起動後です。"
@@ -208,8 +208,6 @@ public partial class SettingsWindow : System.Windows.Window
         }
         else
         {
-            _folderEditItems.Add(new FolderEditItem(
-                folders.Primary.Path, WorkFolderMode.ReadWrite));
             FolderEditStatusText.Text =
                 "folders.json はまだありません。保存すると " +
                 $"{WorkFolders.DefaultSavePath} に作成され、反映は再起動後です。";
@@ -317,8 +315,13 @@ public partial class SettingsWindow : System.Windows.Window
         // 起動時に保持した人格ではなく、ファイルを読み直す。保存して設定画面を
         // 閉じ、再び開いたときに保存済みの内容が見えるようにするため
         // （実行中の人格への反映は従来どおり再起動後）。
-        var persona = FrontPersona.Load();
+        var persona = _settings.LoadPersonaForEditing();
         PersonaTextBox.Text = persona.Text;
+        if (persona.ReadFailed)
+        {
+            PersonaStatusText.Text = $"{persona.SourcePath} を読み込めませんでした（既定の人格を表示中）。";
+            return;
+        }
         PersonaStatusText.Text = persona.SourcePath is { } sourcePath
             ? string.Equals(
                     sourcePath, FrontPersona.CanonicalPath, StringComparison.OrdinalIgnoreCase)

@@ -71,8 +71,12 @@ public static class FrontPersona
     LoadFrom(CandidatePaths().FirstOrDefault(File.Exists));
 
     /// <summary>指定パスの人格ファイルを読む（テスト用の口も兼ねる）。</summary>
-    public static FrontPersonaConfig LoadFrom(string? path)
+    public static FrontPersonaConfig LoadFrom(string? path) =>
+        LoadFrom(path, out _);
+
+    internal static FrontPersonaConfig LoadFrom(string? path, out bool failed)
     {
+        failed = false;
         if (path is not null)
         {
             try
@@ -85,6 +89,7 @@ public static class FrontPersona
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                failed = true;
                 // 読めない場合は既定の人格で続行する（起動を止めない）
             }
         }

@@ -119,14 +119,19 @@ public static class WorkFolders
     /// folders.json の項目を生パスのまま読む（設定画面の編集用）。
     /// 読めない・形式が違う場合は空一覧を返す（警告は Load 側が出す）。
     /// </summary>
-    public static IReadOnlyList<WorkFolderEntry> LoadRawEntries(string foldersJsonPath)
+    public static IReadOnlyList<WorkFolderEntry> LoadRawEntries(string foldersJsonPath) =>
+        LoadRawEntries(foldersJsonPath, out _);
+
+    internal static IReadOnlyList<WorkFolderEntry> LoadRawEntries(string foldersJsonPath, out bool failed)
     {
+        failed = false;
         var entries = new List<WorkFolderEntry>();
         try
         {
             using var document = JsonDocument.Parse(File.ReadAllText(foldersJsonPath));
             if (document.RootElement.ValueKind != JsonValueKind.Array)
             {
+                failed = true;
                 return entries;
             }
             foreach (var entry in document.RootElement.EnumerateArray())
@@ -155,6 +160,7 @@ public static class WorkFolders
         catch (Exception ex) when (ex is JsonException or IOException
                                    or UnauthorizedAccessException)
         {
+            failed = true;
             return Array.Empty<WorkFolderEntry>();
         }
         return entries;

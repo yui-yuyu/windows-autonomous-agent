@@ -1,3 +1,5 @@
+using Agent.Core.Engine.FrontDesk;
+
 namespace Agent.Core.Tools;
 
 /// <summary>起動時検証の結果区分。</summary>
@@ -45,6 +47,7 @@ public sealed class ToolSetup
 
     /// <summary>パス解決済みのツール台帳。</summary>
     public ToolRegistry Registry { get; }
+    public ToolApprovalService Approvals { get; } = new();
 
     /// <summary>読み込んだ tools.json のパス。見つからなければ null。</summary>
     public string? ConfigPath { get; }
@@ -57,7 +60,7 @@ public sealed class ToolSetup
     /// 作業ディレクトリになる（Execute では作業ルートを渡す）。
     /// </summary>
     public CliToolRunner CreateRunner(string? workingDirectory = null) =>
-        new(Registry, workingDirectory);
+        new(Registry, workingDirectory, Approvals);
 
     /// <summary>
     /// 既定の探索順で tools.json を読み込む:
@@ -246,6 +249,9 @@ public sealed class ToolSetup
                 def.Id, ToolStatus.Missing,
                 $"ファイルが見つかりません（実行ファイルの隣・PATH も探索しました）: {def.Path}", def.Path);
         }
+        // versionArgs も任意の操作が可能なため、承認必須なら起動しない。
+        if (def.RequiresApproval)
+            return new ToolValidationResult(def.Id, ToolStatus.Ok, "配置あり（承認必須のため疎通確認省略）", def.Path);
         if (def.VersionArgs.Count == 0)
         {
             return new ToolValidationResult(

@@ -33,14 +33,17 @@ public class FirstRunTests
             var path = Path.Combine(temp.FullName, "WindowsAutonomousAgent", "state.json");
             var store = new AgentStateStore(path);
             var cancellationToken = TestContext.Current.CancellationToken;
-            var state = await store.LoadAsync(cancellationToken);
+            var result = await store.LoadAsync(cancellationToken);
+            Assert.Equal(StateLoadStatus.Missing, result.Status);
+            var state = result.State;
             Assert.Empty(state.Frameworks);
 
             state.TotalTokens = 42;
             await store.SaveAsync(state, cancellationToken);
 
             var restored = await new AgentStateStore(path).LoadAsync(cancellationToken);
-            Assert.Equal(42, restored.TotalTokens);
+            Assert.Equal(StateLoadStatus.Restored, restored.Status);
+            Assert.Equal(42, restored.State.TotalTokens);
         }
         finally
         {

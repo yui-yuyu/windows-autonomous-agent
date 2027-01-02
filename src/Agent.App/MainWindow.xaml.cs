@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Text.Json;
 using Agent.Core.Engine.Cycle;
 using Agent.Core.Engine.FrontDesk;
 using Agent.Core.Engine.Runners;
@@ -34,7 +33,7 @@ public partial class MainWindow : System.Windows.Window
     private System.Windows.Controls.TreeViewItem? _activeFrameworkNode;
     private readonly System.Windows.Forms.NotifyIcon _trayIcon;
     private bool _exitRequested;
-    private bool _stateCorrupted;
+    private string? _stateLoadNotice;
     private bool _stateRestored;
     // 設定画面（別ウィンドウ。開いている間は1つだけ）
     private SettingsWindow? _settingsWindow;
@@ -222,31 +221,24 @@ public partial class MainWindow : System.Windows.Window
         }
         RefreshToolsStatus();
 
-        string? loadError = null;
-        try
+        var loaded = await _store.LoadAsync();
+        CopyStateInto(_state, loaded.State);
+        _stateRestored = loaded.Status == StateLoadStatus.Restored && loaded.State.Frameworks.Count > 0;
+        _stateLoadNotice = loaded.Status switch
         {
-            var loaded = await _store.LoadAsync();
-            CopyStateInto(_state, loaded);
-            _stateRestored = loaded.Frameworks.Count > 0;
-        }
-        catch (JsonException)
-        {
-            // 状態ファイルが壊れている場合は新規状態のまま起動する
-            _stateCorrupted = true;
-        }
-        catch (Exception ex)
-        {
-            loadError = ex.Message;
-        }
+            StateLoadStatus.ReadFailed => $"状態: 読み込みに失敗したため、新規状態で起動しました。保存を保留しています - {loaded.Error}",
+            StateLoadStatus.Invalid or StateLoadStatus.Blank when loaded.BackupPath is null =>
+                $"状態: 原本の保全に失敗したため、新規状態で起動し、保存を保留しています - {loaded.Error}",
+            StateLoadStatus.Invalid => $"状態: 状態ファイルが不正なため、新規状態で起動しました。バックアップ: {loaded.BackupPath}",
+            StateLoadStatus.Blank => $"状態: 状態ファイルが空白のため、新規状態で起動しました。バックアップ: {loaded.BackupPath}",
+            _ => null,
+        };
+        StatusText.ToolTip = _stateLoadNotice;
         RefreshFromState();
         // 永続受信箱・送信箱の未処理・未配達を再開する（Issue #41）。
         // 画面表示を止めないため待たずに回し、返答・報告は
         // アダプタ投稿と ReportDelivered 経由で画面へ反映される
         _ = _frontDesk.ResumePendingAsync();
-        if (loadError is not null)
-        {
-            StatusText.Text = $"状態: 状態ファイルの読み込みに失敗しました（新規状態で起動） - {loadError}";
-        }
         // 常駐ループを開始する（Issue #31）。未完了ゴールがあれば自動で回り、
         // 無ければ待機するだけ。一時停止中だった場合は停止したままになる
         _engine.StartLoop();
@@ -302,11 +294,9 @@ public partial class MainWindow : System.Windows.Window
         }
         else
         {
-            StatusText.Text = _stateCorrupted
-                ? "状態: 状態ファイルが壊れていたため、新規状態で起動しました"
-                : _stateRestored
+            StatusText.Text = _stateLoadNotice ?? (_stateRestored
                     ? $"状態: 前回の状態を復元しました（枠組み {_state.Frameworks.Count} 件、アクティブな枠組みの完了サイクル {ActiveFw?.CycleCount ?? 0} 件、最終更新 {_state.LastUpdatedAt:yyyy/MM/dd HH:mm}）／ ランナー: {_runnerName}"
-                    : $"状態: ゴール未登録（窓口チャットか「ゴール追加」で登録すると自動で作業が始まります）／ ランナー: {_runnerName}";
+                    : $"状態: ゴール未登録（窓口チャットか「ゴール追加」で登録すると自動で作業が始まります）／ ランナー: {_runnerName}");
         }
         UpdateRunStateText();
     }

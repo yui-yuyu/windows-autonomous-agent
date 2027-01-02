@@ -4,6 +4,11 @@ using Agent.Core.Models;
 
 namespace Agent.Core.State;
 
+public enum StateLoadStatus { Missing, Restored, Blank, Invalid, ReadFailed }
+
+public sealed record StateLoadResult(
+    StateLoadStatus Status, AgentState State, string? BackupPath = null, string? Error = null);
+
 /// <summary>
 /// AgentState の JSON 永続化。終了・クラッシュ後もサイクルを再開できるようにする。
 /// </summary>
@@ -19,38 +24,95 @@ public sealed class AgentStateStore
     };
 
     private readonly string _filePath;
-    private readonly SemaphoreSlim _saveLock = new(1, 1);
+    private readonly SemaphoreSlim _fileLock = new(1, 1);
 
     public AgentStateStore(string filePath)
     {
         _filePath = filePath;
     }
 
-    public async Task<AgentState> LoadAsync(CancellationToken cancellationToken = default)
+    // 起動中に終了処理が走っても、復元結果が確定するまで原本を上書きしない。
+    private bool _canSave;
+
+    public async Task<StateLoadResult> LoadAsync(CancellationToken cancellationToken = default)
     {
-        if (!File.Exists(_filePath))
+        await _fileLock.WaitAsync(cancellationToken);
+        try
         {
-            return new AgentState();
+            _canSave = false;
+            var result = await ReadAsync(cancellationToken);
+            _canSave = result.Status is StateLoadStatus.Missing or StateLoadStatus.Restored
+                || result.BackupPath is not null;
+            return result;
         }
-        var text = await File.ReadAllTextAsync(_filePath, cancellationToken);
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    private async Task<StateLoadResult> ReadAsync(CancellationToken cancellationToken)
+    {
+        string text;
+        try
+        {
+            // File.Exists はアクセス拒否などでも false を返すため、読み取り結果で判定する。
+            text = await File.ReadAllTextAsync(_filePath, cancellationToken);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return new(StateLoadStatus.Missing, new());
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new(StateLoadStatus.ReadFailed, new(), Error: ex.Message);
+        }
+
         if (string.IsNullOrWhiteSpace(text))
         {
-            return new AgentState();
+            return BackupOriginal(StateLoadStatus.Blank);
         }
-        // 登録簿を必須とし、共通項目だけを復元した状態で上書きしないようにする。
-        var state = JsonSerializer.Deserialize<AgentState>(text, JsonOptions);
-        return state?.Frameworks is null
-            ? throw new JsonException("状態ファイルに登録簿がありません。")
-            : state;
+        try
+        {
+            var state = JsonSerializer.Deserialize<AgentState>(text, JsonOptions);
+            return state?.Frameworks is null || state.ChatHistory is null
+                || state.ConversationChannels is null || state.Schedules is null || state.ScheduleQueue is null
+                ? BackupOriginal(StateLoadStatus.Invalid)
+                : new(StateLoadStatus.Restored, state);
+        }
+        catch (JsonException)
+        {
+            return BackupOriginal(StateLoadStatus.Invalid);
+        }
+    }
+
+    private StateLoadResult BackupOriginal(StateLoadStatus status)
+    {
+        var path = $"{_filePath}.{status.ToString().ToLowerInvariant()}-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.bak";
+        try
+        {
+            File.Copy(_filePath, path, overwrite: false);
+            return new(status, new(), BackupPath: path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new(status, new(), Error: ex.Message);
+        }
     }
 
     public async Task SaveAsync(AgentState state, CancellationToken cancellationToken = default)
     {
         // 受信箱・送信箱の遷移保存と画面・サイクル保存が重なっても
         // 同じファイルを同時に書かない（Issue #41）
-        await _saveLock.WaitAsync(cancellationToken);
+        await _fileLock.WaitAsync(cancellationToken);
         try
         {
+            // 起動時の未処理イベント再開や終了処理を中断させないため、
+            // 保存保留中は例外を投げず、メモリ上の状態にも触れない。
+            if (!_canSave)
+            {
+                return;
+            }
             var dir = Path.GetDirectoryName(_filePath);
             if (!string.IsNullOrEmpty(dir))
             {
@@ -71,7 +133,7 @@ public sealed class AgentStateStore
         }
         finally
         {
-            _saveLock.Release();
+            _fileLock.Release();
         }
     }
 }

@@ -31,6 +31,7 @@ internal sealed class AppRuntime
     public AppRuntime()
     {
         _store = new AgentStateStore(Settings.StateFilePath);
+        _saves = new StateSaveQueue(WriteStateAsync);
         // ツール台帳（tools.json）を読み込む。検証は OnLoaded で非同期に行い、
         // ランナーは実行時点の検証結果を参照する（検証OKなツールだけが渡る）
         Tools = ToolSetup.Load();
@@ -78,42 +79,51 @@ internal sealed class AppRuntime
         return loaded;
     }
 
-    private SynchronizationContext? _context;
+    private readonly StateSaveQueue _saves;
+    private TaskScheduler? _scheduler;
+    private Task? _stop;
+    private Task? _resume;
 
     // 画面の初期表示と購読が済んでから、永続化の購読と常駐処理を開始する。
     public void Start()
     {
-        if (!Engine.CanRun) return;
-        _context = SynchronizationContext.Current;
+        if (!Engine.CanRun || _resume != null || _stop != null) return;
+        if (SynchronizationContext.Current != null)
+            _scheduler = TaskScheduler.FromCurrentSynchronizationContext();
         Engine.ReportProduced += SaveReport;
         Engine.ScheduleChanged += QueueSave;
         FrontDesk.ReportDelivered += SaveDelivery;
-        _ = FrontDesk.ResumePendingAsync();
+        _resume = FrontDesk.StartAsync();
         Engine.StartLoop();
     }
 
-    public async Task StopAsync()
+    public Task StopAsync() => _stop ??= StopCoreAsync();
+
+    private async Task StopCoreAsync()
     {
+        await FrontDesk.StopAsync();
+        if (_resume != null)
+        {
+            try { await _resume; }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { Engine.LogForDiagnostics(ex.Message); }
+        }
         await Engine.StopLoopAsync();
         Engine.ReportProduced -= SaveReport;
         Engine.ScheduleChanged -= QueueSave;
         FrontDesk.ReportDelivered -= SaveDelivery;
-        await SaveStateAsync();
+        await _saves.FlushAndCloseAsync();
     }
 
     // サイクル完了は即時、予定変更・配達は従来どおり表示更新の後に保存する。
     private void SaveReport(CycleReport report) => _ = SaveStateAsync();
     private void SaveDelivery(DeliveredReport _) => QueueSave();
 
-    private void QueueSave()
-    {
-        if (_context is null)
-            _ = SaveStateAsync();
-        else
-            _context.Post(state => _ = SaveStateAsync(), null);
-    }
+    private void QueueSave() => _ = _saves.SaveAsync(_scheduler);
 
-    public async Task<StateSaveResult> SaveStateAsync()
+    public Task<StateSaveResult> SaveStateAsync() => _saves.SaveAsync();
+
+    private async Task<StateSaveResult> WriteStateAsync()
     {
         try
         {

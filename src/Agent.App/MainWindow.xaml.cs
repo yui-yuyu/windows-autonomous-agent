@@ -957,6 +957,10 @@ public partial class MainWindow : System.Windows.Window
                                   $"「{SupervisorResponseLabel(kind)}」と応答しました";
             }
         }
+        catch (OperationCanceledException) when (_exitRequested)
+        {
+            return;
+        }
         catch (Exception ex)
         {
             // プレースホルダを残さず、エラー表示へ置き換える（履歴には保存しない）
@@ -1621,6 +1625,7 @@ public partial class MainWindow : System.Windows.Window
             return;
         }
         _exitRequested = true;
+        IsEnabled = false;
         await _runtime.StopAsync();
         _elapsedTimer.Stop();
         UnsubscribeEvents();

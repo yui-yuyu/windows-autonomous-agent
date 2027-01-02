@@ -486,11 +486,12 @@ public sealed class GoalCycleEngine
             }
             _loopError = null;
             ReconcileScheduleInbox();
-            _loopCts?.Dispose();
-            _loopCts = new CancellationTokenSource();
+            // エラー後の再開でも、動作中の定時監視を停止対象から外さない。
+            _loopCts ??= new CancellationTokenSource();
             var token = _loopCts.Token;
             _loopTask = Task.Run(() => RunLoopAsync(token));
-            _scheduleCheckTask = Task.Run(() => RunScheduleCheckAsync(token));
+            if (_scheduleCheckTask is not { IsCompleted: false })
+                _scheduleCheckTask = Task.Run(() => RunScheduleCheckAsync(token));
         }
         SetRunState(ComputeRunState());
     }
@@ -577,11 +578,7 @@ public sealed class GoalCycleEngine
         cts?.Cancel();
         try
         {
-            await task;
-            if (scheduleCheckTask is not null)
-            {
-                await scheduleCheckTask;
-            }
+            await Task.WhenAll(task, scheduleCheckTask ?? Task.CompletedTask);
         }
         catch (OperationCanceledException)
         {

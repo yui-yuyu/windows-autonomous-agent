@@ -89,9 +89,8 @@ public sealed class FrontDeskService
     private readonly Dictionary<string, TaskCompletionSource<FrontDeskTurnResult>>
         _completions = new();
     private readonly object _stateLock = new();
-    private CancellationTokenSource? _workerCts;
-    private Task? _workerTask;
-    private bool _mailboxStarted;
+    private readonly FrontDeskLifetime _lifetime = new();
+    private volatile bool _mailboxStarted;
 
     public FrontDeskService(
         IFrontDeskRunner runner, GoalCycleEngine engine,
@@ -105,8 +104,24 @@ public sealed class FrontDeskService
 
         // 完了イベントの配達: 達成・確認待ちはサイクル報告から、
         // エラー停止はループ失敗から拾い、受信箱へ入れてから処理する
-        _engine.ReportProduced += report => _ = DeliverCycleReportAsync(report);
-        _engine.LoopFailed += message => _ = DeliverLoopErrorAsync(message);
+        _engine.ReportProduced += OnReport;
+        _engine.LoopFailed += OnLoopFailed;
+    }
+
+    private void OnReport(CycleReport report) => _ = DeliverCycleReportAsync(report);
+    private void OnLoopFailed(string message) => _ = DeliverLoopErrorAsync(message);
+
+    /// <summary>起動時に未処理分の復旧と常駐処理を開始する。</summary>
+    public Task StartAsync(CancellationToken cancellationToken = default) =>
+        ResumePendingAsync(cancellationToken);
+
+    /// <summary>受付を終了し、進行中の状態遷移の保存まで待つ。停止後の再起動はしない。</summary>
+    public Task StopAsync()
+    {
+        var stopped = _lifetime.StopAsync();
+        _engine.ReportProduced -= OnReport;
+        _engine.LoopFailed -= OnLoopFailed;
+        return stopped;
     }
 
     /// <summary>報告が送信箱へ入り画面へ見える形になったときに発行する。</summary>
@@ -156,6 +171,8 @@ public sealed class FrontDeskService
     public async Task ResumePendingAsync(
         CancellationToken cancellationToken = default)
     {
+        using var operation = _lifetime.Enter(cancellationToken);
+        cancellationToken = operation.Token;
         if (!_engine.CanRun)
         {
             return;
@@ -211,6 +228,8 @@ public sealed class FrontDeskService
         ConversationOrigin origin, string userText,
         CancellationToken cancellationToken = default)
     {
+        using var operation = _lifetime.Enter(cancellationToken);
+        cancellationToken = operation.Token;
         var item = await EnqueueConversationAsync(
             origin, userText, externalId: null, cancellationToken);
         if (item.Status == InboxEventStatus.Rejected)
@@ -232,6 +251,8 @@ public sealed class FrontDeskService
         ConversationOrigin origin, string userText, string? externalId = null,
         CancellationToken cancellationToken = default)
     {
+        using var operation = _lifetime.Enter(cancellationToken);
+        cancellationToken = operation.Token;
         cancellationToken.ThrowIfCancellationRequested();
         const string blocked = "保存保留中のため受付を停止しています。原本を保全し、読み取り権限と保存先を確認して再起動してください。";
         if (!_engine.CanRun)
@@ -284,6 +305,8 @@ public sealed class FrontDeskService
     public async Task<int> PollAdaptersAsync(
         CancellationToken cancellationToken = default)
     {
+        using var operation = _lifetime.Enter(cancellationToken);
+        cancellationToken = operation.Token;
         if (!_engine.CanRun)
         {
             return 0;
@@ -333,6 +356,8 @@ public sealed class FrontDeskService
     public async Task ProcessPendingAsync(
         CancellationToken cancellationToken = default)
     {
+        using var operation = _lifetime.Enter(cancellationToken);
+        cancellationToken = operation.Token;
         if (!_engine.CanRun)
         {
             return;
@@ -447,9 +472,11 @@ public sealed class FrontDeskService
         }
 
         var conversation = new ConversationContext(origin.Clone(), channel);
-        await _turnLock.WaitAsync(cancellationToken);
+        var acquired = false;
         try
         {
+            await _turnLock.WaitAsync(cancellationToken);
+            acquired = true;
             var activeBefore = state.ActiveFramework;
             var pendingBefore = activeBefore?.PendingAttentionCycleNumber;
             var instructionsBefore =
@@ -575,7 +602,7 @@ public sealed class FrontDeskService
         }
         finally
         {
-            _turnLock.Release();
+            if (acquired) _turnLock.Release();
         }
     }
 
@@ -712,6 +739,7 @@ public sealed class FrontDeskService
         await PersistAsync();
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             await adapter.PostAsync(
                 message.ParticipantId, message.Text, cancellationToken,
                 message.DedupKey);
@@ -761,6 +789,8 @@ public sealed class FrontDeskService
     public async Task DeliverCycleReportAsync(
         CycleReport report, CancellationToken cancellationToken = default)
     {
+        using var operation = _lifetime.Enter(cancellationToken);
+        cancellationToken = operation.Token;
         if (!_engine.CanRun)
         {
             return;
@@ -833,6 +863,8 @@ public sealed class FrontDeskService
     public async Task DeliverLoopErrorAsync(
         string message, CancellationToken cancellationToken = default)
     {
+        using var operation = _lifetime.Enter(cancellationToken);
+        cancellationToken = operation.Token;
         if (!_engine.CanRun)
         {
             return;
@@ -997,18 +1029,7 @@ public sealed class FrontDeskService
         {
             return;
         }
-        lock (_stateLock)
-        {
-            if (_workerTask is { IsCompleted: false })
-            {
-                SignalWorker();
-                return;
-            }
-            _workerCts?.Dispose();
-            _workerCts = new CancellationTokenSource();
-            var token = _workerCts.Token;
-            _workerTask = Task.Run(() => RunWorkerAsync(token));
-        }
+        _lifetime.Start(RunWorkerAsync);
         SignalWorker();
     }
 
@@ -1018,44 +1039,31 @@ public sealed class FrontDeskService
     /// </summary>
     private async Task RunWorkerAsync(CancellationToken cancellationToken)
     {
-        try
+        while (!cancellationToken.IsCancellationRequested)
         {
-            while (!cancellationToken.IsCancellationRequested)
+            try
             {
-                try
-                {
-                    await ProcessPendingAsync(cancellationToken);
-                }
-                catch (OperationCanceledException)
-                    when (cancellationToken.IsCancellationRequested)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    _engine.LogForDiagnostics(
-                        $"受信箱・送信箱ワーカーでエラーが発生しました: {ex.Message}");
-                }
-                try
-                {
-                    await _workerSignal.WaitAsync(
-                        TimeSpan.FromSeconds(1), cancellationToken);
-                }
-                catch (OperationCanceledException)
-                    when (cancellationToken.IsCancellationRequested)
-                {
-                    break;
-                }
+                await ProcessPendingAsync(cancellationToken);
             }
-        }
-        finally
-        {
-            lock (_stateLock)
+            catch (OperationCanceledException)
+                when (cancellationToken.IsCancellationRequested)
             {
-                if (_workerCts?.Token == cancellationToken)
-                {
-                    _workerTask = null;
-                }
+                break;
+            }
+            catch (Exception ex)
+            {
+                _engine.LogForDiagnostics(
+                    $"受信箱・送信箱ワーカーでエラーが発生しました: {ex.Message}");
+            }
+            try
+            {
+                await _workerSignal.WaitAsync(
+                    TimeSpan.FromSeconds(1), cancellationToken);
+            }
+            catch (OperationCanceledException)
+                when (cancellationToken.IsCancellationRequested)
+            {
+                break;
             }
         }
     }

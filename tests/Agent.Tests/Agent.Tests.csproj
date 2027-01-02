@@ -17,6 +17,7 @@
   <ItemGroup>
     <Using Include="Xunit" />
     <Compile Include="../../src/Agent.App/KnowledgeReload.cs" Link="KnowledgeReload.cs" />
+    <Compile Include="../../src/Agent.App/StateSaveQueue.cs" Link="StateSaveQueue.cs" />
     <Compile Include="../../src/Agent.App/ReportPresentation.cs" Link="ReportPresentation.cs" />
     <Compile Include="../../src/Agent.App/RunnerSelection.cs" Link="RunnerSelection.cs" />
   </ItemGroup>

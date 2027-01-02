@@ -25,7 +25,10 @@ internal sealed class FileAccessScope : IDisposable
         scope.DirectoryPath(path, create: true);
     }
 
-    public string DirectoryPath(string path, bool create = false)
+    public string DirectoryPath(string path, bool create = false) =>
+        DirectoryPath(path, create, renameParent: null);
+
+    private string DirectoryPath(string path, bool create, string? renameParent)
     {
         var root = Path.GetPathRoot(path)!;
         var current = root;
@@ -33,7 +36,12 @@ internal sealed class FileAccessScope : IDisposable
                      StringSplitOptions.RemoveEmptyEntries))
         {
             var next = Path.Combine(current, name);
-            var handle = Open(next, directory: true, create, FileAccess.Read);
+            // 改名時に Windows が移動先の親を FILE_WRITE_DATA で再オープンする。
+            // 移動元の祖先としても保持する場合を含め、この親だけ書き込みを共有する。
+            // 削除は共有せず、保持中のディレクトリの改名・削除を引き続き防ぐ。
+            var handle = OperatingSystem.IsWindows() && next.Equals(renameParent, StringComparison.OrdinalIgnoreCase)
+                ? OpenWindows(next, directory: true, create, FileAccess.Read, share: FileShare.ReadWrite)
+                : Open(next, directory: true, create, FileAccess.Read);
             _directories.Push(handle);
             // Linux では次の名前解決も保持中のディレクトリを基準にする。
             current = OperatingSystem.IsLinux()
@@ -143,7 +151,8 @@ internal sealed class FileAccessScope : IDisposable
 
     public void MoveFile(string source, string destination, FileState? expected)
     {
-        var parent = DirectoryPath(Path.GetDirectoryName(source)!);
+        var renameParent = Path.GetDirectoryName(destination)!;
+        var parent = DirectoryPath(Path.GetDirectoryName(source)!, create: false, renameParent);
         var from = Path.Combine(parent, Path.GetFileName(source));
         var name = Path.GetFileName(destination);
         if (OperatingSystem.IsWindows())
@@ -152,7 +161,7 @@ internal sealed class FileAccessScope : IDisposable
             using var handle = OpenWindows(from, false, false, FileAccess.Read, rename: true);
             using var stream = new FileStream(handle, FileAccess.Read);
             expected?.Verify(stream);
-            DirectoryPath(Path.GetDirectoryName(destination)!, create: true);
+            DirectoryPath(renameParent, create: true, renameParent);
             // FILE_RENAME_INFO: ReplaceIfExists=false, RootDirectory=NULL, 絶対パス。
             var bytes = Encoding.Unicode.GetBytes(destination);
             int lengthOffset = 2 * IntPtr.Size;
@@ -168,7 +177,7 @@ internal sealed class FileAccessScope : IDisposable
         using var input = Open(from, false, false, FileAccess.Read);
         using var sourceStream = new FileStream(input, FileAccess.Read);
         expected?.Verify(sourceStream);
-        var to = Path.Combine(DirectoryPath(Path.GetDirectoryName(destination)!, create: true), name);
+        var to = Path.Combine(DirectoryPath(renameParent, create: true), name);
         const int currentDirectory = -100, noReplace = 1;
         if (renameat2(currentDirectory, from, currentDirectory, to, noReplace) != 0)
             throw Failure(destination, false, Marshal.GetLastPInvokeError());
@@ -189,8 +198,9 @@ internal sealed class FileAccessScope : IDisposable
         }
     }
 
-    // Windows では祖先の書き換え・削除を共有せず、最終要素も再解析せずに開く。
-    private static SafeFileHandle OpenWindows(string path, bool directory, bool create, FileAccess access, bool createNew = false, bool rename = false)
+    // Windows では祖先の削除を共有せず、最終要素も再解析せずに開く。
+    private static SafeFileHandle OpenWindows(string path, bool directory, bool create, FileAccess access, bool createNew = false,
+        bool rename = false, FileShare share = FileShare.Read)
     {
         ValidateWindowsName(path);
         const uint openReparsePoint = 0x00200000, backupSemantics = 0x02000000;
@@ -206,7 +216,7 @@ internal sealed class FileAccessScope : IDisposable
         };
         const uint delete = 0x10000;
         if (rename) rights |= delete;
-        SafeFileHandle Acquire() => CreateFileW(path, rights, FileShare.Read, 0,
+        SafeFileHandle Acquire() => CreateFileW(path, rights, share, 0,
             createNew ? FileMode.CreateNew : create && !directory ? FileMode.OpenOrCreate : FileMode.Open,
             openReparsePoint | backupSemantics, 0);
 

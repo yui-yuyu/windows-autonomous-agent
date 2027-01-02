@@ -39,6 +39,20 @@ public sealed class FileMoveTests : IDisposable
     }
 
     [Fact]
+    public async Task MovesToAnAncestorOfTheSourceDirectory()
+    {
+        var files = new FileTools(_root.FullName);
+        Directory.CreateDirectory(PathInRoot("sub"));
+        var source = PathInRoot("sub/input");
+        File.WriteAllText(source, "original");
+
+        await files.MoveFileAsync("sub/input", "output", TransferApproval.Approve(), TestContext.Current.CancellationToken);
+
+        Assert.False(File.Exists(source));
+        Assert.Equal("original", File.ReadAllText(PathInRoot("output")));
+    }
+
+    [Fact]
     public async Task RejectsOutsidePathsAtEitherEnd()
     {
         var files = new FileTools(PathInRoot("work"));

@@ -62,9 +62,12 @@
         <TextBlock Grid.Row="6" x:Name="TokenUsageText" Margin="0,0,0,4"
                    FontSize="11" Foreground="Gray" Text="累計トークン: -" />
 
-        <TextBlock Grid.Row="7" x:Name="ToolsStatusText" Margin="0,0,0,8"
-                   FontSize="11" Foreground="Gray" Text="ツール: 検証中…" />
-
+        <StackPanel Grid.Row="7">
+            <TextBlock x:Name="SaveWarning" Visibility="Collapsed" Foreground="DarkRed"
+                       Background="LightYellow" FontWeight="Bold" TextWrapping="Wrap" Padding="8" />
+            <TextBlock x:Name="ToolsStatusText" Margin="0,0,0,8"
+                       FontSize="11" Foreground="Gray" Text="ツール: 検証中…" />
+        </StackPanel>
         <TabControl Grid.Row="8">
             <TabItem Header="サイクル報告">
             <Grid Margin="4">

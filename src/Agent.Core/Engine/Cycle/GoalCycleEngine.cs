@@ -123,13 +123,17 @@ public sealed class GoalCycleEngine
     private EngineRunState _runState = EngineRunState.Waiting;
     private string? _loopError;
 
+    private readonly Func<bool>? _canRun;
+    public bool CanRun => _canRun?.Invoke() ?? true;
+
     public GoalCycleEngine(
         IFrameworkRunnerRegistry frameworkRunners, IVerifierRunner verifier,
         ICuratorRunner curator, IRunnerEvents runnerEvents,
         AgentState state, int maxFeasibilityRounds = 2,
         Func<DateTimeOffset>? clock = null, int stagnationCycleLimit = 5,
-        string? frameworksRoot = null)
+        string? frameworksRoot = null, Func<bool>? canRun = null)
     {
+        _canRun = canRun;
         _frameworkRunners = frameworkRunners
             ?? throw new ArgumentNullException(nameof(frameworkRunners));
         _verifier = verifier ?? throw new ArgumentNullException(nameof(verifier));
@@ -404,6 +408,10 @@ public sealed class GoalCycleEngine
     /// </summary>
     public void Resume()
     {
+        if (!CanRun)
+        {
+            return;
+        }
         _state.IsPaused = false;
         _state.LastUpdatedAt = DateTimeOffset.Now;
         StartLoop();
@@ -466,6 +474,10 @@ public sealed class GoalCycleEngine
     /// </summary>
     public void StartLoop()
     {
+        if (!CanRun)
+        {
+            return;
+        }
         lock (_loopLock)
         {
             if (_loopTask is { IsCompleted: false })

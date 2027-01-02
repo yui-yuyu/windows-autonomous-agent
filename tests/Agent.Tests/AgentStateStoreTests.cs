@@ -9,6 +9,84 @@ public sealed class AgentStateStoreTests : IDisposable
 
     public void Dispose() => _temp.Delete(recursive: true);
 
+    [Fact]
+    public async Task SaveBeforeLoadLeavesOriginalUntouched()
+    {
+        var token = TestContext.Current.CancellationToken;
+        await File.WriteAllTextAsync(StatePath, "original", token);
+        var store = new AgentStateStore(StatePath);
+
+        Assert.Equal(StateSaveResult.Blocked, await store.SaveAsync(new(), token));
+        Assert.Equal("original", await File.ReadAllTextAsync(StatePath, token));
+        Assert.False(File.Exists(StatePath + ".tmp"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => store.SaveAsync(new(), new CancellationToken(canceled: true)));
+    }
+
+    [Fact]
+    public async Task ReadFailureStopsIntakePendingWorkAndLoop()
+    {
+        var token = TestContext.Current.CancellationToken;
+        Directory.CreateDirectory(StatePath);
+        var store = new AgentStateStore(StatePath);
+        var loaded = await store.LoadAsync(token);
+        Assert.Equal(StateLoadStatus.ReadFailed, loaded.Status);
+        using var agent = new TestAgent(loaded.State, canRun: () => store.CanSave);
+        var desk = agent.CreateDesk();
+        var pending = new InboxEvent { Status = InboxEventStatus.Processing };
+        loaded.State.InboxEvents.Add(pending);
+
+        await desk.ResumePendingAsync(token);
+        var rejected = await desk.EnqueueConversationAsync(
+            ConversationOrigin.Screen(), "依頼", cancellationToken: token);
+        Assert.Equal(InboxEventStatus.Rejected, rejected.Status);
+        Assert.Contains("再起動", rejected.LastError);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => desk.SendAsync("依頼", token));
+        Assert.Same(pending, Assert.Single(loaded.State.InboxEvents));
+        Assert.Equal(InboxEventStatus.Processing, pending.Status);
+        Assert.Empty(loaded.State.ChatHistory);
+        try
+        {
+            agent.Engine.StartLoop();
+            Assert.False(agent.Engine.IsLoopRunning);
+        }
+        finally
+        {
+            await agent.Engine.StopLoopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task SaveIoFailureIsDistinctFromBlocked()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var store = new AgentStateStore(StatePath);
+        var loaded = await store.LoadAsync(token);
+        await File.WriteAllTextAsync(StatePath + ".tmp", "occupied", token);
+        using (var locked = File.Open(StatePath + ".tmp", FileMode.Open, FileAccess.Write, FileShare.None))
+        {
+            await Assert.ThrowsAnyAsync<IOException>(() => store.SaveAsync(loaded.State, token));
+        }
+        Assert.Equal(StateSaveResult.Saved, await store.SaveAsync(loaded.State, token));
+    }
+
+    [Fact]
+    public async Task BlockedPersistRejectsEnqueueWithoutLeavingPendingWork()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var store = new AgentStateStore(StatePath);
+        using var agent = new TestAgent();
+        var actions = new FrontDeskActionBridge(agent.Engine, agent.Runners.FrameworkRunners);
+        var desk = new FrontDeskService(agent.Runners.CreateFrontDesk(actions), agent.Engine,
+            actions, () => store.SaveAsync(agent.Engine.State, token));
+
+        var item = await desk.EnqueueConversationAsync(
+            ConversationOrigin.Screen(), "依頼", cancellationToken: token);
+        Assert.Equal(InboxEventStatus.Rejected, item.Status);
+        Assert.Empty(agent.Engine.State.InboxEvents);
+        Assert.False(File.Exists(StatePath));
+    }
+
     [Theory]
     [InlineData("{", StateLoadStatus.Invalid)]
     [InlineData("{\"totalTokens\":42}", StateLoadStatus.Invalid)]
@@ -26,7 +104,7 @@ public sealed class AgentStateStoreTests : IDisposable
         Assert.Equal(content, await File.ReadAllTextAsync(result.BackupPath, token));
         Assert.Equal(0, result.State.TotalTokens);
         result.State.TotalTokens = 17;
-        await store.SaveAsync(result.State, token);
+        Assert.Equal(StateSaveResult.Saved, await store.SaveAsync(result.State, token));
         var restored = await new AgentStateStore(StatePath).LoadAsync(token);
         Assert.Equal(StateLoadStatus.Restored, restored.Status);
         Assert.Equal(17, restored.State.TotalTokens);
@@ -42,11 +120,11 @@ public sealed class AgentStateStoreTests : IDisposable
         var result = await store.LoadAsync(token);
         Assert.Equal(StateLoadStatus.ReadFailed, result.Status);
 
-        await store.SaveAsync(result.State, token);
+        Assert.Equal(StateSaveResult.Blocked, await store.SaveAsync(result.State, token));
         Assert.True(Directory.Exists(StatePath));
         Directory.Delete(StatePath);
         await File.WriteAllTextAsync(StatePath, "original", token);
-        await store.SaveAsync(result.State, token);
+        Assert.Equal(StateSaveResult.Blocked, await store.SaveAsync(result.State, token));
         Assert.Equal("original", await File.ReadAllTextAsync(StatePath, token));
     }
 
@@ -62,7 +140,7 @@ public sealed class AgentStateStoreTests : IDisposable
         Assert.Equal(StateLoadStatus.Invalid, result.Status);
         Assert.Null(result.BackupPath);
         Assert.NotNull(result.Error);
-        await store.SaveAsync(result.State, token);
+        Assert.Equal(StateSaveResult.Blocked, await store.SaveAsync(result.State, token));
         Assert.Equal("{", await File.ReadAllTextAsync(path, token));
     }
 }

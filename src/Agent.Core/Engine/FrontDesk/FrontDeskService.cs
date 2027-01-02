@@ -1,6 +1,7 @@
 using Agent.Core.Engine.Cycle;
 using Agent.Core.Engine.Runners.FrontDesk;
 using Agent.Core.Models;
+using Agent.Core.State;
 
 namespace Agent.Core.Engine.FrontDesk;
 
@@ -76,7 +77,7 @@ public sealed class FrontDeskService
     private readonly IFrontDeskRunner _runner;
     private readonly GoalCycleEngine _engine;
     private readonly FrontDeskActionBridge? _bridge;
-    private readonly Func<Task>? _persistAsync;
+    private readonly Func<Task<StateSaveResult>>? _persistAsync;
 
     // 受信箱・送信箱を捌く単一ワーカーの排他。窓口ターンの排他も兼ねるが、
     // 既存の窓口ターン排他（_turnLock）と整合させるため両方を通す
@@ -95,7 +96,7 @@ public sealed class FrontDeskService
     public FrontDeskService(
         IFrontDeskRunner runner, GoalCycleEngine engine,
         FrontDeskActionBridge? bridge = null,
-        Func<Task>? persistAsync = null)
+        Func<Task<StateSaveResult>>? persistAsync = null)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
@@ -155,6 +156,10 @@ public sealed class FrontDeskService
     public async Task ResumePendingAsync(
         CancellationToken cancellationToken = default)
     {
+        if (!_engine.CanRun)
+        {
+            return;
+        }
         var state = _engine.State;
         foreach (var item in state.InboxEvents.Where(e =>
                      e.Kind != InboxEventKind.ScheduleFired
@@ -178,8 +183,11 @@ public sealed class FrontDeskService
             message.NextAttemptAt = null;
         }
         MailboxState.Prune(state);
+        if (await PersistAsync() == StateSaveResult.Blocked)
+        {
+            return;
+        }
         _mailboxStarted = true;
-        await PersistAsync();
         StartWorker();
         await ProcessPendingAsync(cancellationToken);
     }
@@ -205,6 +213,10 @@ public sealed class FrontDeskService
     {
         var item = await EnqueueConversationAsync(
             origin, userText, externalId: null, cancellationToken);
+        if (item.Status == InboxEventStatus.Rejected)
+        {
+            throw new InvalidOperationException(item.LastError);
+        }
         var completion = RegisterCompletion(item);
         StartWorker();
         await ProcessPendingAsync(cancellationToken);
@@ -220,6 +232,19 @@ public sealed class FrontDeskService
         ConversationOrigin origin, string userText, string? externalId = null,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        const string blocked = "保存保留中のため受付を停止しています。原本を保全し、読み取り権限と保存先を確認して再起動してください。";
+        if (!_engine.CanRun)
+        {
+            return new InboxEvent
+            {
+                Kind = InboxEventKind.ConversationMessage,
+                ChannelId = origin.ChannelId,
+                ParticipantId = origin.ParticipantId,
+                Status = InboxEventStatus.Rejected,
+                LastError = blocked,
+            };
+        }
         var text = userText.Trim();
         if (text.Length == 0)
         {
@@ -239,7 +264,13 @@ public sealed class FrontDeskService
         });
         if (added)
         {
-            await PersistAsync();
+            if (await PersistAsync() == StateSaveResult.Blocked)
+            {
+                _engine.State.InboxEvents.Remove(item);
+                item.Status = InboxEventStatus.Rejected;
+                item.LastError = blocked;
+                return item;
+            }
             SignalWorker();
         }
         return item;
@@ -253,6 +284,10 @@ public sealed class FrontDeskService
     public async Task<int> PollAdaptersAsync(
         CancellationToken cancellationToken = default)
     {
+        if (!_engine.CanRun)
+        {
+            return 0;
+        }
         var enqueued = new List<InboxEvent>();
         foreach (var adapter in Adapters)
         {
@@ -298,6 +333,10 @@ public sealed class FrontDeskService
     public async Task ProcessPendingAsync(
         CancellationToken cancellationToken = default)
     {
+        if (!_engine.CanRun)
+        {
+            return;
+        }
         await _mailboxLock.WaitAsync(cancellationToken);
         try
         {
@@ -722,6 +761,10 @@ public sealed class FrontDeskService
     public async Task DeliverCycleReportAsync(
         CycleReport report, CancellationToken cancellationToken = default)
     {
+        if (!_engine.CanRun)
+        {
+            return;
+        }
         var kind = report.LongTermGoalAchieved
             ? ReportDeliveryKind.Completed
             : report.NeedsSupervisorAttention
@@ -790,6 +833,10 @@ public sealed class FrontDeskService
     public async Task DeliverLoopErrorAsync(
         string message, CancellationToken cancellationToken = default)
     {
+        if (!_engine.CanRun)
+        {
+            return;
+        }
         var framework = _engine.State.ActiveFramework;
         var origin = framework?.Origin?.Clone() ?? ConversationOrigin.Screen();
         var fallback =
@@ -922,21 +969,22 @@ public sealed class FrontDeskService
     }
 
     /// <summary>状態遷移を永続化する。保存失敗で処理自体は止めない。</summary>
-    private async Task PersistAsync()
+    private async Task<StateSaveResult> PersistAsync()
     {
         _engine.State.LastUpdatedAt = DateTimeOffset.Now;
         if (_persistAsync is null)
         {
-            return;
+            return StateSaveResult.Saved;
         }
         try
         {
-            await _persistAsync();
+            return await _persistAsync();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _engine.LogForDiagnostics(
                 $"受信箱・送信箱の状態保存に失敗しました: {ex.Message}");
+            return StateSaveResult.Failed;
         }
     }
 

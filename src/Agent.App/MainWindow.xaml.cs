@@ -58,6 +58,7 @@ public partial class MainWindow : System.Windows.Window
     public MainWindow()
     {
         InitializeComponent();
+        SetRequestControlsEnabled(false);
 
         _store = new AgentStateStore(_settings.StateFilePath);
         // ツール台帳（tools.json）を読み込む。検証は OnLoaded で非同期に行い、
@@ -103,7 +104,7 @@ public partial class MainWindow : System.Windows.Window
             curator: runners.Curator, runnerEvents: observer,
             _state, _settings.ResolvedMaxFeasibilityRounds,
             stagnationCycleLimit: _settings.ResolvedStagnationCycleLimit,
-            frameworksRoot: _settings.ResolvedFrameworksRoot);
+            frameworksRoot: _settings.ResolvedFrameworksRoot, canRun: () => _store.CanSave);
         // 窓口の枠組みツール（Phase C）: 状態への作用はブリッジ経由でエンジン／
         // 状態ストアを通す。窓口ランナーの生成時に作用先を渡し、窓口セッションの
         // 関数ツール（MAF）／ダミーのツール相当経路から使えるようにする
@@ -198,7 +199,17 @@ public partial class MainWindow : System.Windows.Window
         };
         var menu = new System.Windows.Forms.ContextMenuStrip();
         menu.Items.Add("開く", null, (_, _) => ShowFromTray());
-        menu.Items.Add("終了", null, (_, _) => ExitApp());
+        menu.Items.Add("終了", null, (_, _) =>
+        {
+            if (_store.CanSave)
+            {
+                ExitApp();
+            }
+            else
+            {
+                Close(); // 保存保留時はトレイからも終了確認を通す
+            }
+        });
         StateChanged += Window_StateChanged;
         _trayIcon.ContextMenuStrip = menu;
         _trayIcon.DoubleClick += (_, _) => ShowFromTray();
@@ -235,6 +246,14 @@ public partial class MainWindow : System.Windows.Window
         };
         StatusText.ToolTip = _stateLoadNotice;
         RefreshFromState();
+        if (!_engine.CanRun)
+        {
+            SaveWarning.Text = SaveBlockedWarning;
+            SaveWarning.Visibility = System.Windows.Visibility.Visible;
+            RunStateText.Text = "稼働状態: 保存保留中";
+            return;
+        }
+        SetRequestControlsEnabled(true);
         // 永続受信箱・送信箱の未処理・未配達を再開する（Issue #41）。
         // 画面表示を止めないため待たずに回し、返答・報告は
         // アダプタ投稿と ReportDelivered 経由で画面へ反映される
@@ -243,6 +262,13 @@ public partial class MainWindow : System.Windows.Window
         // 無ければ待機するだけ。一時停止中だった場合は停止したままになる
         _engine.StartLoop();
         UpdateRunStateText();
+    }
+
+    private void SetRequestControlsEnabled(bool enabled)
+    {
+        ChatInputBox.IsEnabled = ChatSendButton.IsEnabled = enabled;
+        GoalTitleBox.IsEnabled = AddGoalButton.IsEnabled = enabled;
+        KnowledgeCurateButton.IsEnabled = enabled;
     }
 
     private static void CopyStateInto(AgentState target, AgentState source)
@@ -1568,7 +1594,7 @@ public partial class MainWindow : System.Windows.Window
     private async Task SendChatAsync()
     {
         var text = ChatInputBox.Text.Trim();
-        if (text.Length == 0 || _chatSending)
+        if (!_engine.CanRun || text.Length == 0 || _chatSending)
         {
             return;
         }
@@ -2139,15 +2165,16 @@ public partial class MainWindow : System.Windows.Window
     }
 
     /// <summary>状態を保存する。失敗してもアプリは落とさず、ステータスに表示する。</summary>
-    private async Task SaveStateAsync()
+    private async Task<StateSaveResult> SaveStateAsync()
     {
         try
         {
-            await _store.SaveAsync(_state);
+            return await _store.SaveAsync(_state);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Dispatcher.Invoke(() => StatusText.Text = $"状態: 状態の保存に失敗しました - {ex.Message}");
+            return StateSaveResult.Failed;
         }
     }
 
@@ -2241,6 +2268,10 @@ public partial class MainWindow : System.Windows.Window
             System.Windows.Forms.ToolTipIcon.Info);
     }
 
+    private const string SaveBlockedWarning =
+        "保存保留中のため、依頼受付と自律実行を停止しています。再起動すると新規変更は失われます。" +
+        "状態ファイルの原本を保全し、読み取り権限と保存先を確認してから再起動して復元を再試行してください。";
+
     /// <summary>
     /// 閉じるボタンは確認ダイアログを経て完全終了する。キャンセルしたら
     /// 何もしない。作業中でも終了でき、状態は保存されて再起動後に再開できる。
@@ -2257,7 +2288,9 @@ public partial class MainWindow : System.Windows.Window
             _engine.RunState, _liveCycleActive, _chatSending);
         var result = System.Windows.MessageBox.Show(
             this,
-            ExitConfirmation.BuildMessage(workInProgress, ActiveFw?.Goal.Title),
+            _store.CanSave
+                ? ExitConfirmation.BuildMessage(workInProgress, ActiveFw?.Goal.Title)
+                : SaveBlockedWarning + "\n\n終了しますか？",
             "終了の確認",
             System.Windows.MessageBoxButton.YesNo,
             System.Windows.MessageBoxImage.Question,

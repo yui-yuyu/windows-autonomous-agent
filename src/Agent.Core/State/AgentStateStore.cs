@@ -4,6 +4,8 @@ using Agent.Core.Models;
 
 namespace Agent.Core.State;
 
+public enum StateSaveResult { Saved, Blocked, Failed }
+
 public enum StateLoadStatus { Missing, Restored, Blank, Invalid, ReadFailed }
 
 public sealed record StateLoadResult(
@@ -32,7 +34,8 @@ public sealed class AgentStateStore
     }
 
     // 起動中に終了処理が走っても、復元結果が確定するまで原本を上書きしない。
-    private bool _canSave;
+    private volatile bool _canSave;
+    public bool CanSave => _canSave;
 
     public async Task<StateLoadResult> LoadAsync(CancellationToken cancellationToken = default)
     {
@@ -100,7 +103,7 @@ public sealed class AgentStateStore
         }
     }
 
-    public async Task SaveAsync(AgentState state, CancellationToken cancellationToken = default)
+    public async Task<StateSaveResult> SaveAsync(AgentState state, CancellationToken cancellationToken = default)
     {
         // 受信箱・送信箱の遷移保存と画面・サイクル保存が重なっても
         // 同じファイルを同時に書かない（Issue #41）
@@ -111,7 +114,7 @@ public sealed class AgentStateStore
             // 保存保留中は例外を投げず、メモリ上の状態にも触れない。
             if (!_canSave)
             {
-                return;
+                return StateSaveResult.Blocked;
             }
             var dir = Path.GetDirectoryName(_filePath);
             if (!string.IsNullOrEmpty(dir))
@@ -130,6 +133,7 @@ public sealed class AgentStateStore
                 await stream.FlushAsync(cancellationToken);
             }
             File.Move(tempPath, _filePath, overwrite: true);
+            return StateSaveResult.Saved;
         }
         finally
         {

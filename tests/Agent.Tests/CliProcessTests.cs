@@ -82,23 +82,57 @@ public sealed class CliProcessTests : IDisposable
         Assert.True(process.HasExited);
     }
 
-    [Fact]
-    public async Task DeadlineIncludesPipesInheritedAfterParentExit()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeadlineIncludesPipesInheritedAfterParentExit(bool cancel)
     {
+        // 親をテスト側で観測してから子を起動させる。子はパイプを保持したまま
+        // 実行結果の返却を待ち、生き残っていれば完了印を書く。
         var args = Script(
-            "$p = Start-Process ping.exe '-n 15 127.0.0.1' -NoNewWindow -PassThru; Set-Content started $p.Id -Encoding Ascii",
-            "sleep 15 & echo $! > started");
-        var run = Runner(3).RunAsync("test", args, Token);
-        using var holder = await StartedAsync();
-        try
+            "Set-Content started $PID -Encoding Ascii; " +
+            "while (!(Test-Path launch)) { Start-Sleep -Milliseconds 20 }; " +
+            "$p = Start-Process cmd.exe '/d /c child.cmd' -NoNewWindow -PassThru; " +
+            "Set-Content child $p.Id -Encoding Ascii",
+            "echo $$ > started; while [ ! -f launch ]; do sleep .02; done; " +
+            "(for i in 1 2 3 4 5 6 7 8; do [ -f returned ] && break; sleep 1; done; " +
+            "echo continued > done) & echo $! > child");
+        string FileInRoot(string name) => Path.Combine(_root.FullName, name);
+        File.WriteAllLines(FileInRoot("child.cmd"),
+        [
+            "@echo off",
+            "for /L %%i in (1,1,8) do (",
+            "  if exist returned goto done",
+            "  ping -n 2 127.0.0.1 >nul",
+            ")",
+            ":done",
+            "echo continued > done"
+        ]);
+        using var source = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        var run = Runner(cancel ? 60 : 4).RunAsync("test", args, source.Token);
+        using var parent = await StartedAsync();
+        File.WriteAllText(FileInRoot("launch"), "");
+        await parent.WaitForExitAsync(Token).WaitAsync(TimeSpan.FromSeconds(5), Token);
+        using var child = Process.GetProcessById(int.Parse(File.ReadAllText(FileInRoot("child"))));
+        Assert.False(run.IsCompleted);
+        Assert.False(child.HasExited);
+        if (cancel)
+        {
+            source.Cancel();
+            var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => run.WaitAsync(TimeSpan.FromSeconds(6), Token));
+            Assert.Equal(source.Token, error.CancellationToken);
+        }
+        else
         {
             var result = await run.WaitAsync(TimeSpan.FromSeconds(6), Token);
             Assert.True(result.TimedOut);
         }
-        finally
-        {
-            if (!holder.HasExited) holder.Kill();
-        }
+        var exited = child.HasExited;
+        File.WriteAllText(FileInRoot("returned"), "");
+        await Task.Delay(1500, Token);
+        Assert.False(File.Exists(FileInRoot("done")));
+        Assert.True(exited);
     }
 
     [Fact]

@@ -1,3 +1,4 @@
+using System.IO.Pipes;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -5,27 +6,23 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Agent.Core.Tools;
 
-internal static class ProcessExecutor
+internal static partial class ProcessExecutor
 {
     internal static async Task<CliToolResult> RunAsync(
         string toolId, string path, IReadOnlyList<string> arguments, string? workingDirectory,
         TimeSpan timeout, CancellationToken cancellationToken)
     {
-        var startInfo = CreateStartInfo(path, workingDirectory);
-        foreach (var arg in arguments)
-        {
-            startInfo.ArgumentList.Add(arg);
-        }
-
-        using var process = new Process { StartInfo = startInfo };
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
         var stopwatch = Stopwatch.StartNew();
         cancellationToken.ThrowIfCancellationRequested();
-        process.Start();
+        using var group = OperatingSystem.IsWindows()
+            ? StartWindows(path, arguments, workingDirectory)
+            : StartUnix(path, arguments, workingDirectory);
+        var process = group.Process;
 
-        using var stdout = process.StandardOutput;
-        using var stderr = process.StandardError;
+        var stdout = group.Output;
+        var stderr = group.Error;
         var output = ReadOutputAsync(stdout, deadline.Token);
         var error = ReadOutputAsync(stderr, deadline.Token);
         var exit = process.WaitForExitAsync();
@@ -38,8 +35,7 @@ internal static class ProcessExecutor
         }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
-            try { process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) when (process.HasExited) { }
+            await group.StopAsync().ConfigureAwait(false);
 
             // 取消済みのトークンで後始末を中断しない。
             try { await completion.ConfigureAwait(false); }
@@ -56,12 +52,12 @@ internal static class ProcessExecutor
 
     private static async Task<string> ReadOutputAsync(StreamReader reader, CancellationToken token)
     {
-        if (!OperatingSystem.IsWindows() || reader.BaseStream is not FileStream { IsAsync: false } pipe)
+        if (!OperatingSystem.IsWindows() || reader.BaseStream is not AnonymousPipeServerStream pipe)
             return await reader.ReadToEndAsync(token).ConfigureAwait(false);
 
         // Windows の同期パイプは開始済みの Read をトークンで中断できない。
         // 書き手が残っても EOF を待ち続けないよう、到着済みの分だけ読む。
-        var handle = pipe.SafeFileHandle;
+        var handle = pipe.SafePipeHandle;
         using var bytes = new MemoryStream();
         var buffer = new byte[8192];
         while (true)
@@ -88,20 +84,47 @@ internal static class ProcessExecutor
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool PeekNamedPipe(SafeFileHandle pipe, IntPtr buffer, int size,
+    private static extern bool PeekNamedPipe(SafePipeHandle pipe, IntPtr buffer, int size,
         IntPtr read, out uint available, IntPtr remaining);
 
-    /// <summary>
-    /// 子プロセスの起動情報を作る。標準出力／標準エラーは UTF-8 で読むことを明示する。
-    /// 未指定だと Windows ではコンソールのコードページ（日本語環境では CP932）で
-    /// 解釈され、UTF-8 を出すツール（xleak 等の Rust 製ツール）の日本語が文字化けする。
-    /// 引数は ArgumentList 経由で Unicode のまま渡るため、日本語ファイル名は化けない。
-    /// </summary>
-    private static ProcessStartInfo CreateStartInfo(string fileName, string? workingDirectory)
+    private sealed class OwnedProcess(Process process, StreamReader output, StreamReader error,
+        SafeFileHandle? job = null) : IDisposable
     {
-        var startInfo = new ProcessStartInfo
+        public Process Process => process;
+        public StreamReader Output => output;
+        public StreamReader Error => error;
+
+        public async Task StopAsync()
         {
-            FileName = fileName,
+            if (job != null)
+            {
+                await StopJobAsync(job).ConfigureAwait(false);
+                return;
+            }
+
+            // setsid の実行前に取消された場合も、先にリーダーを止めてから群を停止する。
+            try { process.Kill(entireProcessTree: !OperatingSystem.IsLinux()); }
+            catch (InvalidOperationException) when (process.HasExited) { }
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            if (OperatingSystem.IsLinux())
+                await StopLinuxGroupAsync(process.Id).ConfigureAwait(false);
+        }
+
+        public void Dispose()
+        {
+            output.Dispose();
+            error.Dispose();
+            process.Dispose();
+            job?.Dispose();
+        }
+    }
+
+    private static OwnedProcess StartUnix(string path, IReadOnlyList<string> arguments, string? directory)
+    {
+        var info = new ProcessStartInfo
+        {
+            FileName = path,
+            WorkingDirectory = directory ?? string.Empty,
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
@@ -109,11 +132,57 @@ internal static class ProcessExecutor
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
         };
-        if (workingDirectory is not null)
+        if (OperatingSystem.IsLinux())
         {
-            // 相対パスはこのフォルダ基準で解決される（アプリの CWD は継承しない）
-            startInfo.WorkingDirectory = workingDirectory;
+            // シェルを介さず、対象が最初の子を生成する前に独立したセッションを作る。
+            info.FileName = "/usr/bin/setsid";
+            info.ArgumentList.Add("--");
+            info.ArgumentList.Add(path);
         }
-        return startInfo;
+        foreach (var argument in arguments)
+            info.ArgumentList.Add(argument);
+        var process = Process.Start(info)!;
+        return new OwnedProcess(process, process.StandardOutput, process.StandardError);
+    }
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int kill(int pid, int signal);
+
+    private static async Task StopLinuxGroupAsync(int id)
+    {
+        const int sigkill = 9, esrch = 3;
+        for (var attempt = 1; ; attempt++)
+        {
+            if (kill(-id, sigkill) != 0)
+            {
+                if (Marshal.GetLastPInvokeError() == esrch) return;
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError());
+            }
+            // PID 1 が孤児を回収しないコンテナでは、終了済みでも群が消えない。
+            if (attempt % 10 == 0 && OnlyZombiesRemain(id)) return;
+            await Task.Delay(10).ConfigureAwait(false);
+        }
+    }
+
+    private static bool OnlyZombiesRemain(int groupId)
+    {
+        var found = false;
+        foreach (var directory in Directory.EnumerateDirectories("/proc"))
+        {
+            if (!int.TryParse(Path.GetFileName(directory), out _)) continue;
+            try
+            {
+                // /proc/<pid>/stat の comm は空白や括弧を含み得る。直後は state, ppid, pgrp。
+                var stat = File.ReadAllText(Path.Combine(directory, "stat"));
+                var fields = stat[(stat.LastIndexOf(')') + 2)..].Split(' ', 4);
+                if (fields.Length < 3 || !int.TryParse(fields[2], out var group) || group != groupId)
+                    continue;
+                if (fields[0] != "Z") return false;
+                found = true;
+            }
+            catch (IOException) { } // 列挙中に終了した
+            catch (UnauthorizedAccessException) { }
+        }
+        return found;
     }
 }

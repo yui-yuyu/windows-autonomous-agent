@@ -154,11 +154,7 @@ internal sealed class AppRuntime
         target.Frameworks.Clear();
         target.Frameworks.AddRange(source.Frameworks);
         target.ActiveFrameworkId = source.ActiveFrameworkId;
-        target.TotalInputTokens = source.TotalInputTokens;
-        target.TotalOutputTokens = source.TotalOutputTokens;
-        target.TotalTokens = source.TotalTokens;
-        target.TotalCachedReadTokens = source.TotalCachedReadTokens;
-        target.TotalCacheWriteTokens = source.TotalCacheWriteTokens;
+        target.RestoreUsage(source.GetUsageSnapshot());
         target.ChatHistory.Clear();
         target.ChatHistory.AddRange(source.ChatHistory);
         target.ConversationChannels.Clear();

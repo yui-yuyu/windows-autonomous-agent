@@ -208,7 +208,7 @@
                     <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,8">
                         <Button x:Name="KnowledgeRefreshButton" Content="再読み込み" Width="90" Margin="0,0,8,0"
                                 Click="KnowledgeRefreshButton_Click"
-                                ToolTip="ナレッジフォルダの現在の中身を読み直す（人間が直接編集した分も反映されます）" />
+                                ToolTip="分類ファイルを読み直し、直接編集した内容を目次（index.md）にも反映します" />
                         <Button x:Name="KnowledgeOpenFolderButton" Content="フォルダを開く" Width="110" Margin="0,0,8,0"
                                 Click="KnowledgeOpenFolderButton_Click"
                                 ToolTip="分類ごとのMarkdownファイル・目次・更新履歴のあるフォルダを開く。分類ファイルは直接編集できます" />

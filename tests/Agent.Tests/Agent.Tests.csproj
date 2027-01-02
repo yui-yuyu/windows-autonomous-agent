@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Compile Include="../../src/Agent.App/KnowledgeReload.cs" Link="KnowledgeReload.cs" />
   </ItemGroup>
 
   <ItemGroup>

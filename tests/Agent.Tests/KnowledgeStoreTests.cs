@@ -1,3 +1,4 @@
+using Agent.App;
 using Agent.Core.Knowledge;
 
 namespace Agent.Tests;
@@ -15,6 +16,18 @@ public sealed class KnowledgeStoreTests : IDisposable
         "create" => store.CreateCategory("sample", "例", "概要", [KnowledgeRole.Worker], "追加", KnowledgeRole.Curator),
         _ => throw new ArgumentException(operation)
     };
+
+    private static string Reload(KnowledgeStore store)
+    {
+        bool refreshed = false;
+        var status = KnowledgeReload.Execute(store, () =>
+        {
+            refreshed = store.ListCategories().Count > 0;
+            return refreshed;
+        });
+        Assert.True(refreshed);
+        return status;
+    }
 
     [Theory]
     [InlineData("append", null)]
@@ -71,12 +84,18 @@ public sealed class KnowledgeStoreTests : IDisposable
         if (failure == "index.md")
         {
             Assert.Contains("確定済み", result);
+            Assert.Contains("再読み込み", result);
+            var bodyBytes = File.ReadAllBytes(path);
+            var historyBytes = File.ReadAllBytes(store.HistoryFilePath);
+            Assert.Contains("目次の再生成に失敗しました: テスト", Reload(store));
             Assert.Equal(index, File.ReadAllBytes(store.IndexFilePath));
             store = new KnowledgeStore(root);
             Change(store, operation);
             Assert.Equal(expected, store.ReadCategoryBody("sample"));
             Assert.Equal(committed, File.ReadAllText(store.HistoryFilePath));
-            store.RefreshIndex();
+            Assert.Contains("目次を再生成しました", Reload(store));
+            Assert.Equal(bodyBytes, File.ReadAllBytes(path));
+            Assert.Equal(historyBytes, File.ReadAllBytes(store.HistoryFilePath));
         }
         Assert.Contains("| 例 | sample |", File.ReadAllText(store.IndexFilePath));
         Assert.DoesNotContain(_temp.GetFiles(), file => file.Extension != ".md");
@@ -116,7 +135,10 @@ public sealed class KnowledgeStoreTests : IDisposable
         Assert.Contains("新要約", store.BuildDistribution(KnowledgeRole.Front, indexOnly: true).Section);
         Assert.Equal(time, File.GetLastWriteTimeUtc(store.IndexFilePath));
         Assert.DoesNotContain("新要約", File.ReadAllText(store.IndexFilePath));
-        store.RefreshIndex();
+        var path = Path.Combine(_temp.FullName, "environment.md");
+        var edited = File.ReadAllBytes(path);
+        Assert.Contains("目次を再生成しました", Reload(store));
+        Assert.Equal(edited, File.ReadAllBytes(path));
         Assert.Contains("新要約", File.ReadAllText(store.IndexFilePath));
         Assert.Equal(time, File.GetLastWriteTimeUtc(store.HistoryFilePath));
         Assert.Equal(history, File.ReadAllBytes(store.HistoryFilePath));

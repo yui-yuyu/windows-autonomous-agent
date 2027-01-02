@@ -666,7 +666,7 @@ KnowledgeRole.Planner, KnowledgeRole.Worker, KnowledgeRole.Front,
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return success + "本文・履歴は確定済みです。目次の更新に失敗しました。RefreshIndex で再生成してください。";
+            return success + "本文・履歴は確定済みです。目次の更新に失敗しました。「共有ナレッジ」タブの「再読み込み」で目次を再生成してください。";
         }
     }
 

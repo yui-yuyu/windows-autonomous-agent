@@ -2044,7 +2044,7 @@ public partial class MainWindow : System.Windows.Window
     /// ナレッジタブの分類一覧を現在のフォルダの中身へ揃える（目次相当）。
     /// 人間が分類ファイルを直接編集した分も、再読み込みでここに反映される。
     /// </summary>
-    private void RefreshKnowledgeList()
+    private bool RefreshKnowledgeList()
     {
         try
         {
@@ -2063,10 +2063,12 @@ public partial class MainWindow : System.Windows.Window
             {
                 KnowledgeList.SelectedIndex = 0;
             }
+            return true;
         }
         catch (Exception ex)
         {
             KnowledgeDetailText.Text = $"共有ナレッジの読み込みに失敗しました: {ex.Message}";
+            return false;
         }
     }
 
@@ -2089,8 +2091,7 @@ public partial class MainWindow : System.Windows.Window
 
     private void KnowledgeRefreshButton_Click(object sender, System.Windows.RoutedEventArgs e)
     {
-        RefreshKnowledgeList();
-        StatusText.Text = "状態: 共有ナレッジを再読み込みしました";
+        StatusText.Text = "状態: " + KnowledgeReload.Execute(_knowledge, RefreshKnowledgeList);
     }
 
     /// <summary>ナレッジフォルダをエクスプローラーで開く（分類ファイルの直接編集用）。</summary>

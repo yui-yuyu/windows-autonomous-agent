@@ -171,7 +171,7 @@ public sealed class GoalFramework
     /// <summary>
     /// この枠組みを作った会話の出所（入口・相手。Issue #33）。
     /// 完了・確認待ち・エラー時の報告は、この入口へ返す。
-    /// 画面の「ゴール追加」では null で、画面チャット宛てとして扱う。
+    /// 出所が null の場合は画面チャット宛てとして扱う。
     /// </summary>
     [JsonRequired]
     public ConversationOrigin? Origin { get; set; }

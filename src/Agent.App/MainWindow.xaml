@@ -11,8 +11,6 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -33,20 +31,7 @@
                     ToolTip="選択した枠組みを整理してアーカイブする。記録は残ります" />
         </Grid>
 
-        <TextBlock Grid.Row="2" Text="新しい長期ゴールの追加（目的の深掘りは窓口チャットで）" FontWeight="Bold" Margin="0,0,0,4" />
-        <Grid Grid.Row="3" Margin="0,0,0,8">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-            <TextBox Grid.Column="0" x:Name="GoalTitleBox" Margin="0,0,8,0"
-                     Text="社内文書フォルダを整理し、要約レポートを定期的に作る"
-                     ToolTip="新しい長期ゴールのタイトル。アクティブな枠組みが無ければ追加と同時に作業が始まり、あれば下書きとして積まれます" />
-            <Button Grid.Column="1" x:Name="AddGoalButton" Content="ゴール追加" Width="90"
-                    Click="AddGoalButton_Click" />
-        </Grid>
-
-        <StackPanel Grid.Row="4" Orientation="Horizontal" Margin="0,0,0,8">
+        <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,0,0,8">
             <TextBlock x:Name="RunStateText" VerticalAlignment="Center" FontWeight="Bold"
                        Margin="0,0,16,0" Text="稼働状態: 待機中"
                        ToolTip="ループは起動時から常駐し、未完了ゴールがあれば自動で回ります。一時停止・再開は窓口チャットで指示してください" />
@@ -56,19 +41,19 @@
                     ToolTip="設定画面を開く（現在の設定・対象フォルダ・窓口の人格。変更の反映は再起動後）" />
         </StackPanel>
 
-        <TextBlock Grid.Row="5" x:Name="LiveStatusText" Margin="0,0,0,4"
+        <TextBlock Grid.Row="3" x:Name="LiveStatusText" Margin="0,0,0,4"
                    FontSize="12" FontWeight="SemiBold" Text="実行状況: -" />
 
-        <TextBlock Grid.Row="6" x:Name="TokenUsageText" Margin="0,0,0,4"
+        <TextBlock Grid.Row="4" x:Name="TokenUsageText" Margin="0,0,0,4"
                    FontSize="11" Foreground="Gray" Text="累計トークン: -" />
 
-        <StackPanel Grid.Row="7">
+        <StackPanel Grid.Row="5">
             <TextBlock x:Name="SaveWarning" Visibility="Collapsed" Foreground="DarkRed"
                        Background="LightYellow" FontWeight="Bold" TextWrapping="Wrap" Padding="8" />
             <TextBlock x:Name="ToolsStatusText" Margin="0,0,0,8"
                        FontSize="11" Foreground="Gray" Text="ツール: 検証中…" />
         </StackPanel>
-        <TabControl Grid.Row="8">
+        <TabControl Grid.Row="6">
             <TabItem Header="サイクル報告">
             <Grid Margin="4">
                 <Grid.ColumnDefinitions>

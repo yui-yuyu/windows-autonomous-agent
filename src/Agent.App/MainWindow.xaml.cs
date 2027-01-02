@@ -143,7 +143,6 @@ public partial class MainWindow : System.Windows.Window
     private void SetRequestControlsEnabled(bool enabled)
     {
         ChatInputBox.IsEnabled = ChatSendButton.IsEnabled = enabled;
-        GoalTitleBox.IsEnabled = AddGoalButton.IsEnabled = enabled;
         KnowledgeCurateButton.IsEnabled = enabled;
     }
 
@@ -172,7 +171,7 @@ public partial class MainWindow : System.Windows.Window
         {
             StatusText.Text = _stateLoadNotice ?? (_stateRestored
                     ? $"状態: 前回の状態を復元しました（枠組み {_state.Frameworks.Count} 件、アクティブな枠組みの完了サイクル {ActiveFw?.CycleCount ?? 0} 件、最終更新 {_state.LastUpdatedAt:yyyy/MM/dd HH:mm}）／ ランナー: {_runnerName}"
-                    : $"状態: ゴール未登録（窓口チャットか「ゴール追加」で登録すると自動で作業が始まります）／ ランナー: {_runnerName}");
+                    : $"状態: ゴール未登録（窓口チャットで登録すると自動で作業が始まります）／ ランナー: {_runnerName}");
         }
         UpdateRunStateText();
     }
@@ -355,27 +354,6 @@ public partial class MainWindow : System.Windows.Window
         await _runtime.SaveStateAsync();
     }
 
-    private async void AddGoalButton_Click(object sender, System.Windows.RoutedEventArgs e)
-    {
-        var title = GoalTitleBox.Text.Trim();
-        if (title.Length == 0)
-        {
-            StatusText.Text = "状態: 新しい長期ゴールのタイトルを入力してください";
-            return;
-        }
-        var framework = _engine.AddFramework(
-            title, null, null, ConversationOrigin.Screen());
-        StatusText.Text = _state.ActiveFrameworkId == framework.Id
-            ? $"状態: 新しい長期ゴール『{framework.Goal.Title}』を登録し、アクティブにしました" +
-              (_engine.IsPaused
-                  ? "（現在は一時停止中です。窓口チャットで再開を指示すると作業が始まります）"
-                  : "（自動で作業が始まります。目的の深掘りは窓口チャットでどうぞ）")
-            : $"状態: 新しい長期ゴール『{framework.Goal.Title}』を下書きとして登録しました" +
-              "（切り替えると作業が始まります。目的の深掘りは窓口チャットでどうぞ）";
-        TryRefresh(RefreshFrameworkViews);
-        await _runtime.SaveStateAsync();
-    }
-
     /// <summary>報告リストの1行分。表示文字列は都度組み立てる（確認待ち→対応済みの変化を反映するため）。</summary>
     private sealed class ReportListItem
     {
@@ -431,7 +409,7 @@ public partial class MainWindow : System.Windows.Window
                 ? "枠組みの登録簿: （まだ登録なし）"
                 : $"枠組みの登録簿（{_state.Frameworks.Count} 件）",
             Tag = _state.Frameworks.Count == 0
-                ? "長期ゴールがまだ登録されていません。画面の「ゴール追加」か、窓口チャットで登録してください。"
+                ? "長期ゴールがまだ登録されていません。窓口チャットで登録してください。"
                 : "長期ゴール1つに枠組み1つ。エンジンが作業するのはアクティブな枠組み1つだけです。" +
                   "切り替えると今の枠組みは進捗ごと保存されて寝て、別の枠組みが起きます。",
             IsExpanded = true,

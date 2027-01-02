@@ -351,7 +351,7 @@ public sealed class FileTools
         return count;
     }
 
-    /// <summary>単一ファイルを上書きコピーし、実際の保存先の絶対パスを返す。</summary>
+    /// <summary>単一ファイルの内容を上書きコピーし、実際の保存先の絶対パスを返す。更新日時などのメタデータの保持は保証しない。</summary>
     public string CopyFile(string sourcePath, string destinationPath)
     {
         var source = ResolveReadable(sourcePath);

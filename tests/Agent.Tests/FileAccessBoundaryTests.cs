@@ -20,18 +20,41 @@ public sealed class FileAccessBoundaryTests : IDisposable
             sharedFolders: [new(_input, WorkFolderMode.ReadOnly), new(_output, WorkFolderMode.ReadWrite)]);
     }
 
-    private void LinkDirectory(string path)
+    private void LinkDirectory(string name)
     {
+        var path = Path.Combine(_output, name);
         if (!OperatingSystem.IsWindows())
         {
             Directory.CreateSymbolicLink(path, _input);
             return;
         }
-        // ジャンクションは開発者モード不要。
-        using var process = Process.Start(new ProcessStartInfo("cmd.exe",
-            $"/d /c mklink /J \"{path}\" \"{_input}\"") { UseShellExecute = false })!;
+        // 一時フォルダのパスを cmd のコマンド文字列に展開しない。
+        var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            $"/d /c mklink /J output\\{name} input")
+        {
+            WorkingDirectory = _root.FullName,
+            UseShellExecute = false,
+            RedirectStandardError = true
+        };
+        using var process = Process.Start(start)!;
+        var error = process.StandardError.ReadToEnd();
         process.WaitForExit();
-        Assert.Equal(0, process.ExitCode);
+        Assert.True(process.ExitCode == 0, $"mklink /J failed ({process.ExitCode}): {error}");
+        Assert.True(File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint));
+        Assert.Equal("original", File.ReadAllText(Path.Combine(path, "data.txt")));
+    }
+
+    [Fact]
+    public void WindowsHoldsParentUntilScopeIsDisposed()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var moved = Path.Combine(_root.FullName, "moved");
+        using (var scope = new FileAccessScope())
+        {
+            scope.DirectoryPath(_output);
+            Assert.Throws<IOException>(() => Directory.Move(_output, moved));
+        }
+        Directory.Move(_output, moved);
     }
 
     [Fact]
@@ -51,7 +74,7 @@ public sealed class FileAccessBoundaryTests : IDisposable
     public async Task RejectsLinkedDirectoryAcrossOperations()
     {
         var token = TestContext.Current.CancellationToken;
-        LinkDirectory(Path.Combine(_output, "linked"));
+        LinkDirectory("linked");
         var file = Path.Combine("linked", "data.txt");
         var source = Path.Combine(_input, "data.txt");
         Assert.Empty(_files.ListDirectory().Entries);
@@ -74,7 +97,7 @@ public sealed class FileAccessBoundaryTests : IDisposable
         var saved = files.CopyFile("data.txt", "sub/copy.txt");
         Assert.Equal("original", File.ReadAllText(saved));
         Directory.Move(Path.Combine(_output, "sub"), Path.Combine(_output, "previous"));
-        LinkDirectory(Path.Combine(_output, "sub"));
+        LinkDirectory("sub");
         Assert.Throws<InvalidOperationException>(() => files.CopyFile("data.txt", "sub/copy.txt"));
         Assert.False(File.Exists(Path.Combine(_input, "copy.txt")));
     }

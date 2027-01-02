@@ -96,10 +96,13 @@ internal sealed class FileAccessScope : IDisposable
         }
         const uint openReparsePoint = 0x00200000, backupSemantics = 0x02000000;
         const uint genericRead = 0x80000000, genericWrite = 0x40000000;
-        uint rights = directory ? 0x80u : access switch
+        // 属性参照だけでは Windows の共有チェックに参加しない。
+        // 一覧取得権限を要求せず、走査権限で保持中の改名・削除を防ぐ。
+        const uint readAttributes = 0x80, traverse = 0x20;
+        uint rights = directory ? readAttributes | traverse : access switch
         {
             FileAccess.Read => genericRead,
-            FileAccess.Write => genericWrite | 0x80u,
+            FileAccess.Write => genericWrite | readAttributes,
             _ => genericRead | genericWrite
         };
         SafeFileHandle Acquire() => CreateFileW(path, rights, FileShare.Read, 0,

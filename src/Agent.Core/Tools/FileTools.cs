@@ -1,3 +1,4 @@
+using Agent.Core.Engine.FrontDesk;
 using System.Text.RegularExpressions;
 using Agent.Core.Settings;
 
@@ -5,7 +6,7 @@ namespace Agent.Core.Tools;
 
 /// <summary>
 /// ファイル基本ツール（ネイティブ実装）。
-/// 一覧／読み（行範囲の部分読み込み対応）／書き／正規表現置換／ファイル移動を提供する。
+/// 一覧／読み／書き／コピー／移動／正規表現置換を提供する。
 ///
 /// アクセス範囲（Issue #35、置き場所は Issue #39）:
 /// - 作業ルート（入力文書の共有領域）: 相対パスで指定し、読み取りのみ
@@ -39,7 +40,7 @@ public sealed class FileTools
         IReadOnlyList<WorkFolder>? sharedFolders = null)
     {
         _workRoot = Path.GetFullPath(workRoot);
-        Directory.CreateDirectory(_workRoot);
+        FileAccessScope.EnsureDirectory(_workRoot);
         _sharedFolders = sharedFolders is { Count: > 0 } ? sharedFolders : null;
         _frameworksRoot = string.IsNullOrWhiteSpace(frameworksRoot)
             ? null
@@ -52,7 +53,7 @@ public sealed class FileTools
             : Path.GetFullPath(parentFolderAbsolutePath);
         if (_ownFolder is not null)
         {
-            Directory.CreateDirectory(_ownFolder);
+            FileAccessScope.EnsureDirectory(_ownFolder);
         }
     }
 
@@ -63,13 +64,15 @@ public sealed class FileTools
 
     private static bool IsUnderPath(string fullPath, string directory)
     {
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         var dir = Path.GetFullPath(directory).TrimEnd(
             Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        return string.Equals(fullPath, dir, StringComparison.OrdinalIgnoreCase)
+        return string.Equals(fullPath, dir, comparison)
                || fullPath.StartsWith(
-                   dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                   dir + Path.DirectorySeparatorChar, comparison)
                || fullPath.StartsWith(
-                   dir + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                   dir + Path.AltDirectorySeparatorChar, comparison);
     }
 
     /// <summary>
@@ -175,20 +178,23 @@ public sealed class FileTools
                 {
                     return full;
                 }
-                if (Path.IsPathRooted((path ?? string.Empty).Trim()))
+                path ??= string.Empty;
+                if (Path.IsPathRooted(path.Trim()))
                 {
                     // 読み取りのみフォルダへの絶対パス指定は意図が明確なので遮断する
                     throw new InvalidOperationException(
                         $"読み取りのみの対象フォルダへは書き込めません: {path}" +
                         $"（書き込み先は {_ownFolder} 配下か、読み書きフォルダにしてください）");
                 }
-                // 相対指定は従来どおり自フォルダ配下へ振り替える
-                return Path.Combine(
-                    _ownFolder, Path.GetRelativePath(_workRoot, full));
             }
-            // 共有領域への書き込みは自フォルダ配下へ振り替える
+            // 読み取りのみの対象フォルダや共有領域からの振り替え先を自フォルダ内に限定する。
             var relative = Path.GetRelativePath(_workRoot, full);
-            return Path.Combine(_ownFolder, relative);
+            var redirected = Path.GetFullPath(Path.Combine(_ownFolder, relative));
+            if (!IsUnderPath(redirected, _ownFolder))
+            {
+                throw Forbidden(path);
+            }
+            return redirected;
         }
         throw Forbidden(path);
     }
@@ -209,31 +215,45 @@ public sealed class FileTools
     public DirectoryListing ListDirectory(string directory = ".", string searchPattern = "*")
     {
         var dir = ResolveReadable(directory);
-        if (!Directory.Exists(dir))
+        if (searchPattern.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]) >= 0
+            || Path.IsPathRooted(searchPattern) || searchPattern == "..")
+        {
+            throw new ArgumentException("検索パターンはファイル名のみ指定してください。", nameof(searchPattern));
+        }
+        using var scope = new FileAccessScope();
+        DirectoryInfo folder;
+        try
+        {
+            folder = new DirectoryInfo(scope.DirectoryPath(dir));
+        }
+        catch (DirectoryNotFoundException ex)
         {
             throw new DirectoryNotFoundException(
                 $"フォルダが存在しません: {dir}（指定: {directory}）" +
-                "。存在しないフォルダを「ファイル0件」と報告しないこと。");
+                "。存在しないフォルダを「ファイル0件」と報告しないこと。", ex);
         }
+        var options = new EnumerationOptions
+        {
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = false,
+            MatchType = MatchType.Win32
+        };
         string Display(string f) =>
             IsUnderPath(f, _workRoot) && !IsUnderFrameworksRoot(f)
                 ? Path.GetRelativePath(_workRoot, f)
                 : f;
         var entries = new List<DirectoryEntry>();
-        foreach (var d in Directory.GetDirectories(dir, "*", SearchOption.TopDirectoryOnly)
-                     .Where(IsReadable).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+        foreach (var item in folder.EnumerateDirectories("*", options).Cast<FileSystemInfo>()
+                     .OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase)
+                     .Concat(folder.EnumerateFiles(searchPattern, options)
+                         .OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase)))
         {
-            entries.Add(new DirectoryEntry(
-                Display(d), IsDirectory: true, SizeBytes: null,
-                Modified: Directory.GetLastWriteTime(d)));
-        }
-        foreach (var f in Directory.GetFiles(dir, searchPattern, SearchOption.TopDirectoryOnly)
-                     .Where(IsReadable).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
-        {
-            var info = new FileInfo(f);
-            entries.Add(new DirectoryEntry(
-                Display(f), IsDirectory: false, SizeBytes: info.Length,
-                Modified: info.LastWriteTime));
+            var path = Path.Combine(dir, item.Name);
+            if (IsReadable(path) && !item.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                entries.Add(new DirectoryEntry(Display(path), item is DirectoryInfo,
+                    item is FileInfo file ? file.Length : null, item.LastWriteTime));
+            }
         }
         var files = entries.Where(e => !e.IsDirectory).Select(e => e.Path).ToList();
         return new DirectoryListing(
@@ -276,16 +296,22 @@ public sealed class FileTools
         CancellationToken cancellationToken = default)
     {
         var full = ResolveReadable(path);
+        using var scope = new FileAccessScope();
+        using var reader = new StreamReader(scope.OpenFile(full, FileAccess.Read));
         if (startLine is null)
         {
-            return await File.ReadAllTextAsync(full, cancellationToken);
+            return await reader.ReadToEndAsync(cancellationToken);
         }
         if (startLine < 1)
         {
             throw new ArgumentOutOfRangeException(nameof(startLine), "startLine は 1 以上で指定してください。");
         }
-        var lines = await File.ReadAllLinesAsync(full, cancellationToken);
-        var take = lineCount ?? lines.Length;
+        var lines = new List<string>();
+        while (await reader.ReadLineAsync(cancellationToken) is { } line)
+        {
+            lines.Add(line);
+        }
+        var take = lineCount ?? lines.Count;
         return string.Join(Environment.NewLine, lines.Skip(startLine.Value - 1).Take(take));
     }
 
@@ -306,7 +332,10 @@ public sealed class FileTools
             throw new ArgumentException("正規表現パターンが空です。", nameof(pattern));
         }
         var full = ResolveWritable(path);
-        var content = await File.ReadAllTextAsync(full, cancellationToken);
+        using var scope = new FileAccessScope();
+        using var stream = scope.OpenFile(full, FileAccess.ReadWrite);
+        using var reader = new StreamReader(stream, leaveOpen: true);
+        var content = await reader.ReadToEndAsync(cancellationToken);
         Regex regex;
         try
         {
@@ -322,30 +351,61 @@ public sealed class FileTools
             throw new InvalidOperationException($"正規表現にマッチする箇所がありません: {path}");
         }
         var replaced = regex.Replace(content, replacement);
-        await File.WriteAllTextAsync(full, replaced, cancellationToken);
+        await WriteAsync(stream, replaced, cancellationToken);
         return count;
     }
 
-    /// <summary>ファイルを上書きせずに移動し、移動先の絶対パスを返す。</summary>
-    public string MoveFile(string sourcePath, string destinationPath)
+    private async Task ApproveTransferAsync(string source, string destination, bool move,
+        ToolApprovalService? approvals, CancellationToken token)
     {
-        // 別の同名ファイルを移動しないよう、専用フォルダへの振り替えは両端とも禁止する。
+        token.ThrowIfCancellationRequested();
+        FileAccessScope.ValidateTransfer(source, destination);
+        var access = _ownFolder is not null && IsUnderPath(source, _ownFolder)
+            && IsUnderPath(destination, _ownFolder) ? ToolAccess.Allow : ToolAccess.RequireApproval;
+        if (approvals is null)
+        {
+            if (access != ToolAccess.Allow)
+                throw new InvalidOperationException("承認サービスが利用できません。");
+            return;
+        }
+        var operation = move ? "移動" : "コピー";
+        var details = $"{operation}元: {source}\n{operation}先: {destination}"
+            + (move ? "" : "\n既存ファイルは上書きします。");
+        await approvals.EnforceAsync(access, move ? "file_move" : "file_copy", details, token);
+    }
+
+    public async Task<string> MoveFileAsync(string sourcePath, string destinationPath,
+        ToolApprovalService? approvals, CancellationToken token = default)
+    {
         var source = ResolveWritable(ResolveReadable(sourcePath), allowRedirect: false);
         var destination = ResolveWritable(destinationPath, allowRedirect: false);
-        if (Directory.Exists(source))
-        {
-            throw new IOException($"フォルダは移動できません: {source}");
-        }
-        if (!File.Exists(source))
-        {
-            throw new FileNotFoundException($"移動元のファイルが存在しません: {source}", source);
-        }
-        if (string.IsNullOrEmpty(Path.GetFileName(destination)) || Directory.Exists(destination))
-        {
-            throw new IOException($"移動先にはファイル名を指定してください: {destination}");
-        }
-        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-        File.Move(source, destination, overwrite: false);
+        if (Directory.Exists(source) || Directory.Exists(destination) || Path.GetFileName(destination).Length == 0)
+            throw new IOException("移動元・移動先にはファイル名を指定してください。");
+        if (File.Exists(destination))
+            throw new IOException($"移動先が既に存在します: {destination}");
+
+        await ApproveTransferAsync(source, destination, true, approvals, token);
+        token.ThrowIfCancellationRequested();
+        using var scope = new FileAccessScope();
+        scope.MoveFile(source, destination);
+        return destination;
+    }
+
+    public async Task<string> CopyFileAsync(string sourcePath, string destinationPath,
+        ToolApprovalService? approvals, CancellationToken token = default)
+    {
+        var source = ResolveReadable(sourcePath);
+        var destination = ResolveWritable(destinationPath);
+        if (source == destination)
+            throw new IOException("コピー元とコピー先が同じです。");
+
+        await ApproveTransferAsync(source, destination, false, approvals, token);
+        token.ThrowIfCancellationRequested();
+        using var scope = new FileAccessScope();
+        using var input = scope.OpenFile(source, FileAccess.Read);
+        using var output = scope.OpenFile(destination, FileAccess.Write);
+        output.SetLength(0);
+        input.CopyTo(output);
         return destination;
     }
 
@@ -353,12 +413,19 @@ public sealed class FileTools
     public async Task<string> WriteTextAsync(string path, string content, CancellationToken cancellationToken = default)
     {
         var full = ResolveWritable(path);
-        var dir = Path.GetDirectoryName(full);
-        if (!string.IsNullOrEmpty(dir))
-        {
-            Directory.CreateDirectory(dir);
-        }
-        await File.WriteAllTextAsync(full, content, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        using var scope = new FileAccessScope();
+        using var stream = scope.OpenFile(full, FileAccess.Write);
+        await WriteAsync(stream, content, cancellationToken);
         return full;
+    }
+
+    private static async Task WriteAsync(FileStream stream, string content, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        stream.SetLength(0);
+        stream.Position = 0;
+        using var writer = new StreamWriter(stream, leaveOpen: true);
+        await writer.WriteAsync(content.AsMemory(), cancellationToken);
     }
 }

@@ -7,12 +7,12 @@ namespace Agent.Tests;
 public sealed class FileMoveTests : IDisposable
 {
     private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory();
-    private string PathInRoot(string name) => Path.Combine(_root.FullName, name);
+    private string PathInRoot(string name) => Path.GetFullPath(name, _root.FullName);
 
     public void Dispose() => _root.Delete(recursive: true);
 
     [Fact]
-    public void WorkerMovesAndRenamesFileAndRecordsBothSteps()
+    public async Task WorkerMovesAndRenamesFileAndRecordsBothSteps()
     {
         var descriptor = Assert.Single(StaticToolRegistry.Files, t => t.Id == "file_move");
         Assert.True(descriptor.IsDefaultFor(KnowledgeRole.Worker));
@@ -20,14 +20,14 @@ public sealed class FileMoveTests : IDisposable
         var recorder = new StepRecorder();
         var files = new FileTools(_root.FullName, ownFolderAbsolutePath: PathInRoot("own"),
             sharedFolders: [new WorkFolder(_root.FullName, WorkFolderMode.ReadWrite)]);
-        var tool = new FileMoveTool(files, recorder);
+        var tool = new FileMoveTool(files, recorder, TransferApproval.Approve());
         File.WriteAllBytes(PathInRoot("a.bin"), [0, 255]);
 
-        tool.MoveFile("a.bin", "sub/a.bin");
+        await tool.MoveFile("a.bin", "sub/a.bin", TestContext.Current.CancellationToken);
         Assert.False(File.Exists(PathInRoot("a.bin")));
         Assert.True(File.Exists(PathInRoot("sub/a.bin")));
         var renamed = PathInRoot("sub/b.bin");
-        Assert.Contains(renamed, tool.MoveFile("sub/a.bin", renamed));
+        Assert.Contains(renamed, await tool.MoveFile("sub/a.bin", renamed, TestContext.Current.CancellationToken));
         Assert.False(File.Exists(PathInRoot("sub/a.bin")));
         Assert.Equal(new byte[] { 0, 255 }, File.ReadAllBytes(renamed));
         Assert.Equal(2, recorder.Steps.Count);
@@ -39,14 +39,14 @@ public sealed class FileMoveTests : IDisposable
     }
 
     [Fact]
-    public void RejectsOutsidePathsAtEitherEnd()
+    public async Task RejectsOutsidePathsAtEitherEnd()
     {
         var files = new FileTools(PathInRoot("work"));
         File.WriteAllText(PathInRoot("outside"), "outside");
         File.WriteAllText(PathInRoot("work/input"), "input");
 
-        Assert.Throws<InvalidOperationException>(() => files.MoveFile("../outside", "output"));
-        Assert.Throws<InvalidOperationException>(() => files.MoveFile("input", PathInRoot("output")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => files.MoveFileAsync("../outside", "output", TransferApproval.Approve(), TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => files.MoveFileAsync("input", PathInRoot("output"), TransferApproval.Approve(), TestContext.Current.CancellationToken));
         Assert.True(File.Exists(PathInRoot("outside")));
         Assert.True(File.Exists(PathInRoot("work/input")));
     }
@@ -54,7 +54,7 @@ public sealed class FileMoveTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void ReadOnlyRootIsNeverRedirected(bool explicitFolders)
+    public async Task ReadOnlyRootIsNeverRedirected(bool explicitFolders)
     {
         var work = PathInRoot("work");
         var own = PathInRoot("own");
@@ -66,35 +66,35 @@ public sealed class FileMoveTests : IDisposable
 
         foreach (var root in new[] { "", work })
         {
-            Assert.Throws<InvalidOperationException>(() =>
-                files.MoveFile(Path.Combine(root, "input"), PathInRoot("own/output")));
-            Assert.Throws<InvalidOperationException>(() =>
-                files.MoveFile(input, Path.Combine(root, "output")));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                files.MoveFileAsync(Path.Combine(root, "input"), PathInRoot("own/output"), TransferApproval.Approve(), TestContext.Current.CancellationToken));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                files.MoveFileAsync(input, Path.Combine(root, "output"), TransferApproval.Approve(), TestContext.Current.CancellationToken));
         }
         Assert.Equal("shared", File.ReadAllText(PathInRoot("work/input")));
         Assert.Equal("own", File.ReadAllText(input));
     }
 
     [Fact]
-    public void ExistingDestinationPreservesBothFilesAndRecordsFailure()
+    public async Task ExistingDestinationPreservesBothFilesAndRecordsFailure()
     {
         var recorder = new StepRecorder();
         var tool = new FileMoveTool(new FileTools(_root.FullName), recorder);
         File.WriteAllText(PathInRoot("a"), "first");
         File.WriteAllText(PathInRoot("b"), "second");
 
-        Assert.ThrowsAny<IOException>(() => tool.MoveFile("a", "b"));
+        await Assert.ThrowsAnyAsync<IOException>(() => tool.MoveFile("a", "b", TestContext.Current.CancellationToken));
         Assert.Equal("first", File.ReadAllText(PathInRoot("a")));
         Assert.Equal("second", File.ReadAllText(PathInRoot("b")));
         Assert.False(Assert.Single(recorder.Steps).Succeeded);
     }
 
     [Fact]
-    public void RejectsDirectoryWithoutCreatingDestination()
+    public async Task RejectsDirectoryWithoutCreatingDestination()
     {
         var files = new FileTools(_root.FullName);
         Directory.CreateDirectory(PathInRoot("source"));
-        Assert.ThrowsAny<IOException>(() => files.MoveFile("source", "new/target"));
+        await Assert.ThrowsAnyAsync<IOException>(() => files.MoveFileAsync("source", "new/target", TransferApproval.Approve(), TestContext.Current.CancellationToken));
         Assert.True(Directory.Exists(PathInRoot("source")));
         Assert.False(Directory.Exists(PathInRoot("new")));
     }

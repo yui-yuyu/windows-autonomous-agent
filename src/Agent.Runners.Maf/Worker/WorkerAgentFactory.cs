@@ -73,7 +73,8 @@ internal sealed class WorkerAgentFactory
             _settings.ResolvedWorkFolders, workRoot,
             _settings.ResolvedFrameworksRoot, _framework);
         var context = new ToolExecutionContext(
-            KnowledgeRole.Worker, _knowledge, fileTools, _framework, stepRecorder);
+            KnowledgeRole.Worker, _knowledge, fileTools, _framework, stepRecorder,
+            Approvals: _toolSetup?.Approvals);
         var tools = ToolSetFactory.Build(context, CliToolDescriptors.Create(selection.CliIds, _toolSetup));
 
         // スキルが指定されていれば、そのスキル本文（手順）を指示に含める（段階的開示の2段目）。

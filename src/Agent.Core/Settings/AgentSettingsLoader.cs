@@ -6,41 +6,110 @@ namespace Agent.Core.Settings;
 public sealed class AgentSettingsLoader
 {
     private readonly Func<string, string?> _environment;
-    private readonly Func<string, string?> _file;
-    internal string? SourcePath { get; }
+    private readonly string[]? _paths;
+
+    internal SettingsDirectories Directories { get; } = new(
+        AppContext.BaseDirectory, Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
 
     public AgentSettingsLoader()
     {
         _environment = Environment.GetEnvironmentVariable;
-        _file = DotEnv.Get;
-        SourcePath = DotEnv.SourcePath;
     }
 
-    internal AgentSettingsLoader(IReadOnlyDictionary<string, string> environment, IEnumerable<string> paths)
+    internal AgentSettingsLoader(IReadOnlyDictionary<string, string> environment,
+        IEnumerable<string> paths, SettingsDirectories? directories = null)
     {
+        Directories = directories ?? Directories;
         _environment = name => environment.GetValueOrDefault(name);
-        SourcePath = paths.FirstOrDefault(File.Exists);
-        var file = SourcePath is null ? new Dictionary<string, string>() : DotEnv.Parse(SourcePath);
-        _file = name => file.GetValueOrDefault(name);
+        _paths = paths.ToArray();
     }
 
     public AgentSettings Load()
     {
         var settings = new AgentSettings(this);
-        _ = settings.Model;
-        _ = settings.Compaction;
+        _ = settings.Runtime;
         return settings;
     }
 
-    internal string? Get(string name)
+    internal RuntimeSettings Resolve(AgentSettings defaults)
     {
-        var value = _environment(name);
-        return string.IsNullOrWhiteSpace(value) ? _file(name) : value;
+        var path = _paths is null ? DotEnv.SourcePath : _paths.FirstOrDefault(File.Exists);
+        var file = _paths is not null && path is not null ? DotEnv.Parse(path) : null;
+        string? FileValue(string name) => _paths is null ? DotEnv.Get(name) : file?.GetValueOrDefault(name);
+        string? Variable(string name) => _environment(name) ?? FileValue(name);
+        string? Get(string name)
+        {
+            var value = _environment(name);
+            return string.IsNullOrWhiteSpace(value) ? FileValue(name) : value;
+        }
+
+        string Root(string key, string property, string fallback)
+        {
+            var value = Get(key);
+            if (string.IsNullOrWhiteSpace(value)) value = property;
+            return string.IsNullOrWhiteSpace(value)
+                ? Directories.DataPath(fallback)
+                : Path.GetFullPath(PathExpansion.Expand(value, out _, Variable));
+        }
+
+        int Limit(string key, int fallback) =>
+            Math.Max(0, int.TryParse(Get(key), out var parsed) ? parsed : fallback);
+
+        var effort = NormalizeReasoningEffort(Get("AGENT_REASONING_EFFORT") ?? defaults.ReasoningEffort)
+            ?? AgentSettings.DefaultReasoningEffort;
+        string Role(string role, string? property) =>
+            NormalizeReasoningEffort(Get("AGENT_REASONING_EFFORT_" + role) ?? property) ?? effort;
+
+        var skills = PathExpansion.Expand(defaults.SkillsRoot, out _, Variable);
+        return new RuntimeSettings(
+            path, ResolveModel(defaults, Get), ResolveCompaction(defaults, Get),
+            WorkFolders.LoadFrom(Directories.FindFolders(),
+                Root("AGENT_WORK_ROOT", defaults.WorkRoot, "work"), Variable),
+            FrontPersona.LoadFrom(Directories.FindPersona()),
+            new StorageSettings(
+                Root("AGENT_FRAMEWORKS_ROOT", defaults.FrameworksRoot, "frameworks"),
+                Root("AGENT_KNOWLEDGE_ROOT", defaults.KnowledgeRoot, "knowledge"),
+                Path.GetFullPath(Path.Combine(Directories.BaseDirectory, skills))),
+            new LoopSettings(
+                Limit("AGENT_MAX_FEASIBILITY_ROUNDS", defaults.MaxFeasibilityRounds),
+                Limit("AGENT_STAGNATION_CYCLE_LIMIT", defaults.StagnationCycleLimit)),
+            new ReasoningSettings(effort,
+                Role("PLANNER", defaults.ReasoningEffortPlanner),
+                Role("WORKER", defaults.ReasoningEffortWorker),
+                Role("VERIFY", defaults.ReasoningEffortVerify),
+                Role("FRONT", defaults.ReasoningEffortFront)));
     }
 
-    internal ModelConnection ResolveModel(AgentSettings defaults)
+    /// <summary>
+    /// 推論 effort の表記を正規化する。extra-high / extra_high / x-high 等の表記ゆれは
+    /// xhigh に寄せる。解釈できない値（null・空・未知の語）は null を返し、
+    /// 呼び出し側でフォールバックさせる。
+    /// </summary>
+    private static string? NormalizeReasoningEffort(string? value)
     {
-        var raw = Get("AGENT_MODEL_PROVIDER") ?? defaults.Provider;
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+        var key = value.Trim().ToLowerInvariant()
+            .Replace("-", string.Empty)
+            .Replace("_", string.Empty)
+            .Replace(" ", string.Empty);
+        return key switch
+        {
+            "none" => "none",
+            "minimal" => "minimal",
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "xhigh" or "extrahigh" => "xhigh",
+            _ => null,
+        };
+    }
+
+    private static ModelConnection ResolveModel(AgentSettings defaults, Func<string, string?> get)
+    {
+        var raw = get("AGENT_MODEL_PROVIDER") ?? defaults.Provider;
         ModelProvider? provider = raw?.Trim().ToLowerInvariant().Replace("-", "").Replace("_", "").Replace(" ", "") switch
         {
             null or "" when string.IsNullOrWhiteSpace(raw) => ModelProvider.AzureOpenAi,
@@ -48,16 +117,16 @@ public sealed class AgentSettingsLoader
             "meta" or "metamodelapi" or "modelapi" => ModelProvider.MetaModelApi,
             _ => null,
         };
-        var version = Get("AZURE_OPENAI_API_VERSION") ?? defaults.AzureApiVersion;
-        var query = MergePairs(defaults.AzureQueryParameters, Get("AZURE_OPENAI_QUERY"));
+        var version = get("AZURE_OPENAI_API_VERSION") ?? defaults.AzureApiVersion;
+        var query = MergePairs(defaults.AzureQueryParameters, get("AZURE_OPENAI_QUERY"));
         if (version is { Length: > 0 })
             query["api-version"] = version;
 
-        var azure = Get("AZURE_OPENAI_ENDPOINT") ?? defaults.AzureEndpoint;
-        var deployment = Get("AZURE_OPENAI_DEPLOYMENT") ?? defaults.AzureDeploymentName;
-        var meta = Get("META_MODEL_API_ENDPOINT") ?? defaults.MetaEndpoint;
-        var model = Get("META_MODEL_API_MODEL") ?? defaults.MetaModel;
-        var key = Get("MODEL_API_KEY");
+        var azure = get("AZURE_OPENAI_ENDPOINT") ?? defaults.AzureEndpoint;
+        var deployment = get("AZURE_OPENAI_DEPLOYMENT") ?? defaults.AzureDeploymentName;
+        var meta = get("META_MODEL_API_ENDPOINT") ?? defaults.MetaEndpoint;
+        var model = get("META_MODEL_API_MODEL") ?? defaults.MetaModel;
+        var key = get("MODEL_API_KEY");
 
         string? azureError = !ValidEndpoint(azure)
             ? "Azure OpenAI のエンドポイントが不正です。AZURE_OPENAI_ENDPOINT を確認してください。"
@@ -77,9 +146,9 @@ public sealed class AgentSettingsLoader
             Provider = provider,
             AzureEndpoint = azure,
             AzureDeploymentName = deployment,
-            AzureApiKey = Get("AZURE_OPENAI_API_KEY") ?? defaults.AzureApiKey,
+            AzureApiKey = get("AZURE_OPENAI_API_KEY") ?? defaults.AzureApiKey,
             AzureApiVersion = version,
-            AzureHeaders = MergePairs(defaults.AzureHeaders, Get("AZURE_OPENAI_HEADERS")).AsReadOnly(),
+            AzureHeaders = MergePairs(defaults.AzureHeaders, get("AZURE_OPENAI_HEADERS")).AsReadOnly(),
             AzureQueryParameters = query.AsReadOnly(),
             MetaEndpoint = meta,
             MetaModel = model,
@@ -125,12 +194,12 @@ public sealed class AgentSettingsLoader
         return merged;
     }
 
-    internal CompactionSettings ResolveCompaction(AgentSettings defaults)
+    private static CompactionSettings ResolveCompaction(AgentSettings defaults, Func<string, string?> get)
     {
         var warnings = new List<string>();
         int Read(string key, int fallback, int standard)
         {
-            var raw = Get(key);
+            var raw = get(key);
             var value = fallback;
             if (raw != null && !int.TryParse(raw, out value))
             {
@@ -184,3 +253,11 @@ public sealed class ModelConnection
     public string? MetaModel { get; internal init; }
     public string? MetaApiKey { get; internal init; }
 }
+
+internal sealed record RuntimeSettings(
+    string? DotEnvPath, ModelConnection Model, CompactionSettings Compaction, WorkFoldersConfig Folders,
+    FrontPersonaConfig Persona, StorageSettings Storage, LoopSettings Loop, ReasoningSettings Reasoning);
+
+internal sealed record StorageSettings(string FrameworksRoot, string KnowledgeRoot, string SkillsRoot);
+internal sealed record LoopSettings(int MaxFeasibilityRounds, int StagnationCycleLimit);
+internal sealed record ReasoningSettings(string Default, string Planner, string Worker, string Verify, string Front);

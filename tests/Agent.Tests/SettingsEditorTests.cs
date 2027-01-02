@@ -8,6 +8,10 @@ public sealed class SettingsEditorTests : IDisposable
     private string Exe => Path.Combine(_temp.FullName, "exe");
     private string AppData => Path.Combine(_temp.FullName, "AppData");
 
+    private AgentSettings Load() => new AgentSettingsLoader(
+        new Dictionary<string, string> { ["AGENT_WORK_ROOT"] = _temp.FullName },
+        [], new SettingsDirectories(Exe, AppData)).Load();
+
     public void Dispose() => _temp.Delete(recursive: true);
 
     [Theory]
@@ -23,24 +27,25 @@ public sealed class SettingsEditorTests : IDisposable
             WorkFolders.Save(folderPaths[1], [new(_temp.FullName, WorkFolderMode.ReadOnly)]);
         }
 
-        var settings = new AgentSettings(Exe, AppData) { WorkRoot = _temp.FullName };
+        var settings = Load();
+        var editor = new SettingsEditor(settings);
         var persona = settings.ResolvedFrontPersona;
         var folders = settings.ResolvedWorkFolders;
         Assert.Equal(hasLegacyFiles ? personaPaths[1] : null, persona.SourcePath);
         Assert.Equal(hasLegacyFiles ? folderPaths[1] : null, folders.SourcePath);
         Assert.Equal(hasLegacyFiles ? "旧人格" : FrontPersona.DefaultPersona, persona.Text);
-        Assert.Equal((persona.SourcePath, persona.Text, false), settings.LoadPersonaForEditing());
-        var initial = settings.LoadFoldersForEditing();
+        Assert.Equal((persona.SourcePath, persona.Text, false), editor.LoadPersonaForEditing());
+        var initial = editor.LoadFoldersForEditing();
         Assert.False(initial.ReadFailed);
         Assert.Equal(folders.SourcePath, initial.SourcePath);
         Assert.Equal(new WorkFolderEntry(folders.Primary.Path, folders.Primary.Mode), Assert.Single(initial.Entries));
 
         var saved = new WorkFolderEntry("%USERPROFILE%/new", WorkFolderMode.ReadOnly);
-        FrontPersona.Save(personaPaths[0], "新人格");
-        WorkFolders.Save(folderPaths[0], [saved]);
+        editor.SavePersona("新人格");
+        editor.SaveFolders([saved]);
 
-        Assert.Equal((personaPaths[0], "新人格", false), settings.LoadPersonaForEditing());
-        var reopened = settings.LoadFoldersForEditing();
+        Assert.Equal((personaPaths[0], "新人格", false), editor.LoadPersonaForEditing());
+        var reopened = editor.LoadFoldersForEditing();
         Assert.False(reopened.ReadFailed);
         Assert.Equal(folderPaths[0], reopened.SourcePath);
         Assert.Equal(saved, Assert.Single(reopened.Entries));
@@ -51,26 +56,28 @@ public sealed class SettingsEditorTests : IDisposable
     [Fact]
     public void LockedPersonaIsDistinctFromEmptyPersona()
     {
-        var settings = new AgentSettings(Exe, AppData);
+        var settings = Load();
+        var editor = new SettingsEditor(settings);
         var path = Path.Combine(Exe, FrontPersona.FileName);
         FrontPersona.Save(path, "");
-        Assert.Equal((path, FrontPersona.DefaultPersona, false), settings.LoadPersonaForEditing());
+        Assert.Equal((path, FrontPersona.DefaultPersona, false), editor.LoadPersonaForEditing());
 
         using var locked = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-        Assert.Equal((path, FrontPersona.DefaultPersona, true), settings.LoadPersonaForEditing());
+        Assert.Equal((path, FrontPersona.DefaultPersona, true), editor.LoadPersonaForEditing());
     }
 
     [Fact]
     public void InvalidFoldersJsonIsDistinctFromMissingOrEmptyList()
     {
-        var settings = new AgentSettings(Exe, AppData) { WorkRoot = _temp.FullName };
+        var settings = Load();
+        var editor = new SettingsEditor(settings);
         var path = Path.Combine(Exe, WorkFolders.FileName);
-        Assert.Null(settings.LoadFoldersForEditing().SourcePath);
+        Assert.Null(editor.LoadFoldersForEditing().SourcePath);
         WorkFolders.Save(path, []);
-        Assert.False(settings.LoadFoldersForEditing().ReadFailed);
+        Assert.False(editor.LoadFoldersForEditing().ReadFailed);
 
         File.WriteAllText(path, "[");
-        var result = settings.LoadFoldersForEditing();
+        var result = editor.LoadFoldersForEditing();
         Assert.Equal(path, result.SourcePath);
         Assert.True(result.ReadFailed);
         Assert.Empty(result.Entries);

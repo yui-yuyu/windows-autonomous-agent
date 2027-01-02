@@ -228,16 +228,16 @@ public static class WorkFolders
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException
                                        or PathTooLongException)
             {
-                warnings.Add($"'{rawPath}' を解釈できません: {ex.Message}");
+                warnings.Add($"'{rawPath}' を解釈できません。");
                 continue;
             }
             if (!seen.Add(fullPath))
             {
-                warnings.Add($"同じフォルダが重複しています: {fullPath}");
+                warnings.Add($"同じフォルダが重複しています: {rawPath}");
             }
             if (!Directory.Exists(fullPath))
             {
-                warnings.Add($"フォルダが存在しません: {fullPath}");
+                warnings.Add($"フォルダが存在しません: {rawPath}");
             }
         }
         return warnings;
@@ -262,12 +262,13 @@ public static class WorkFolders
     }
 
     /// <summary>指定パスの folders.json を読む（null なら従来動作）。テスト用の口も兼ねる。</summary>
-    internal static WorkFoldersConfig LoadFrom(string? foldersJsonPath, string fallbackWorkRoot)
+    internal static WorkFoldersConfig LoadFrom(string? foldersJsonPath, string fallbackWorkRoot,
+        Func<string, string?>? variable = null)
     {
         var fallback = new WorkFolder(Path.GetFullPath(fallbackWorkRoot), WorkFolderMode.ReadWrite);
         if (foldersJsonPath is null)
         {
-            return new WorkFoldersConfig { Folders = new[] { fallback } };
+            return new WorkFoldersConfig { Folders = Array.AsReadOnly(new[] { fallback }) };
         }
 
         var warnings = new List<string>();
@@ -285,7 +286,7 @@ public static class WorkFolders
             {
                 foreach (var entry in document.RootElement.EnumerateArray())
                 {
-                    var folder = ParseEntry(entry, warnings);
+                    var folder = ParseEntry(entry, warnings, variable ?? Environment.GetEnvironmentVariable);
                     if (folder is not null
                         && !folders.Any(f => string.Equals(
                             f.Path, folder.Path, StringComparison.OrdinalIgnoreCase)))
@@ -312,21 +313,22 @@ public static class WorkFolders
             }
             return new WorkFoldersConfig
             {
-                Folders = new[] { fallback },
+                Folders = Array.AsReadOnly(new[] { fallback }),
                 SourcePath = foldersJsonPath,
-                Warnings = warnings,
+                Warnings = warnings.AsReadOnly(),
             };
         }
         return new WorkFoldersConfig
         {
-            Folders = folders,
+            Folders = folders.AsReadOnly(),
             SourcePath = foldersJsonPath,
-            Warnings = warnings,
+            Warnings = warnings.AsReadOnly(),
             UseExplicitFolders = true,
         };
     }
 
-    private static WorkFolder? ParseEntry(JsonElement entry, List<string> warnings)
+    private static WorkFolder? ParseEntry(JsonElement entry, List<string> warnings,
+        Func<string, string?> variable)
     {
         if (entry.ValueKind != JsonValueKind.Object
             || !entry.TryGetProperty("path", out var pathElement)
@@ -364,7 +366,7 @@ public static class WorkFolders
             }
         }
 
-        var expanded = PathExpansion.Expand(rawPath, out var unresolved);
+        var expanded = PathExpansion.Expand(rawPath, out var unresolved, variable);
         if (unresolved.Count > 0)
         {
             warnings.Add(
@@ -384,13 +386,13 @@ public static class WorkFolders
                                    or PathTooLongException)
         {
             warnings.Add(
-                $"folders.json の path '{rawPath}' を解釈できないため無効化しました: {ex.Message}");
+                $"folders.json の path '{rawPath}' を解釈できないため無効化しました。");
             return null;
         }
         if (!Directory.Exists(fullPath))
         {
             warnings.Add(
-                $"folders.json のフォルダが存在しないため無効化しました: {fullPath}" +
+                $"folders.json のフォルダが存在しないため無効化しました: {rawPath}" +
                 "（フォルダを作成してから再起動してください）");
             return null;
         }

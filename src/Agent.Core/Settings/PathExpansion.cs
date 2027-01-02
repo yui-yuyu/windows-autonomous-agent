@@ -14,6 +14,10 @@ public static partial class PathExpansion
     /// 警告・無効化の判断に使う）。
     /// </summary>
     public static string Expand(string path, out IReadOnlyList<string> unresolvedVariables)
+        => Expand(path, out unresolvedVariables, Environment.GetEnvironmentVariable);
+
+    internal static string Expand(string path, out IReadOnlyList<string> unresolvedVariables,
+        Func<string, string?> variable)
     {
         var unresolved = new List<string>();
         var result = path.Trim();
@@ -26,7 +30,7 @@ public static partial class PathExpansion
             var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             if (string.IsNullOrEmpty(home))
             {
-                home = Environment.GetEnvironmentVariable("HOME") ?? string.Empty;
+                home = variable("HOME") ?? string.Empty;
             }
             if (!string.IsNullOrEmpty(home))
             {
@@ -39,7 +43,7 @@ public static partial class PathExpansion
         result = VariablePattern().Replace(result, match =>
         {
             var name = match.Groups[1].Value;
-            var value = Environment.GetEnvironmentVariable(name);
+            var value = variable(name);
             if (value is null)
             {
                 if (!unresolved.Contains(name, StringComparer.OrdinalIgnoreCase))

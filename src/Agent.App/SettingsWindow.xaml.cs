@@ -12,6 +12,7 @@ namespace Agent.App;
 public partial class SettingsWindow : System.Windows.Window
 {
     private readonly AgentSettings _settings;
+    private readonly SettingsEditor _editor;
     private readonly string _runnerName;
     private readonly Func<IReadOnlyList<string>> _toolLines;
     private readonly Action<string> _reportStatus;
@@ -31,6 +32,7 @@ public partial class SettingsWindow : System.Windows.Window
     {
         InitializeComponent();
         _settings = settings;
+        _editor = new SettingsEditor(settings);
         _runnerName = runnerName;
         _toolLines = toolLines;
         _reportStatus = reportStatus;
@@ -188,7 +190,7 @@ public partial class SettingsWindow : System.Windows.Window
     private void InitializeFolderEditor()
     {
         FolderEditList.ItemsSource = _folderEditItems;
-        var folders = _settings.LoadFoldersForEditing();
+        var folders = _editor.LoadFoldersForEditing();
         foreach (var entry in folders.Entries)
         {
             _folderEditItems.Add(new FolderEditItem(entry.Path, entry.Mode));
@@ -200,17 +202,17 @@ public partial class SettingsWindow : System.Windows.Window
         else if (folders.SourcePath is { } sourcePath)
         {
             FolderEditStatusText.Text = string.Equals(
-                    sourcePath, WorkFolders.CanonicalPath, StringComparison.OrdinalIgnoreCase)
+                    sourcePath, _editor.FoldersPath, StringComparison.OrdinalIgnoreCase)
                 ? $"保存先: {sourcePath}（exe と同じフォルダ）。保存しても反映は再起動後です。"
                 : $"現在読んでいるのは {sourcePath} ですが、保存先は exe と同じフォルダの " +
-                  $"{WorkFolders.CanonicalPath} です（保存後はそちらが優先され、" +
+                  $"{_editor.FoldersPath} です（保存後はそちらが優先され、" +
                   "旧ファイルは読まれなくなります）。反映は再起動後です。";
         }
         else
         {
             FolderEditStatusText.Text =
                 "folders.json はまだありません。保存すると " +
-                $"{WorkFolders.DefaultSavePath} に作成され、反映は再起動後です。";
+                $"{_editor.FoldersPath} に作成され、反映は再起動後です。";
         }
     }
 
@@ -291,8 +293,8 @@ public partial class SettingsWindow : System.Windows.Window
         }
         try
         {
-            var savePath = WorkFolders.DefaultSavePath;
-            WorkFolders.Save(savePath, entries);
+            var savePath = _editor.FoldersPath;
+            _editor.SaveFolders(entries);
             FolderEditStatusText.Text =
                 $"保存しました: {savePath}。反映は再起動後です" +
                 (warnings.Count > 0 ? $"（警告 {warnings.Count} 件あり）" : string.Empty);
@@ -315,7 +317,7 @@ public partial class SettingsWindow : System.Windows.Window
         // 起動時に保持した人格ではなく、ファイルを読み直す。保存して設定画面を
         // 閉じ、再び開いたときに保存済みの内容が見えるようにするため
         // （実行中の人格への反映は従来どおり再起動後）。
-        var persona = _settings.LoadPersonaForEditing();
+        var persona = _editor.LoadPersonaForEditing();
         PersonaTextBox.Text = persona.Text;
         if (persona.ReadFailed)
         {
@@ -324,13 +326,13 @@ public partial class SettingsWindow : System.Windows.Window
         }
         PersonaStatusText.Text = persona.SourcePath is { } sourcePath
             ? string.Equals(
-                    sourcePath, FrontPersona.CanonicalPath, StringComparison.OrdinalIgnoreCase)
+                    sourcePath, _editor.PersonaPath, StringComparison.OrdinalIgnoreCase)
                 ? $"保存先: {sourcePath}（exe と同じフォルダ）。保存しても反映は再起動後です。"
                 : $"現在読んでいるのは {sourcePath} ですが、保存先は exe と同じフォルダの " +
-                  $"{FrontPersona.CanonicalPath} です（保存後はそちらが優先され、" +
+                  $"{_editor.PersonaPath} です（保存後はそちらが優先され、" +
                   "旧ファイルは読まれなくなります）。反映は再起動後です。"
             : "persona.md はまだありません（既定の人格を表示中）。保存すると " +
-              $"{FrontPersona.DefaultSavePath} に作成され、反映は再起動後です。";
+              $"{_editor.PersonaPath} に作成され、反映は再起動後です。";
     }
 
     private void PersonaResetButton_Click(object sender, System.Windows.RoutedEventArgs e)
@@ -348,8 +350,8 @@ public partial class SettingsWindow : System.Windows.Window
     {
         try
         {
-            var savePath = FrontPersona.DefaultSavePath;
-            FrontPersona.Save(savePath, PersonaTextBox.Text);
+            var savePath = _editor.PersonaPath;
+            _editor.SavePersona(PersonaTextBox.Text);
             PersonaStatusText.Text = string.IsNullOrWhiteSpace(PersonaTextBox.Text)
                 ? $"保存しました: {savePath}（空のため、再起動後は既定の人格で動きます）。"
                 : $"保存しました: {savePath}。反映は再起動後です。";

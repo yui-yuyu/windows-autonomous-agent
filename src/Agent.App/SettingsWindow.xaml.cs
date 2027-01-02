@@ -314,7 +314,10 @@ public partial class SettingsWindow : System.Windows.Window
     /// </summary>
     private void InitializePersonaEditor()
     {
-        var persona = _settings.ResolvedFrontPersona;
+        // 起動時に保持した人格ではなく、ファイルを読み直す。保存して設定画面を
+        // 閉じ、再び開いたときに保存済みの内容が見えるようにするため
+        // （実行中の人格への反映は従来どおり再起動後）。
+        var persona = FrontPersona.Load();
         PersonaTextBox.Text = persona.Text;
         PersonaStatusText.Text = persona.SourcePath is { } sourcePath
             ? string.Equals(

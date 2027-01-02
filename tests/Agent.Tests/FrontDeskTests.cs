@@ -83,7 +83,7 @@ public class FrontDeskTests
         Assert.Equal(["状況", reply.Text], state.ChatHistory.Select(m => m.Text));
     }
 
-    private sealed class Screen : IConversationAdapter
+    internal sealed class Screen : IConversationAdapter
     {
         public List<string> Posts { get; } = [];
         public string ChannelId => ConversationChannels.ScreenChannelId;

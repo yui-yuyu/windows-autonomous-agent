@@ -947,42 +947,10 @@ public sealed partial class GoalCycleEngine
             ? null
             : evaluation.FrontDeskHandover.Trim();
 
-        var achievedNow = evaluation.LongTermGoalAchieved
-                          && roadmap.AllStepsCompleted
-                          && framework.Goal is { Status: LongTermGoalStatus.Active };
-        if (achievedNow)
-        {
-            framework.Goal.Status = LongTermGoalStatus.Achieved;
-            framework.Goal.UpdatedAt = DateTimeOffset.Now;
-            framework.Status = GoalFrameworkStatus.Achieved;
-            framework.UpdatedAt = DateTimeOffset.Now;
-            report.LongTermGoalAchieved = true;
-            if (framework.ScheduleId is not null && framework.CurrentScheduleRunNumber is { } runNumber)
-            {
-                // 定時実行: 今回分が達成したら次回待ちへ戻る。次回発火までは
-                // 待機して LLM を呼ばず、発火で新しい実行回が始まる（Issue #32）
-                framework.LastScheduleRunCompletedAt = DateTimeOffset.Now;
-                if (framework.CurrentScheduleRunScheduledFor is { } scheduledFor)
-                {
-                    MailboxState.MarkScheduleCompleted(
-                        _state, framework.ScheduleId, scheduledFor);
-                }
-                framework.CurrentScheduleRunNumber = null;
-                framework.CurrentScheduleRunScheduledFor = null;
-                var schedule = _state.FindSchedule(framework.ScheduleId);
-                var nextNote = schedule is { Enabled: true }
-                               && ScheduleCalculator.NextFireAt(schedule, _clock()) is { } next
-                    ? $"次回は {next:yyyy/MM/dd HH:mm} に発火します。"
-                    : "有効な次回発火はありません。";
-                Log?.Invoke($"[cycle {cycleNumber}] 定時実行 第{runNumber}回『{framework.Goal.Title}』が" +
-                            $"今回分を達成し、次回待ちへ戻ります。{nextNote}");
-            }
-            else
-            {
-                Log?.Invoke($"[cycle {cycleNumber}] 長期ゴール『{framework.Goal.Title}』を達成しました。" +
-                            "全ステップ完了かつ完了条件を満たしたため、完了報告を出して待機へ戻ります。");
-            }
-        }
+        // 確認済みのステップ成果は残す。長期ゴールと定時実行の達成は報告確定まで保留する。
+        report.LongTermGoalAchieved = evaluation.LongTermGoalAchieved
+                                      && roadmap.AllStepsCompleted
+                                      && framework.Goal is { Status: LongTermGoalStatus.Active };
 
         var noteLines = new List<string>
         {
@@ -995,10 +963,6 @@ public sealed partial class GoalCycleEngine
         {
             noteLines.Add($"評価: {evaluation.Notes}");
         }
-        if (achievedNow)
-        {
-            noteLines.Add($"長期ゴール『{framework.Goal.Title}』の完了条件を満たし、達成と判定しました。");
-        }
         if (!string.IsNullOrWhiteSpace(evaluation.RevisionNote))
         {
             // ロードマップの大幅な組み替えは自動実行せず、申し送りとして教訓に残す
@@ -1006,6 +970,41 @@ public sealed partial class GoalCycleEngine
             noteLines.Add($"改訂の申し送り: {evaluation.RevisionNote}（教訓に記録。自動では組み替えません）");
         }
         report.RoadmapNote = string.Join("\n", noteLines);
+    }
+
+    private void CommitAchievement(GoalFramework framework, CycleReport report)
+    {
+        var cycleNumber = report.CycleNumber;
+        report.RoadmapNote += $"\n長期ゴール『{framework.Goal.Title}』の完了条件を満たし、達成と判定しました。";
+        framework.Goal.Status = LongTermGoalStatus.Achieved;
+        framework.Goal.UpdatedAt = DateTimeOffset.Now;
+        framework.Status = GoalFrameworkStatus.Achieved;
+        framework.UpdatedAt = DateTimeOffset.Now;
+        if (framework.ScheduleId is not null && framework.CurrentScheduleRunNumber is { } runNumber)
+        {
+            // 定時実行: 今回分が達成したら次回待ちへ戻る。次回発火までは
+            // 待機して LLM を呼ばず、発火で新しい実行回が始まる（Issue #32）
+            framework.LastScheduleRunCompletedAt = DateTimeOffset.Now;
+            if (framework.CurrentScheduleRunScheduledFor is { } scheduledFor)
+            {
+                MailboxState.MarkScheduleCompleted(
+                    _state, framework.ScheduleId, scheduledFor);
+            }
+            framework.CurrentScheduleRunNumber = null;
+            framework.CurrentScheduleRunScheduledFor = null;
+            var schedule = _state.FindSchedule(framework.ScheduleId);
+            var nextNote = schedule is { Enabled: true }
+                           && ScheduleCalculator.NextFireAt(schedule, _clock()) is { } next
+                ? $"次回は {next:yyyy/MM/dd HH:mm} に発火します。"
+                : "有効な次回発火はありません。";
+            Log?.Invoke($"[cycle {cycleNumber}] 定時実行 第{runNumber}回『{framework.Goal.Title}』が" +
+                        $"今回分を達成し、次回待ちへ戻ります。{nextNote}");
+        }
+        else
+        {
+            Log?.Invoke($"[cycle {cycleNumber}] 長期ゴール『{framework.Goal.Title}』を達成しました。" +
+                        "全ステップ完了かつ完了条件を満たしたため、完了報告を出して待機へ戻ります。");
+        }
     }
 
     /// <summary>
@@ -1468,8 +1467,10 @@ public sealed partial class GoalCycleEngine
             DirectionCheck = draft?.DirectionCheck,
             RoadmapStepId = draft?.RoadmapStepId,
             RoadmapStepTitle = draft?.RoadmapStepTitle,
-            RoadmapNote = draft?.RoadmapNote,
-            LongTermGoalAchieved = draft?.LongTermGoalAchieved ?? false,
+            RoadmapNote = draft?.LongTermGoalAchieved == true && framework.Roadmap is { } roadmap
+                ? $"ロードマップ v{roadmap.Version}: ステップ {roadmap.CompletedCount}/{roadmap.Steps.Count} 完了" +
+                  "（中止のため長期ゴールの達成は未確定）"
+                : draft?.RoadmapNote,
             Attempts = new List<CycleAttempt>(cycle.Attempts),
             Phases = new List<PhaseRecord>(cycle.Phases),
             ProgressNote = "上司の介入で中止しました。次サイクルで改めて計画します。",

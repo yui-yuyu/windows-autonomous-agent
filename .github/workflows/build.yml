@@ -21,7 +21,17 @@ jobs:
         run: dotnet build -c Release
 
       - name: Test
-        run: dotnet test -c Release --no-build
+        id: test
+        # Microsoft.Testing.Platform の失敗詳細をジョブログにも出力する。
+        run: dotnet test -c Release --no-build -p:TestingPlatformShowTestsFailure=true
+
+      - name: Upload test diagnostics
+        if: failure() && steps.test.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-diagnostics
+          path: tests/*/bin/Release/**/TestResults/**
+          if-no-files-found: warn
 
       - name: Publish Agent.App (win-x64)
         run: dotnet publish src/Agent.App/Agent.App.csproj -c Release -r win-x64 --self-contained false -o publish

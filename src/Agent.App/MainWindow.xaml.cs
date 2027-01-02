@@ -2,8 +2,6 @@ using System.ComponentModel;
 using Agent.Core.Engine.Cycle;
 using Agent.Core.Engine.FrontDesk;
 using Agent.Core.Engine.Runners;
-using Agent.Runners.Dummy;
-using Agent.Runners.Maf;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 using Agent.Core.Settings;
@@ -15,15 +13,15 @@ namespace Agent.App;
 
 public partial class MainWindow : System.Windows.Window
 {
-    private readonly AgentSettings _settings = new();
-    private readonly AgentStateStore _store;
-    private readonly AgentState _state = new();
-    private readonly ToolSetup _toolSetup;
-    private readonly KnowledgeStore _knowledge;
+    private readonly AppRuntime _runtime;
+    private AgentSettings _settings => _runtime.Settings;
+    private AgentState _state => _runtime.State;
+    private ToolSetup _toolSetup => _runtime.Tools;
+    private KnowledgeStore _knowledge => _runtime.Knowledge;
+    private GoalCycleEngine _engine => _runtime.Engine;
+    private FrontDeskService _frontDesk => _runtime.FrontDesk;
+    private string _runnerName => _runtime.Selection.DisplayName;
     private bool _knowledgeCurating;
-    private readonly GoalCycleEngine _engine;
-    private readonly FrontDeskService _frontDesk;
-    private readonly string _runnerName;
     private bool _chatSending;
     // 窓口チャットのライブ更新用（Issue #28）: 応答待ちプレースホルダの状態。
     // プレースホルダは画面だけの表示で、状態ストアの会話履歴には保存しない
@@ -56,140 +54,17 @@ public partial class MainWindow : System.Windows.Window
     private readonly Dictionary<int, System.Windows.Controls.TreeViewItem> _livePhaseNodesByAttempt = new();
     private int _livePhaseDisplayedCount;
 
-    public MainWindow()
+    internal MainWindow(AppRuntime runtime)
     {
+        _runtime = runtime;
         InitializeComponent();
         SetRequestControlsEnabled(false);
 
-        _store = new AgentStateStore(_settings.StateFilePath);
-        // ツール台帳（tools.json）を読み込む。検証は OnLoaded で非同期に行い、
-        // ランナーは実行時点の検証結果を参照する（検証OKなツールだけが渡る）
-        _toolSetup = ToolSetup.Load();
-        // 共有ナレッジ（Issue #25）: 枠組み横断の知識ストア。ランナーと画面で
-        // 同じ実体を共有し、配布・書き込み・整理・表示を一貫させる
-        _knowledge = new KnowledgeStore(_settings.ResolvedKnowledgeRoot);
-        // 選択中プロバイダ（Azure 既定／Meta）の設定が揃っていれば MAF 実装、
-        // 無ければダミーにフォールバックする。Meta 選択時のキー欠落等は
-        // ModelConfigurationError としてランナー名に表示し、黙ってダミーで
-        // 動いている状態に気づけるようにする（Issue #46）
-        // 途中経過の通知先（計測・usage・圧縮・ナレッジ配布・診断等）は
-        // 組み立て側で生成してランナーへ注入し、購読もこちらで行う
-        // （Issue #53 続き）。計測ログファイルへの追記もこの観測先が担う
-        var observer = new RunnerEventHub(_settings.LogDirectory);
-        var useMaf = _settings.HasModelConfiguration;
-        RunnerSet runners = useMaf
-            ? MafRunnerFactory.Create(
-                _settings, observer, toolSetup: _toolSetup, knowledgeStore: _knowledge)
-            : DummyRunnerFactory.Create(observer, _knowledge, _settings, _toolSetup);
-        if (useMaf)
-        {
-            // 継続セッションの診断（復元失敗・保存失敗等）を画面にも出す
-            observer.DiagnosticLog += message => Dispatcher.Invoke(
-                () => StatusText.Text = $"状態: {message}");
-        }
-        _runnerName = useMaf
-            ? _settings.ResolvedModelProvider == ModelProvider.MetaModelApi
-                ? $"MAF（Meta Model API / {_settings.ResolvedMetaModel}）"
-                : "MAF（Azure OpenAI）"
-            : _settings.ModelConfigurationError is { } configurationError
-                ? $"ダミー（設定エラー: {configurationError}）"
-                : "ダミー";
-        // 利用側へは役割別インターフェースだけを渡す（Issue #53）。
-        // プランナー／ワーカーは枠組みごとのインスタンスのため、
-        // エンジンとブリッジへはレジストリを渡し、対象枠組みのものを
-        // 都度取得させる。検証者・整理役はそれぞれ直接渡し、
-        // 途中経過イベントは観測先（RunnerEventHub）から購読する
-        _engine = new GoalCycleEngine(
-            frameworkRunners: runners.FrameworkRunners,
-            verifier: runners.Verifier,
-            curator: runners.Curator, runnerEvents: observer,
-            _state, _settings.ResolvedMaxFeasibilityRounds,
-            stagnationCycleLimit: _settings.ResolvedStagnationCycleLimit,
-            frameworksRoot: _settings.ResolvedFrameworksRoot, canRun: () => _store.CanSave);
-        // 窓口の枠組みツール（Phase C）: 状態への作用はブリッジ経由でエンジン／
-        // 状態ストアを通す。窓口ランナーの生成時に作用先を渡し、窓口セッションの
-        // 関数ツール（MAF）／ダミーのツール相当経路から使えるようにする
-        var frontActions = new FrontDeskActionBridge(
-            _engine, runners.FrameworkRunners, _settings.ResolvedWorkFolders.Summary);
-        var frontDeskRunner = runners.CreateFrontDesk(frontActions);
-        // 会話層（Phase C、汎用化は Issue #33）: 入口アダプタと作業層の仲介役。
-        // 画面チャットは入口の1実装（デバッグ・観測用）として登録し、
-        // 完了・確認待ち・エラー時の報告は依頼を受けた入口へ配達される
-        // 受信箱・送信箱の状態遷移ごとに保存し、処理途中で落ちても
-        // 未処理・未配達を再起動後に再開できるようにする（Issue #41）
-        _frontDesk = new FrontDeskService(
-            frontDeskRunner, _engine, frontActions, persistAsync: SaveStateAsync);
-        _frontDesk.RegisterAdapter(new ScreenConversationAdapter(
-            (_, _) => Dispatcher.BeginInvoke(RefreshChatList)));
-        _frontDesk.ReportDelivered += delivered => Dispatcher.BeginInvoke(async () =>
-        {
-            RefreshChatList();
-            StatusText.Text = delivered.Kind switch
-            {
-                ReportDeliveryKind.Completed =>
-                    $"状態: 『{delivered.Framework?.Goal.Title}』が完了し、窓口へ報告しました",
-                ReportDeliveryKind.AttentionRequired =>
-                    $"状態: 確認待ち - {delivered.Report?.EscalationReason}",
-                _ => StatusText.Text,
-            };
-            await SaveStateAsync();
-        });
-        // 窓口チャットのライブ更新: ツール呼び出し中であることをプレースホルダへ反映する
-        observer.FrontDeskToolCalled += info => Dispatcher.BeginInvoke(
-            () => OnFrontDeskToolCalled(info));
-        _engine.ReportProduced += OnReportProduced;
-        _engine.Log += message => Dispatcher.Invoke(
-            () => StatusText.Text = $"状態: {message}");
-        // ライブ更新: フェーズ遷移・ステップ記録・トークン途中経過を即時反映する
-        _engine.PhaseChanged += info => Dispatcher.BeginInvoke(() => OnPhaseChanged(info));
-        _engine.StepRecorded += info => Dispatcher.BeginInvoke(() => OnLiveStepRecorded(info));
-        _engine.PhaseRecorded += info => Dispatcher.BeginInvoke(() => OnPhaseRecorded(info));
-        _engine.TokenUsageUpdated += info => Dispatcher.BeginInvoke(() => OnTokenUsageProgress(info));
-        _engine.CompactionRecorded += info => Dispatcher.BeginInvoke(() => OnCompactionRecorded(info));
-        // 枠組みの登録簿が変わったら（窓口ツール・画面操作のどちらでも）一覧と表示を揃える
-        _engine.FrameworkChanged += () => Dispatcher.BeginInvoke(RefreshFrameworkViews);
-        // 定時実行の発火・キュー変化をスケジュールタブへ反映し、状態へ保存する
-        // （発火済み予定時刻と実行キューは再起動後も引き継ぐ。Issue #32）
-        _engine.ScheduleChanged += () => Dispatcher.BeginInvoke(async () =>
-        {
-            RefreshScheduleViews();
-            await SaveStateAsync();
-        });
-        // 常駐ループの稼働状態（Issue #31）: 開始ボタンは無く、状態表示とトレイで
-        // 「動いている／なぜ止まっているか」が分かるようにする。制御は窓口経由
-        _engine.RunStateChanged += _ => Dispatcher.BeginInvoke(UpdateRunStateText);
-        _engine.LoopFailed += message => Dispatcher.BeginInvoke(() =>
-        {
-            UpdateRunStateText();
-            StatusText.Text = $"状態: エラーで停止しました - {message}" +
-                              "（窓口チャットで再開を指示すると再起動します）";
-            _trayIcon?.ShowBalloonTip(5000, "エラーで停止しました",
-                $"{message}（窓口チャットで再開を指示してください）",
-                System.Windows.Forms.ToolTipIcon.Error);
-        });
-        // 共有ナレッジの配布を「直近の配布」一覧へ流す（どの役割に何が渡ったかの可視化）
-        _engine.KnowledgeDistributed += info => Dispatcher.BeginInvoke(
-            () => OnKnowledgeDistributed(info));
         // 経過時間の定期更新（イベントが無い間も固まって見えないようにする）
         _elapsedTimer = new System.Windows.Threading.DispatcherTimer
         {
             Interval = TimeSpan.FromSeconds(1),
         };
-        _elapsedTimer.Tick += (_, _) =>
-        {
-            if (_liveCycleActive)
-            {
-                UpdateLiveStatusText();
-            }
-            if (_chatPlaceholderVisible)
-            {
-                UpdateChatPlaceholder();
-            }
-        };
-        // 窓口チャットはサイクル停止中も使うため、タイマーは常時回す
-        // （Tick 側で表示対象が無い場合は何もしない）
-        _elapsedTimer.Start();
-
         // トレイ常駐の土台: 最小化=トレイ格納、閉じる=確認ダイアログを経て
         // 完全終了（Window_Closing）。トレイメニューからの終了も維持する
         _trayIcon = new System.Windows.Forms.NotifyIcon
@@ -202,7 +77,7 @@ public partial class MainWindow : System.Windows.Window
         menu.Items.Add("開く", null, (_, _) => ShowFromTray());
         menu.Items.Add("終了", null, (_, _) =>
         {
-            if (_store.CanSave)
+            if (_runtime.CanSave)
             {
                 ExitApp();
             }
@@ -211,17 +86,18 @@ public partial class MainWindow : System.Windows.Window
                 Close(); // 保存保留時はトレイからも終了確認を通す
             }
         });
-        StateChanged += Window_StateChanged;
         _trayIcon.ContextMenuStrip = menu;
         _trayIcon.DoubleClick += (_, _) => ShowFromTray();
 
-
-        Loaded += OnLoaded;
+        // XAML と通知先（トレイ・タイマー）がすべて揃ってから購読する。
+        SubscribeEvents();
+        _elapsedTimer.Start();
     }
 
     /// <summary>起動時に前回の状態を復元する。壊れていても新規状態で起動し、落とさない。</summary>
     private async void OnLoaded(object sender, System.Windows.RoutedEventArgs e)
     {
+        Loaded -= OnLoaded;
         // ツールの起動時検証（存在チェック＋バージョン確認）。失敗しても起動は継続する
         try
         {
@@ -231,10 +107,11 @@ public partial class MainWindow : System.Windows.Window
         {
             ToolsStatusText.Text = $"ツール: 検証に失敗しました - {ex.Message}";
         }
-        RefreshToolsStatus();
+        TryRefresh(RefreshToolsStatus);
 
-        var loaded = await _store.LoadAsync();
-        CopyStateInto(_state, loaded.State);
+        if (_exitRequested) return;
+        var loaded = await _runtime.RestoreAsync();
+        if (_exitRequested) return;
         _stateRestored = loaded.Status == StateLoadStatus.Restored && loaded.State.Frameworks.Count > 0;
         _stateLoadNotice = loaded.Status switch
         {
@@ -246,7 +123,7 @@ public partial class MainWindow : System.Windows.Window
             _ => null,
         };
         StatusText.ToolTip = _stateLoadNotice;
-        RefreshFromState();
+        TryRefresh(RefreshFromState);
         if (!_engine.CanRun)
         {
             SaveWarning.Text = SaveBlockedWarning;
@@ -255,14 +132,8 @@ public partial class MainWindow : System.Windows.Window
             return;
         }
         SetRequestControlsEnabled(true);
-        // 永続受信箱・送信箱の未処理・未配達を再開する（Issue #41）。
-        // 画面表示を止めないため待たずに回し、返答・報告は
-        // アダプタ投稿と ReportDelivered 経由で画面へ反映される
-        _ = _frontDesk.ResumePendingAsync();
-        // 常駐ループを開始する（Issue #31）。未完了ゴールがあれば自動で回り、
-        // 無ければ待機するだけ。一時停止中だった場合は停止したままになる
-        _engine.StartLoop();
-        UpdateRunStateText();
+        _runtime.Start();
+        TryRefresh(UpdateRunStateText);
     }
 
     private void SetRequestControlsEnabled(bool enabled)
@@ -270,32 +141,6 @@ public partial class MainWindow : System.Windows.Window
         ChatInputBox.IsEnabled = ChatSendButton.IsEnabled = enabled;
         GoalTitleBox.IsEnabled = AddGoalButton.IsEnabled = enabled;
         KnowledgeCurateButton.IsEnabled = enabled;
-    }
-
-    private static void CopyStateInto(AgentState target, AgentState source)
-    {
-        target.Frameworks.Clear();
-        target.Frameworks.AddRange(source.Frameworks);
-        target.ActiveFrameworkId = source.ActiveFrameworkId;
-        target.TotalInputTokens = source.TotalInputTokens;
-        target.TotalOutputTokens = source.TotalOutputTokens;
-        target.TotalTokens = source.TotalTokens;
-        target.TotalCachedReadTokens = source.TotalCachedReadTokens;
-        target.TotalCacheWriteTokens = source.TotalCacheWriteTokens;
-        target.ChatHistory.Clear();
-        target.ChatHistory.AddRange(source.ChatHistory);
-        target.ConversationChannels.Clear();
-        target.ConversationChannels.AddRange(source.ConversationChannels);
-        target.IsPaused = source.IsPaused;
-        target.Schedules.Clear();
-        target.Schedules.AddRange(source.Schedules);
-        target.ScheduleQueue.Clear();
-        target.ScheduleQueue.AddRange(source.ScheduleQueue);
-        target.InboxEvents.Clear();
-        target.InboxEvents.AddRange(source.InboxEvents ?? new());
-        target.OutboxMessages.Clear();
-        target.OutboxMessages.AddRange(source.OutboxMessages ?? new());
-        target.LastUpdatedAt = source.LastUpdatedAt;
     }
 
     /// <summary>アクティブな枠組み（無ければ null）。画面の報告・ツリーはこれを表示する。</summary>
@@ -482,8 +327,8 @@ public partial class MainWindow : System.Windows.Window
         {
             StatusText.Text = $"状態: 切り替えられませんでした - {ex.Message}";
         }
-        RefreshFrameworkViews();
-        await SaveStateAsync();
+        TryRefresh(RefreshFrameworkViews);
+        await _runtime.SaveStateAsync();
     }
 
     private async void ArchiveFrameworkButton_Click(object sender, System.Windows.RoutedEventArgs e)
@@ -502,8 +347,8 @@ public partial class MainWindow : System.Windows.Window
         {
             StatusText.Text = $"状態: アーカイブできませんでした - {ex.Message}";
         }
-        RefreshFrameworkViews();
-        await SaveStateAsync();
+        TryRefresh(RefreshFrameworkViews);
+        await _runtime.SaveStateAsync();
     }
 
     private async void AddGoalButton_Click(object sender, System.Windows.RoutedEventArgs e)
@@ -523,8 +368,8 @@ public partial class MainWindow : System.Windows.Window
                   : "（自動で作業が始まります。目的の深掘りは窓口チャットでどうぞ）")
             : $"状態: 新しい長期ゴール『{framework.Goal.Title}』を下書きとして登録しました" +
               "（切り替えると作業が始まります。目的の深掘りは窓口チャットでどうぞ）";
-        RefreshFrameworkViews();
-        await SaveStateAsync();
+        TryRefresh(RefreshFrameworkViews);
+        await _runtime.SaveStateAsync();
     }
 
     /// <summary>報告リストの1行分。表示文字列は都度組み立てる（確認待ち→対応済みの変化を反映するため）。</summary>
@@ -893,20 +738,20 @@ public partial class MainWindow : System.Windows.Window
     }
 
     private void GoalTree_SelectedItemChanged(
-        object sender, System.Windows.RoutedPropertyChangedEventArgs<object> e)
+        object sender, System.Windows.RoutedPropertyChangedEventArgs<object> e) => TryRefresh(() =>
     {
         TreeDetailText.Text = (GoalTree.SelectedItem as System.Windows.Controls.TreeViewItem)?.Tag as string
                               ?? "ツリーでノードを選択すると詳細が表示されます。";
-    }
+    });
 
-    private void ReportsList_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    private void ReportsList_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e) => TryRefresh(() =>
     {
         var report = (ReportsList.SelectedItem as ReportListItem)?.Report;
         DetailText.Text = report is null
             ? "報告を選択すると詳細が表示されます。"
             : FormatReportDetail(report, ActiveFw);
         UpdateResponseButtons(report);
-    }
+    });
 
     /// <summary>応答ボタンは「確認待ち中の報告を選択している」ときだけ有効にする。</summary>
     private void UpdateResponseButtons(CycleReport? report)
@@ -937,16 +782,19 @@ public partial class MainWindow : System.Windows.Window
             StatusText.Text = $"状態: 応答を処理できませんでした - {ex.Message}";
             return;
         }
-        ResponseNoteBox.Text = string.Empty;
-        RefreshFrameworkCombo();
-        ReportsList.Items.Refresh();
-        DetailText.Text = FormatReportDetail(report, ActiveFw);
-        RefreshGoalTree();
-        UpdateResponseButtons(report);
-        UpdateTrayText();
-        StatusText.Text = $"状態: サイクル {report.CycleNumber} へ「{SupervisorResponseLabel(kind)}」と応答しました";
+        TryRefresh(() =>
+        {
+            ResponseNoteBox.Text = string.Empty;
+            RefreshFrameworkCombo();
+            ReportsList.Items.Refresh();
+            DetailText.Text = FormatReportDetail(report, ActiveFw);
+            RefreshGoalTree();
+            UpdateResponseButtons(report);
+            UpdateTrayText();
+            StatusText.Text = $"状態: サイクル {report.CycleNumber} へ「{SupervisorResponseLabel(kind)}」と応答しました";
+        });
         // 応答も状態として保存する（確認待ち解除と応答履歴を永続化）
-        await SaveStateAsync();
+        await _runtime.SaveStateAsync();
     }
 
     /// <summary>
@@ -1092,19 +940,19 @@ public partial class MainWindow : System.Windows.Window
         {
             var result = await _frontDesk.SendAsync(text);
             _chatPlaceholderVisible = false;
-            RefreshChatList();
+            TryRefresh(RefreshChatList);
             if (result.FrameworkChanged)
             {
-                RefreshFrameworkViews();
+                TryRefresh(RefreshFrameworkViews);
             }
             else
             {
-                RefreshGoalTree();
+                TryRefresh(RefreshGoalTree);
                 UpdateTokenUsageDisplay();
             }
             if (result.AppliedResponse is { } kind && result.RespondedReport is { } responded)
             {
-                RefreshAfterSupervisorResponse();
+                TryRefresh(RefreshAfterSupervisorResponse);
                 StatusText.Text = $"状態: チャットから サイクル {responded.CycleNumber} へ" +
                                   $"「{SupervisorResponseLabel(kind)}」と応答しました";
             }
@@ -1113,7 +961,7 @@ public partial class MainWindow : System.Windows.Window
         {
             // プレースホルダを残さず、エラー表示へ置き換える（履歴には保存しない）
             _chatPlaceholderVisible = false;
-            RefreshChatList();
+            TryRefresh(RefreshChatList);
             ChatList.Items.Add(
                 $"[{DateTimeOffset.Now:HH:mm}] 窓口: （送信に失敗しました: {ex.Message}）");
             ChatList.ScrollIntoView(ChatList.Items[^1]);
@@ -1126,7 +974,7 @@ public partial class MainWindow : System.Windows.Window
             ChatInputBox.IsEnabled = true;
             ChatInputBox.Focus();
         }
-        await SaveStateAsync();
+        await _runtime.SaveStateAsync();
     }
 
     private async void ApproveButton_Click(object sender, System.Windows.RoutedEventArgs e)
@@ -1542,7 +1390,7 @@ public partial class MainWindow : System.Windows.Window
     }
 
     private void KnowledgeList_SelectionChanged(
-        object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+        object sender, System.Windows.Controls.SelectionChangedEventArgs e) => TryRefresh(() =>
     {
         if (KnowledgeList.SelectedItem is KnowledgeListItem item)
         {
@@ -1556,7 +1404,7 @@ public partial class MainWindow : System.Windows.Window
                 KnowledgeDetailText.Text = $"読み込みに失敗しました: {ex.Message}";
             }
         }
-    }
+    });
 
     private void KnowledgeRefreshButton_Click(object sender, System.Windows.RoutedEventArgs e)
     {
@@ -1601,7 +1449,7 @@ public partial class MainWindow : System.Windows.Window
             StatusText.Text = "状態: ナレッジ整理が完了しました（変更は更新履歴 history.md に記録済み）";
             RefreshKnowledgeList();
             UpdateTokenUsageDisplay();
-            await SaveStateAsync();
+            await _runtime.SaveStateAsync();
         }
         catch (Exception ex)
         {
@@ -1634,23 +1482,9 @@ public partial class MainWindow : System.Windows.Window
         RefreshKnowledgeList();
     }
 
-    /// <summary>状態を保存する。失敗してもアプリは落とさず、ステータスに表示する。</summary>
-    private async Task<StateSaveResult> SaveStateAsync()
+    private void OnReportProduced(CycleReport report)
     {
-        try
-        {
-            return await _store.SaveAsync(_state);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            Dispatcher.Invoke(() => StatusText.Text = $"状態: 状態の保存に失敗しました - {ex.Message}");
-            return StateSaveResult.Failed;
-        }
-    }
-
-    private async void OnReportProduced(CycleReport report)
-    {
-        Dispatcher.Invoke(() =>
+        InvokeDisplay(() =>
         {
             // 「実行中」ノードは正式な報告に置き換わるため、ライブ参照を落としてから組み直す
             _liveCycleActive = false;
@@ -1682,8 +1516,6 @@ public partial class MainWindow : System.Windows.Window
                     System.Windows.Forms.ToolTipIcon.Warning);
             }
         });
-        // サイクル完了ごとに状態を保存する
-        await SaveStateAsync();
     }
 
     // ===== 設定画面 =====
@@ -1758,7 +1590,7 @@ public partial class MainWindow : System.Windows.Window
             _engine.RunState, _liveCycleActive, _chatSending);
         var result = System.Windows.MessageBox.Show(
             this,
-            _store.CanSave
+            _runtime.CanSave
                 ? ExitConfirmation.BuildMessage(workInProgress, ActiveFw?.Goal.Title)
                 : SaveBlockedWarning + "\n\n終了しますか？",
             "終了の確認",
@@ -1789,8 +1621,9 @@ public partial class MainWindow : System.Windows.Window
             return;
         }
         _exitRequested = true;
-        await _engine.StopLoopAsync();
-        await SaveStateAsync();
+        await _runtime.StopAsync();
+        _elapsedTimer.Stop();
+        UnsubscribeEvents();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
         System.Windows.Application.Current.Shutdown();

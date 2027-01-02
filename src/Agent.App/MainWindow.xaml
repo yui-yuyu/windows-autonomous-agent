@@ -76,8 +76,7 @@
                     <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
 
-                <ListBox Grid.Column="0" x:Name="ReportsList" Margin="0,0,8,0"
-                         SelectionChanged="ReportsList_SelectionChanged" />
+                <ListBox Grid.Column="0" x:Name="ReportsList" Margin="0,0,8,0" />
 
                 <Grid Grid.Column="1">
                     <Grid.RowDefinitions>
@@ -147,8 +146,7 @@
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
 
-                    <TreeView Grid.Column="0" x:Name="GoalTree" Margin="0,0,8,0"
-                              SelectedItemChanged="GoalTree_SelectedItemChanged" />
+                    <TreeView Grid.Column="0" x:Name="GoalTree" Margin="0,0,8,0" />
 
                     <Grid Grid.Column="1">
                         <Grid.RowDefinitions>
@@ -223,8 +221,7 @@
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
 
-                        <ListBox Grid.Column="0" x:Name="KnowledgeList" Margin="0,0,8,0"
-                                 SelectionChanged="KnowledgeList_SelectionChanged" />
+                        <ListBox Grid.Column="0" x:Name="KnowledgeList" Margin="0,0,8,0" />
 
                         <Grid Grid.Column="1">
                             <Grid.RowDefinitions>

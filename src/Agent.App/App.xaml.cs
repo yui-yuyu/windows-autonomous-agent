@@ -18,6 +18,8 @@ public partial class App : System.Windows.Application
         // 実環境変数が優先され、.env の値で上書きされることはない。
         DotEnv.ApplyToProcessEnvironment();
         base.OnStartup(e);
+        MainWindow = new MainWindow(new AppRuntime());
+        MainWindow.Show();
     }
 
     private void OnDispatcherUnhandledException(

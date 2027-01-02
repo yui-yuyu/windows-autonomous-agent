@@ -5,7 +5,7 @@ namespace Agent.Core.Tools;
 
 /// <summary>
 /// ファイル基本ツール（ネイティブ実装）。
-/// 一覧／読み（行範囲の部分読み込み対応）／書き／正規表現置換を提供する。
+/// 一覧／読み（行範囲の部分読み込み対応）／書き／コピー／正規表現置換を提供する。
 /// 移動・削除は承認必須のため次段階で追加する。
 ///
 /// アクセス範囲（Issue #35、置き場所は Issue #39）:
@@ -321,6 +321,27 @@ public sealed class FileTools
         var replaced = regex.Replace(content, replacement);
         await File.WriteAllTextAsync(full, replaced, cancellationToken);
         return count;
+    }
+
+    /// <summary>単一ファイルを上書きコピーし、実際の保存先の絶対パスを返す。</summary>
+    public string CopyFile(string sourcePath, string destinationPath)
+    {
+        var source = ResolveReadable(sourcePath);
+        var destination = ResolveWritable(destinationPath);
+        // 別の対象フォルダへの相対指定で、振り替え先に .. が残る場合も検査する。
+        if (_ownFolder is not null
+            && destination != ResolvePath(destinationPath)
+            && !IsUnderPath(Path.GetFullPath(destination), _ownFolder))
+        {
+            throw Forbidden(destinationPath);
+        }
+        if (Directory.Exists(source) || Directory.Exists(destination))
+        {
+            throw new InvalidOperationException("コピー元とコピー先にはファイルを指定してください。");
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        File.Copy(source, destination, overwrite: true);
+        return destination;
     }
 
     /// <summary>テキストを書き出し、実際に保存した絶対パスを返す。</summary>

@@ -1,3 +1,4 @@
+using Agent.Core.Tools;
 using Agent.Core.State;
 
 namespace Agent.Tests;
@@ -65,6 +66,44 @@ public class ScheduleTests
         Assert.DoesNotContain("予定しました", reply);
         Assert.Empty(agent.Engine.State.Frameworks);
         Assert.Empty(agent.Engine.State.Schedules);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("once")]
+    public async Task AddScheduleToolRegistersDatedOnce(string? recurrence)
+    {
+        using var agent = new TestAgent(clock: () => Monday);
+        var bridge = new FrontDeskActionBridge(agent.Engine, agent.Runners.FrameworkRunners);
+        var tool = new AddScheduleTool(bridge, null);
+        var reply = await tool.AddScheduleAsync("予定", onceAt: "2026-12-15 09:00",
+            recurrence: recurrence, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Contains("予定しました", reply);
+        var schedule = Assert.Single(agent.Engine.State.Schedules);
+        Assert.Equal(ScheduleRecurrence.Once, schedule.Recurrence);
+        Assert.Equal(Monday.AddDays(1), schedule.OnceAt);
+        Assert.Empty(schedule.DaysOfWeek);
+    }
+
+    [Theory]
+    [InlineData(null, ScheduleRecurrence.Weekly)]
+    [InlineData("weekly", ScheduleRecurrence.Weekly)]
+    [InlineData("once", ScheduleRecurrence.Once)]
+    public async Task AddScheduleToolRegistersWeekdayAndTime(string? recurrence, ScheduleRecurrence expected)
+    {
+        using var agent = new TestAgent(clock: () => Monday);
+        var bridge = new FrontDeskActionBridge(agent.Engine, agent.Runners.FrameworkRunners);
+        var tool = new AddScheduleTool(bridge, null);
+        var reply = await tool.AddScheduleAsync("予定", daysOfWeek: "火", timeOfDay: "10:30",
+            recurrence: recurrence, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Contains("予定しました", reply);
+        var schedule = Assert.Single(agent.Engine.State.Schedules);
+        Assert.Equal(expected, schedule.Recurrence);
+        Assert.Null(schedule.OnceAt);
+        Assert.Equal(DayOfWeek.Tuesday, Assert.Single(schedule.DaysOfWeek));
+        Assert.Equal("10:30", schedule.TimeOfDay);
     }
 
     [Fact]

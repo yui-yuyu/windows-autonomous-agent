@@ -207,6 +207,7 @@ public sealed class GoalFramework
     /// </summary>
     public Roadmap? Roadmap { get; set; }
 
+    public ExecutionCheckpoint? Execution { get; set; }
     public List<ShortTermGoal> ShortTermGoals { get; set; } = new();
     public List<BacklogItem> Backlog { get; set; } = new();
     public List<CycleReport> Reports { get; set; } = new();

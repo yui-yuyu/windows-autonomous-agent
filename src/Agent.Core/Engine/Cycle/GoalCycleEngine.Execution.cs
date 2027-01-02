@@ -6,6 +6,21 @@ namespace Agent.Core.Engine.Cycle;
 
 public sealed partial class GoalCycleEngine
 {
+    private async Task SaveExecutionAsync()
+    {
+        if (_persistExecution is not null && await _persistExecution() != Agent.Core.State.StateSaveResult.Saved)
+            throw new IOException("実行チェックポイントを保存できませんでした。");
+    }
+
+    private static void EndExecution(CycleExecutionContext cycle, ExecutionStatus status, bool published = false)
+    {
+        if (cycle.SelectedGoal is not { } goal || cycle.Framework.Execution is not { Status: ExecutionStatus.Running } run)
+            return;
+        if (!published && goal.Status == ShortTermGoalStatus.Running)
+            goal.Status = status == ExecutionStatus.Cancelled ? ShortTermGoalStatus.Cancelled : ShortTermGoalStatus.Failed;
+        cycle.Framework.Execution = run with { Status = status, Stage = published ? ExecutionStage.Published : run.Stage };
+    }
+
     internal sealed record GoalExecution(
         ExecutionResult Execution, List<GoalFeasibilityRecord> FeasibilityRecords, bool FeasibilityExhausted);
 
@@ -31,6 +46,17 @@ public sealed partial class GoalCycleEngine
         // （申告ターンは試行として数えない）。
         while (true)
         {
+            if (framework.Execution is { Status: ExecutionStatus.Running } run)
+            {
+                framework.Execution = run with { Stage = ExecutionStage.Executing,
+                    AttemptId = feasibilityRounds == 0 ? run.AttemptId : Guid.NewGuid() };
+                await SaveExecutionAsync();
+                cancellationToken.ThrowIfCancellationRequested();
+                if (framework.Status != GoalFrameworkStatus.Active || framework.Id != run.FrameworkId
+                    || framework.Goal.Status != LongTermGoalStatus.Active || goal.Id != run.GoalId
+                    || framework.Goal.Version != run.GoalVersion || framework.CurrentScheduleRunNumber != run.ScheduleRunNumber)
+                    throw new InvalidOperationException("実行対象が変更されました。");
+            }
             SetPhase(cycle, CyclePhase.Executing, 1);
             var executingTiming = BeginPhaseTiming();
             execution = await _frameworkRunners.WorkerFor(framework).ExecuteAsync(

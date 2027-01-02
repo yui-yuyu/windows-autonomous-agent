@@ -54,7 +54,8 @@ internal sealed class AppRuntime
             curator: runners.Curator, runnerEvents: Observer,
             State, Settings.ResolvedMaxFeasibilityRounds,
             stagnationCycleLimit: Settings.ResolvedStagnationCycleLimit,
-            frameworksRoot: Settings.ResolvedFrameworksRoot, canRun: () => _store.CanSave);
+            frameworksRoot: Settings.ResolvedFrameworksRoot, canRun: () => _store.CanSave,
+            persistExecution: SaveStateAsync);
         // 窓口の枠組みツール（Phase C）: 状態への作用はブリッジ経由でエンジン／
         // 状態ストアを通す。窓口ランナーの生成時に作用先を渡し、窓口セッションの
         // 関数ツール（MAF）／ダミーのツール相当経路から使えるようにする

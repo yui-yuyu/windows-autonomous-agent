@@ -39,7 +39,16 @@ public sealed partial class GoalCycleEngine
         string? roadmapRevisionNote = null;
         string? blockedRevisionText = null;
 
-        if (framework.PendingRetryGoalId is { } retryGoalId)
+        if (framework.Execution is { Status: ExecutionStatus.Interrupted } interrupted)
+        {
+            blockedRevisionText = interrupted.BlockedRevision;
+            roadmapRevisionNote = interrupted.RevisionNote;
+            goal = framework.ShortTermGoals.Single(g => g.Id == interrupted.GoalId);
+            goal.Status = ShortTermGoalStatus.Running;
+            cycle.GoalTitle = goal.Title;
+            Log?.Invoke($"[cycle {cycleNumber}] 実行前に中断した短期ゴール『{goal.Title}』を再開");
+        }
+        else if (framework.PendingRetryGoalId is { } retryGoalId)
         {
             // やり直し: 提案をやり直さず、同じ短期ゴールを再実行する
             goal = framework.ShortTermGoals.FirstOrDefault(g => g.Id == retryGoalId)

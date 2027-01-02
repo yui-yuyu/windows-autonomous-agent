@@ -315,6 +315,8 @@ public sealed partial class GoalCycleEngine
         {
             SetPhase(cycle, CyclePhase.Completed);
         }
+        EndExecution(cycle, report.Outcome == ShortTermGoalStatus.Completed
+            ? ExecutionStatus.Completed : ExecutionStatus.Failed, published: true);
         ReportProduced?.Invoke(report);
         if (escalation is not null)
         {

@@ -8,6 +8,7 @@ using Agent.Core.Engine.Runners.Worker;
 using Agent.Core.Knowledge;
 using Agent.Core.Models;
 using Agent.Core.Tools;
+using Agent.Core.State;
 
 namespace Agent.Core.Engine.Cycle;
 
@@ -87,6 +88,7 @@ public sealed partial class GoalCycleEngine
     internal sealed class CycleExecutionContext(GoalFramework framework, CancellationTokenSource cancellation)
     {
         public GoalFramework Framework { get; } = framework;
+        public ShortTermGoal? SelectedGoal { get; set; }
         public int CycleNumber { get; } = framework.CycleCount + 1;
         public DateTimeOffset StartedAt { get; } = DateTimeOffset.Now;
         public ReportResult? Draft { get; set; }
@@ -157,6 +159,7 @@ public sealed partial class GoalCycleEngine
     private EngineRunState _runState = EngineRunState.Waiting;
     private string? _loopError;
 
+    private readonly Func<Task<StateSaveResult>>? _persistExecution;
     private readonly Func<bool>? _canRun;
     public bool CanRun => _canRun?.Invoke() ?? true;
 
@@ -165,9 +168,11 @@ public sealed partial class GoalCycleEngine
         ICuratorRunner curator, IRunnerEvents runnerEvents,
         AgentState state, int maxFeasibilityRounds = 2,
         Func<DateTimeOffset>? clock = null, int stagnationCycleLimit = 5,
-        string? frameworksRoot = null, Func<bool>? canRun = null)
+        string? frameworksRoot = null, Func<bool>? canRun = null,
+        Func<Task<StateSaveResult>>? persistExecution = null)
     {
         _canRun = canRun;
+        _persistExecution = persistExecution;
         _frameworkRunners = frameworkRunners
             ?? throw new ArgumentNullException(nameof(frameworkRunners));
         _verifier = verifier ?? throw new ArgumentNullException(nameof(verifier));
@@ -373,7 +378,8 @@ public sealed partial class GoalCycleEngine
     /// 維持される。別の枠組みに残った確認待ちは、その枠組みへ戻るまで待機する。
     /// </summary>
     public bool IsAwaitingSupervisorResponse =>
-        _state.ActiveFramework?.PendingAttentionCycleNumber is not null;
+        _state.ActiveFramework is { } active && (active.PendingAttentionCycleNumber is not null
+            || (ExecutionRecovery.NeedsRecovery(active) && !ExecutionRecovery.CanResume(_state, active)));
 
     /// <summary>アクティブな枠組みの確認待ち中の報告（なければ null）。</summary>
     public CycleReport? PendingAttentionReport =>
@@ -758,10 +764,16 @@ public sealed partial class GoalCycleEngine
     /// </summary>
     public async Task<CycleReport> RunOneCycleAsync(CancellationToken cancellationToken = default)
     {
+        if (!CanRun || IsCycleRunning)
+            throw new InvalidOperationException("現在サイクルを開始できません。");
         var framework = PrepareCycleFramework();
         var cycleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var cycle = new CycleExecutionContext(framework, cycleCts);
-        _activeCycle = cycle;
+        if (Interlocked.CompareExchange(ref _activeCycle, cycle, null) is not null)
+        {
+            cycle.Release();
+            throw new InvalidOperationException("別のサイクルが実行中です。");
+        }
         try
         {
             return await RunOneCycleCoreAsync(cycle, cycleCts.Token);
@@ -772,15 +784,29 @@ public sealed partial class GoalCycleEngine
             if (reason is not null && !cancellationToken.IsCancellationRequested)
                 return BuildSupervisorCancelledReport(cycle, reason);
 
+            EndExecution(cycle, ExecutionStatus.Cancelled);
             if (cycle.Draft is not null)
                 CommitCycle(cycle, cycle.Draft.Usage, report: null);
             throw;
         }
+        catch
+        {
+            EndExecution(cycle, ExecutionStatus.Failed);
+            throw;
+        }
         finally
         {
-            cycle.TryClose(out _); // 例外終了時も、取得済みの参照からの新規受付を防ぐ。
-            _activeCycle = null;
-            cycle.Release();
+            cycle.TryClose(out _);
+            try
+            {
+                if (cycle.SelectedGoal is not null)
+                    await SaveExecutionAsync();
+            }
+            finally
+            {
+                _activeCycle = null;
+                cycle.Release();
+            }
         }
     }
 
@@ -801,6 +827,8 @@ public sealed partial class GoalCycleEngine
         {
             throw new InvalidOperationException("長期ゴールは達成済みです。これ以上サイクルは実行しません。");
         }
+        if (ExecutionRecovery.NeedsRecovery(framework) && !ExecutionRecovery.CanResume(_state, framework))
+            throw new InvalidOperationException("中断した短期ゴールの操作結果が不明です。上司の確認が必要です。");
         if (framework.Status != GoalFrameworkStatus.Active)
         {
             // 下書き・休止中の枠組みがアクティブに指定されている場合は
@@ -819,13 +847,27 @@ public sealed partial class GoalCycleEngine
     private async Task<CycleReport> RunOneCycleCoreAsync(
         CycleExecutionContext cycle, CancellationToken cancellationToken)
     {
+        var framework = cycle.Framework;
+        var resume = framework.Execution is { Status: ExecutionStatus.Interrupted } prior ? prior : null;
         var plan = await PrepareGoalAsync(cycle, cancellationToken);
+        cycle.SelectedGoal = plan.Goal;
+        framework.Execution = new ExecutionCheckpoint(framework.Id, framework.Goal.Version, plan.Goal.Id,
+            cycle.CycleNumber, resume?.RunId ?? Guid.NewGuid(), Guid.NewGuid(),
+            framework.CurrentScheduleRunNumber, ExecutionStage.Planned, ExecutionStatus.Running,
+            BlockedRevision: plan.BlockedRevision, RevisionNote: plan.RevisionNote);
+        await SaveExecutionAsync();
         var work = await ExecuteGoalAsync(cycle, plan.Goal, cancellationToken);
+        framework.Execution = framework.Execution with { Stage = ExecutionStage.DirectionChecking };
+        await SaveExecutionAsync();
         var outcome = await CheckDirectionAsync(cycle, plan.Goal, work, cancellationToken);
         cycle.Draft = DraftReport(cycle, plan, outcome);
         cancellationToken.ThrowIfCancellationRequested();
+        framework.Execution = framework.Execution with { Stage = ExecutionStage.Evaluating };
+        await SaveExecutionAsync();
         cycle.Draft = await EvaluateReportAsync(cycle, plan, cycle.Draft, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
+        framework.Execution = framework.Execution with { Stage = ExecutionStage.Reporting };
+        await SaveExecutionAsync();
         cycle.Draft = await ReportToPlannerAsync(cycle, cycle.Draft, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         return PublishReport(cycle, cycle.Draft);
@@ -1310,6 +1352,7 @@ public sealed partial class GoalCycleEngine
         };
 
         CommitCycle(cycle, usage, report);
+        EndExecution(cycle, ExecutionStatus.Cancelled, published: true);
         SetPhase(cycle, CyclePhase.Completed);
         Log?.Invoke($"[cycle {cycleNumber}] 上司の介入により中止されました: {reason}");
         SafeInvoke(() => ReportProduced?.Invoke(report));
@@ -2080,6 +2123,9 @@ public sealed partial class GoalCycleEngine
                 var item = _state.ScheduleQueue[0];
                 var schedule = _state.FindSchedule(item.ScheduleId);
                 var framework = _state.FindFramework(item.FrameworkId);
+                if (framework is not null && framework.Status != GoalFrameworkStatus.Archived
+                    && ExecutionRecovery.NeedsRecovery(framework))
+                    return false;
                 _state.ScheduleQueue.RemoveAt(0);
                 if (schedule is null || framework is null
                     || framework.Status == GoalFrameworkStatus.Archived

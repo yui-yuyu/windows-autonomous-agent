@@ -157,6 +157,8 @@ public sealed class KnowledgeStore
 
     private readonly object _lock = new();
 
+    internal Action<string>? BeforeReplace { get; init; }
+
     public KnowledgeStore(string rootDirectory)
     {
         RootDirectory = string.IsNullOrWhiteSpace(rootDirectory)
@@ -183,6 +185,18 @@ public sealed class KnowledgeStore
         lock (_lock)
         {
             EnsureInitializedLocked();
+            if (!Path.Exists(IndexFilePath))
+            {
+                RegenerateIndexLocked();
+            }
+        }
+    }
+
+    private void InitializeIfEmptyLocked()
+    {
+        if (ListCategoryFilesLocked().Count == 0)
+        {
+            EnsureInitialized();
         }
     }
 
@@ -204,7 +218,6 @@ public sealed class KnowledgeStore
         {
             File.WriteAllText(HistoryFilePath, HistoryHeader, Encoding.UTF8);
         }
-        RegenerateIndexLocked();
     }
 
     /// <summary>目次情報の一覧（分類ファイルの現在の中身から毎回組み立てる）。</summary>
@@ -212,7 +225,7 @@ public sealed class KnowledgeStore
     {
         lock (_lock)
         {
-            EnsureInitializedLocked();
+            InitializeIfEmptyLocked();
             return ListCategoriesLocked();
         }
     }
@@ -242,7 +255,7 @@ public sealed class KnowledgeStore
     {
         lock (_lock)
         {
-            EnsureInitializedLocked();
+            InitializeIfEmptyLocked();
             var path = ResolveCategoryPathLocked(idOrTitle);
             return path is null ? null : ParseCategoryFile(path).Body;
         }
@@ -253,7 +266,7 @@ public sealed class KnowledgeStore
     {
         lock (_lock)
         {
-            EnsureInitializedLocked();
+            InitializeIfEmptyLocked();
             var path = ResolveCategoryPathLocked(idOrTitle);
             return path is null ? null : File.ReadAllText(path);
         }
@@ -272,7 +285,7 @@ public sealed class KnowledgeStore
     {
         lock (_lock)
         {
-            EnsureInitializedLocked();
+            InitializeIfEmptyLocked();
             var categories = ListCategoriesLocked();
             var sections = new List<string>();
             var titles = new List<string>();
@@ -362,16 +375,20 @@ public sealed class KnowledgeStore
             }
             var parsed = ParseCategoryFile(path);
             var appended = content.Trim();
-            var existing = File.ReadAllText(path);
+            var existing = parsed.Text;
             var separator = existing.EndsWith("\n\n", StringComparison.Ordinal) ? string.Empty
             : existing.EndsWith('\n') ? "\n"
             : "\n\n";
-            File.AppendAllText(path, separator + appended + "\n", Encoding.UTF8);
-            AppendHistoryLocked(writer, parsed.Info, "追記",
-            string.IsNullOrWhiteSpace(summary) ? FirstLine(appended) : summary.Trim(),
-            $"追記した内容:\n\n````markdown\n{appended}\n````");
-            RegenerateIndexLocked();
-            return $"共有ナレッジ『{parsed.Info.Title}』へ追記しました（更新履歴に記録済み）。";
+            var retryKey = HashOf($"{parsed.Info.Id}\0{appended}\0{existing}");
+            if (File.ReadLines(HistoryFilePath).Contains($"<!-- append: {retryKey} -->"))
+            {
+                return FinishIndexLocked("同じ追記は記録済みです。");
+            }
+            var next = existing + separator + appended + "\n";
+            var marker = HashOf($"{parsed.Info.Id}\0{appended}\0{next}");
+            return CommitLocked(parsed.Info, existing, next, writer, "追記",
+                string.IsNullOrWhiteSpace(summary) ? FirstLine(appended) : summary.Trim(),
+                $"共有ナレッジ『{parsed.Info.Title}』へ追記しました（更新履歴に記録済み）。", marker);
         }
     }
 
@@ -393,17 +410,15 @@ public sealed class KnowledgeStore
             }
             var parsed = ParseCategoryFile(path);
             var body = (newBody ?? string.Empty).Trim();
-            if (body == parsed.Body.Trim())
+            var next = parsed.Header + body + "\n";
+            // 配布時に取り除かれる HTML コメントを含む更新の再試行も検出する。
+            if (body == parsed.Body.Trim() || next == parsed.Text)
             {
                 return $"共有ナレッジ『{parsed.Info.Title}』は変更が無いため、更新しませんでした。";
             }
-            File.WriteAllText(path, parsed.Header + body + "\n", Encoding.UTF8);
-            AppendHistoryLocked(writer, parsed.Info, "本文更新",
-            string.IsNullOrWhiteSpace(summary) ? "本文を置き換え" : summary.Trim(),
-            $"変更前の本文:\n\n````markdown\n{parsed.Body.Trim()}\n````\n\n" +
-            $"変更後の本文:\n\n````markdown\n{body}\n````");
-            RegenerateIndexLocked();
-            return $"共有ナレッジ『{parsed.Info.Title}』を更新しました（変更前後は更新履歴に記録済み）。";
+            return CommitLocked(parsed.Info, parsed.Text, next, writer, "本文更新",
+                string.IsNullOrWhiteSpace(summary) ? "本文を置き換え" : summary.Trim(),
+                $"共有ナレッジ『{parsed.Info.Title}』を更新しました（変更前後は更新履歴に記録済み）。");
         }
     }
 
@@ -437,13 +452,10 @@ public sealed class KnowledgeStore
             $"<!-- summary: {summary.Trim()} -->\n" +
             $"<!-- roles: {roleIds} -->\n\n" +
             (body ?? string.Empty).Trim() + "\n";
-            File.WriteAllText(path, content, Encoding.UTF8);
-            var info = ParseCategoryFile(path).Info;
-            AppendHistoryLocked(writer, info, "分類作成",
-            $"分類『{info.Title}』を作成（配布先: {roleIds}）",
-            $"作成した本文:\n\n````markdown\n{(body ?? string.Empty).Trim()}\n````");
-            RegenerateIndexLocked();
-            return $"共有ナレッジの分類『{info.Title}』（{normalizedId}）を作成しました。";
+            var info = ParseCategoryFile(path, content).Info;
+            return CommitLocked(info, null, content, writer, "分類作成",
+                $"分類『{info.Title}』を作成（配布先: {roleIds}）",
+                $"共有ナレッジの分類『{info.Title}』（{normalizedId}）を作成しました。");
         }
     }
 
@@ -453,6 +465,7 @@ public sealed class KnowledgeStore
         lock (_lock)
         {
             EnsureInitializedLocked();
+            RegenerateIndexLocked();
         }
     }
 
@@ -465,7 +478,7 @@ public sealed class KnowledgeStore
         lock (_lock)
         {
             EnsureInitializedLocked();
-            AppendHistoryLocked(writer, null, "記録", summary, detail);
+            AppendHistoryLocked(BuildHistoryEntry(writer, null, "記録", summary, detail));
         }
     }
 
@@ -508,7 +521,7 @@ public sealed class KnowledgeStore
     }
 
     private sealed record ParsedCategory(
-    KnowledgeCategoryInfo Info, string Header, string Body);
+    KnowledgeCategoryInfo Info, string Header, string Body, string Text);
 
     /// <summary>
     /// 分類ファイルを解析する。見出し（# ）・summary／roles の HTMLコメントを
@@ -516,9 +529,9 @@ public sealed class KnowledgeStore
     /// メタデータが無い場合は、既知の分類 Id の既定タグ、それ以外は
     /// プランナー／ワーカー／窓口（検証者へは渡さない安全側）に倒す。
     /// </summary>
-    private static ParsedCategory ParseCategoryFile(string path)
+    private static ParsedCategory ParseCategoryFile(string path, string? content = null)
     {
-        var text = File.Exists(path) ? File.ReadAllText(path) : string.Empty;
+        var text = content ?? File.ReadAllText(path);
         var id = Path.GetFileNameWithoutExtension(path);
         var title = id;
         string? summary = null;
@@ -588,7 +601,7 @@ public sealed class KnowledgeStore
         : DateTimeOffset.Now;
         var info = new KnowledgeCategoryInfo(
         id, title, summary, roles, updatedAt, body.Length, path);
-        return new ParsedCategory(info, header, body);
+        return new ParsedCategory(info, header, body, text);
     }
 
     /// <summary>メタデータが無い分類の既定配布タグ。検証者は環境系のみに限る。</summary>
@@ -607,6 +620,90 @@ KnowledgeRole.Planner, KnowledgeRole.Worker, KnowledgeRole.Front,
         "procedures" => new() { KnowledgeRole.Planner, KnowledgeRole.Worker },
         _ => new() { KnowledgeRole.Planner, KnowledgeRole.Worker, KnowledgeRole.Front },
     };
+
+    private string CommitLocked(KnowledgeCategoryInfo info, string? before, string after,
+        KnowledgeRole writer, string kind, string summary, string success, string? appendKey = null)
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var detail = $"変更ID: {id}\n\n" +
+            $"変更前の本文:\n\n````markdown\n{before ?? "（分類なし）"}\n````\n\n" +
+            $"変更後の本文:\n\n````markdown\n{after}\n````";
+        if (appendKey != null)
+        {
+            detail += $"\n\n<!-- append: {appendKey} -->";
+        }
+        var entry = BuildHistoryEntry(writer, info, kind, summary, detail);
+        // 本文の置換を確定点とする。履歴の旧版は確定まで同じフォルダに保管する。
+        var backup = HistoryFilePath + "." + id + ".bak";
+        AppendHistoryLocked(entry, backup);
+        try
+        {
+            WriteAtomic(info.FilePath, after, create: before is null);
+        }
+        catch (Exception failure)
+        {
+            try
+            {
+                File.Move(backup, HistoryFilePath, overwrite: true);
+            }
+            catch (Exception rollback)
+            {
+                throw new IOException($"本文未確定。履歴の復元に失敗しました。旧履歴: {backup}",
+                    new AggregateException(failure, rollback));
+            }
+            throw;
+        }
+        DeleteTemporary(backup);
+        return FinishIndexLocked(success);
+    }
+
+    private string FinishIndexLocked(string success)
+    {
+        try
+        {
+            RegenerateIndexLocked();
+            return success;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return success + "本文・履歴は確定済みです。目次の更新に失敗しました。RefreshIndex で再生成してください。";
+        }
+    }
+
+    private void AppendHistoryLocked(string entry, string? backup = null)
+    {
+        WriteAtomic(HistoryFilePath, File.ReadAllText(HistoryFilePath) + entry, backup);
+    }
+
+    private void WriteAtomic(string path, string text, string? backup = null, bool create = false)
+    {
+        var temp = Path.Combine(RootDirectory, Path.GetRandomFileName() + ".tmp");
+        try
+        {
+            File.WriteAllText(temp, text, Encoding.UTF8);
+            BeforeReplace?.Invoke(path);
+            if (backup != null)
+            {
+                File.Replace(temp, path, backup);
+            }
+            else
+            {
+                File.Move(temp, path, overwrite: !create);
+            }
+        }
+        finally
+        {
+            DeleteTemporary(temp);
+        }
+    }
+
+    // 確定後の掃除の失敗を変更の失敗として返さない。
+    private static void DeleteTemporary(string path)
+    {
+        try { File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
 
     private void RegenerateIndexLocked()
     {
@@ -631,14 +728,14 @@ KnowledgeRole.Planner, KnowledgeRole.Worker, KnowledgeRole.Front,
         "指示役（当面は窓口兼任）はこの目次で全体を把握します。" +
         $"1分類が {MaxCategoryChars} 文字を超えると配布時に切り詰められるため、" +
         "肥大した分類は整理役で分割してください。");
-        File.WriteAllText(IndexFilePath, builder.ToString(), Encoding.UTF8);
+        WriteAtomic(IndexFilePath, builder.ToString());
     }
 
     /// <summary>
     /// 更新履歴へ追記する。出どころ（日時・書き手の役割・分類・変更概要）と、
     /// 復元に必要な変更内容を残す。履歴は人間用であり、AI の文脈には読み込まない。
     /// </summary>
-    private void AppendHistoryLocked(
+    private static string BuildHistoryEntry(
     KnowledgeRole writer, KnowledgeCategoryInfo? category,
     string changeKind, string summary, string? detail)
     {
@@ -654,7 +751,7 @@ KnowledgeRole.Planner, KnowledgeRole.Worker, KnowledgeRole.Front,
             builder.AppendLine();
             builder.AppendLine(detail.Trim());
         }
-        File.AppendAllText(HistoryFilePath, builder.ToString(), Encoding.UTF8);
+        return builder.ToString();
     }
 
     private static string FirstLine(string text)

@@ -172,20 +172,23 @@ public sealed class FileTools
                 {
                     return full;
                 }
-                if (Path.IsPathRooted((path ?? string.Empty).Trim()))
+                path ??= string.Empty;
+                if (Path.IsPathRooted(path.Trim()))
                 {
                     // 読み取りのみフォルダへの絶対パス指定は意図が明確なので遮断する
                     throw new InvalidOperationException(
                         $"読み取りのみの対象フォルダへは書き込めません: {path}" +
                         $"（書き込み先は {_ownFolder} 配下か、読み書きフォルダにしてください）");
                 }
-                // 相対指定は従来どおり自フォルダ配下へ振り替える
-                return Path.Combine(
-                    _ownFolder, Path.GetRelativePath(_workRoot, full));
             }
-            // 共有領域への書き込みは自フォルダ配下へ振り替える
+            // 読み取りのみの対象フォルダや共有領域からの振り替え先を自フォルダ内に限定する。
             var relative = Path.GetRelativePath(_workRoot, full);
-            return Path.Combine(_ownFolder, relative);
+            var redirected = Path.GetFullPath(Path.Combine(_ownFolder, relative));
+            if (!IsUnderPath(redirected, _ownFolder))
+            {
+                throw Forbidden(path);
+            }
+            return redirected;
         }
         throw Forbidden(path);
     }
@@ -328,13 +331,6 @@ public sealed class FileTools
     {
         var source = ResolveReadable(sourcePath);
         var destination = ResolveWritable(destinationPath);
-        // 別の対象フォルダへの相対指定で、振り替え先に .. が残る場合も検査する。
-        if (_ownFolder is not null
-            && destination != ResolvePath(destinationPath)
-            && !IsUnderPath(Path.GetFullPath(destination), _ownFolder))
-        {
-            throw Forbidden(destinationPath);
-        }
         if (Directory.Exists(source) || Directory.Exists(destination))
         {
             throw new InvalidOperationException("コピー元とコピー先にはファイルを指定してください。");

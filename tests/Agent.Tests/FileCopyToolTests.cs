@@ -63,6 +63,25 @@ public sealed class FileCopyToolTests : IDisposable
     }
 
     [Fact]
+    public async Task WriteTextRejectsEscapingRedirect()
+    {
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _files.WriteTextAsync("../input/new.txt", "new", TestContext.Current.CancellationToken));
+        Assert.False(File.Exists(Path.Combine(_root.FullName, "input", "new.txt")));
+    }
+
+    [Fact]
+    public async Task ReplaceRegexRejectsEscapingRedirect()
+    {
+        var target = Path.Combine(_root.FullName, "input", "existing.txt");
+        File.WriteAllText(target, "original");
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _files.ReplaceRegexAsync("../input/existing.txt", "original", "changed",
+                TestContext.Current.CancellationToken));
+        Assert.Equal("original", File.ReadAllText(target));
+    }
+
+    [Fact]
     public void RedirectsRelativeDestinationFromReadOnlyRoot()
     {
         var input = Path.GetDirectoryName(_source)!;

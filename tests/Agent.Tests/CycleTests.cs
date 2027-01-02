@@ -7,6 +7,73 @@ namespace Agent.Tests;
 public class CycleTests
 {
     [Fact]
+    public async Task ExhaustedFeasibilitySkipsDirectionAndDoesNotChargeDeclarationTwice()
+    {
+        using var agent = new TestAgent();
+        var engine = agent.Engine;
+        var framework = engine.AddFramework("調査", null, null);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var cycle = new GoalCycleEngine.CycleExecutionContext(framework, stop);
+        var goal = new ShortTermGoal();
+        var usage = new TokenUsage(7, 3, 10);
+        cycle.AttemptsUsage = usage;
+
+        var judgment = await engine.JudgeFeasibilityAsync(cycle, goal,
+            [new() { Target = "資料", Reason = "取得不可" }], engine.MaxFeasibilityRounds + 1, stop.Token);
+
+        Assert.Null(judgment.Directive);
+        Assert.Equal(GoalFeasibilityDecision.Escalated, judgment.Record.Decision);
+        Assert.Same(judgment.Record, Assert.Single(goal.FeasibilityRecords));
+        var work = new GoalCycleEngine.GoalExecution(
+            new ExecutionResult(false, "申告", [], usage), [judgment.Record], true);
+        var result = await engine.CheckDirectionAsync(cycle, goal, work, stop.Token);
+
+        Assert.Null(result.Direction);
+        Assert.Equal(ShortTermGoalStatus.Escalated, goal.Status);
+        Assert.Equal(0, Assert.Single(cycle.Attempts).TotalTokens);
+        Assert.Equal(usage, cycle.AttemptsUsage);
+    }
+
+    [Fact]
+    public async Task EvaluationAndPlannerReportPrecedeTokenCommitAndPublication()
+    {
+        using var agent = new TestAgent();
+        var framework = agent.Engine.AddFramework("調査", null, null);
+        var engine = new GoalCycleEngine(agent.Runners.FrameworkRunners, new TestVerifier((_, _) => { }),
+            agent.Runners.Curator, agent.Events, agent.Engine.State, frameworksRoot: agent.Engine.FrameworksRoot);
+        var events = new List<string>();
+        var drafts = new List<CycleReport?>();
+        engine.PhaseRecorded += info =>
+        {
+            if (info.Record.Kind is CyclePhaseKind.RoadmapEvaluation or CyclePhaseKind.CycleResultReport)
+            {
+                var draft = framework.Reports.LastOrDefault();
+                drafts.Add(draft);
+                events.Add($"{info.Record.Kind}:{draft?.TotalTokens}:{engine.State.TotalTokens}");
+            }
+        };
+        engine.TokenUsageUpdated += info =>
+        {
+            // ダミーの API 呼び出しによる使用量ゼロの途中通知を除く。
+            if (info.TotalsToDate.TotalTokens > 0)
+                events.Add($"tokens:{info.TotalsToDate.TotalTokens}:{framework.TotalTokens}:{engine.State.TotalTokens}");
+        };
+        engine.PhaseChanged += info =>
+        {
+            if (info.Phase == CyclePhase.Completed)
+                events.Add("completed");
+        };
+        engine.ReportProduced += report => events.Add($"report:{report.TotalTokens}");
+
+        var result = await engine.RunOneCycleAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(["RoadmapEvaluation:10:0", "CycleResultReport:10:0",
+            "tokens:10:10:10", "completed", "report:10"], events);
+        Assert.All(drafts, draft => Assert.Same(result, draft));
+        Assert.Equal(result.TotalTokens, result.Phases.Sum(phase => phase.TotalTokens));
+    }
+
+    [Fact]
     public async Task FirstCycleFinalizesReportBeforeCompletedAndPublication()
     {
         using var agent = new TestAgent();

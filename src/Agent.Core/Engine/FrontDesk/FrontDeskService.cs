@@ -83,6 +83,7 @@ public sealed class FrontDeskService
         StringComparer.OrdinalIgnoreCase);
     private readonly object _stateLock = new();
     private readonly FrontDeskLifetime _lifetime = new();
+    private readonly FrontDeskLifetime _engineEvents = new();
     private volatile bool _mailboxStarted;
 
     public FrontDeskService(
@@ -103,20 +104,23 @@ public sealed class FrontDeskService
         _engine.LoopFailed += OnLoopFailed;
     }
 
-    private void OnReport(CycleReport report) => _ = DeliverCycleReportAsync(report);
-    private void OnLoopFailed(string message) => _ = DeliverLoopErrorAsync(message);
+    private void OnReport(CycleReport report) => _ = DeliverCycleReportAsync(report, _engineEvents, default);
+    private void OnLoopFailed(string message) => _ = DeliverLoopErrorAsync(message, _engineEvents, default);
 
     /// <summary>起動時に未処理分の復旧と常駐処理を開始する。</summary>
     public Task StartAsync(CancellationToken cancellationToken = default) =>
         ResumePendingAsync(cancellationToken);
 
+    // エンジンの停止完了までは、確定イベントの保存だけを継続する。
+    internal Task StopTurnsAsync() => _lifetime.StopAsync();
+
     /// <summary>受付を終了し、進行中の状態遷移の保存まで待つ。停止後の再起動はしない。</summary>
-    public Task StopAsync()
+    public async Task StopAsync()
     {
-        var stopped = _lifetime.StopAsync();
+        await StopTurnsAsync();
         _engine.ReportProduced -= OnReport;
         _engine.LoopFailed -= OnLoopFailed;
-        return stopped;
+        await _engineEvents.StopAsync();
     }
 
     /// <summary>報告が送信箱へ入り画面へ見える形になったときに発行する。</summary>
@@ -198,16 +202,24 @@ public sealed class FrontDeskService
     {
         using var operation = _lifetime.Enter(cancellationToken);
         cancellationToken = operation.Token;
-        var item = await EnqueueConversationAsync(
-            origin, userText, externalId: null, cancellationToken);
-        if (item.Status == InboxEventStatus.Rejected)
+        var completion = new TaskCompletionSource<FrontDeskTurnResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var item = await _mailbox.EnqueueConversationAsync(
+            origin, userText, null, cancellationToken, completion);
+        try
         {
-            throw new InvalidOperationException(item.LastError);
+            if (item.Status == InboxEventStatus.Rejected)
+            {
+                throw new InvalidOperationException(item.LastError);
+            }
+            StartWorker();
+            await ProcessPendingAsync(cancellationToken);
+            return await completion.Task.WaitAsync(cancellationToken);
         }
-        var completion = _mailbox.RegisterCompletion(item);
-        StartWorker();
-        await ProcessPendingAsync(cancellationToken);
-        return await completion.Task.WaitAsync(cancellationToken);
+        finally
+        {
+            _mailbox.RemoveCompletion(item);
+        }
     }
 
     /// <summary>
@@ -392,10 +404,14 @@ public sealed class FrontDeskService
     /// 粒度は「完了（達成）＋確認待ち＋エラー」で、通常サイクルは配達しない。
     /// 同じ報告の再通知は受信箱・送信箱の重複防止キーで二重配達しない。
     /// </summary>
-    public async Task DeliverCycleReportAsync(
-        CycleReport report, CancellationToken cancellationToken = default)
+    public Task DeliverCycleReportAsync(
+        CycleReport report, CancellationToken cancellationToken = default) =>
+        DeliverCycleReportAsync(report, _lifetime, cancellationToken);
+
+    private async Task DeliverCycleReportAsync(
+        CycleReport report, FrontDeskLifetime lifetime, CancellationToken cancellationToken)
     {
-        using var operation = _lifetime.Enter(cancellationToken);
+        using var operation = lifetime.Enter(cancellationToken);
         cancellationToken = operation.Token;
         if (!_engine.CanRun)
         {
@@ -457,15 +473,20 @@ public sealed class FrontDeskService
             ReceivedAt = DateTimeOffset.Now,
             DedupKey = $"report:{framework?.Id ?? "?"}:{report.CycleNumber}:{kind}",
         });
+        if (_lifetime.IsStopping) return;
         StartWorker();
         await ProcessPendingAsync(cancellationToken);
     }
 
     /// <summary>常駐ループのエラー停止を受信箱へ入れ、アクティブ枠組みの出所へ配達する。</summary>
-    public async Task DeliverLoopErrorAsync(
-        string message, CancellationToken cancellationToken = default)
+    public Task DeliverLoopErrorAsync(
+        string message, CancellationToken cancellationToken = default) =>
+        DeliverLoopErrorAsync(message, _lifetime, cancellationToken);
+
+    private async Task DeliverLoopErrorAsync(
+        string message, FrontDeskLifetime lifetime, CancellationToken cancellationToken)
     {
-        using var operation = _lifetime.Enter(cancellationToken);
+        using var operation = lifetime.Enter(cancellationToken);
         cancellationToken = operation.Token;
         if (!_engine.CanRun)
         {
@@ -491,6 +512,7 @@ public sealed class FrontDeskService
             // 同じエラーの二重配達は防ぐが、再開後の再発は別件として配達する
             DedupKey = $"loop-error:{DateTimeOffset.Now:yyyyMMddHHmmss}:{message}",
         });
+        if (_lifetime.IsStopping) return;
         StartWorker();
         await ProcessPendingAsync(cancellationToken);
     }

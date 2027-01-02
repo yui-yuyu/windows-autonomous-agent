@@ -11,6 +11,8 @@ internal sealed class FrontDeskLifetime
     private Task _worker = Task.CompletedTask;
     private Task? _stop;
 
+    public bool IsStopping => _shutdown.IsCancellationRequested;
+
     public Operation Enter(CancellationToken caller)
     {
         lock (_gate)

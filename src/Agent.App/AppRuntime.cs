@@ -101,7 +101,7 @@ internal sealed class AppRuntime
 
     private async Task StopCoreAsync()
     {
-        await FrontDesk.StopAsync();
+        await FrontDesk.StopTurnsAsync();
         if (_resume != null)
         {
             try { await _resume; }
@@ -109,6 +109,7 @@ internal sealed class AppRuntime
             catch (Exception ex) { Engine.LogForDiagnostics(ex.Message); }
         }
         await Engine.StopLoopAsync();
+        await FrontDesk.StopAsync();
         Engine.ReportProduced -= SaveReport;
         Engine.ScheduleChanged -= QueueSave;
         FrontDesk.ReportDelivered -= SaveDelivery;

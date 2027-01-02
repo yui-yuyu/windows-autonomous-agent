@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Agent.Tests" />
+    <InternalsVisibleTo Include="WindowsAutonomousAgent" />
     <InternalsVisibleTo Include="Agent.Runners.Maf" />
     <InternalsVisibleTo Include="Agent.Runners.Dummy" />
   </ItemGroup>

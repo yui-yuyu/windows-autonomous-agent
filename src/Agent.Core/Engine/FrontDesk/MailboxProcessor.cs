@@ -46,25 +46,60 @@ internal sealed class MailboxProcessor(
             message.Status = OutboxMessageStatus.Pending;
             message.NextAttemptAt = null;
         }
-        MailboxState.Prune(state);
+        lock (_stateLock) MailboxState.Prune(state);
         return await PersistAsync() != StateSaveResult.Blocked;
     }
 
-    internal async Task EnqueueReportAsync(InboxEvent report)
+    // 保存中の項目とその後続は、保存完了までバッチに含めない。
+    private readonly HashSet<InboxEvent> _saving = new();
+
+    internal Task EnqueueReportAsync(InboxEvent report) =>
+        EnqueueAsync(report, null);
+
+    private const string Blocked = "保存保留中のため受付を停止しています。原本を保全し、読み取り権限と保存先を確認して再起動してください。";
+
+    private async Task<InboxEvent> EnqueueAsync(InboxEvent item,
+        TaskCompletionSource<FrontDeskTurnResult>? completion)
     {
-        var (_, added) = MailboxState.EnqueueInbox(engine.State, report);
-        if (added)
+        lock (_stateLock)
         {
-            await PersistAsync();
+            var (stored, added) = MailboxState.EnqueueInbox(engine.State, item);
+            if (!added) return stored;
+            _saving.Add(item);
         }
+
+        var saved = false;
+        try
+        {
+            saved = await PersistAsync() == StateSaveResult.Saved;
+        }
+        finally
+        {
+            lock (_stateLock)
+            {
+                if (!saved && item.Kind == InboxEventKind.ConversationMessage)
+                {
+                    engine.State.InboxEvents.Remove(item);
+                    item.Status = InboxEventStatus.Rejected;
+                    item.LastError = Blocked;
+                }
+                else if (completion is not null)
+                {
+                    _completions.Add(item.Id, completion);
+                }
+                _saving.Remove(item);
+            }
+            signalWorker();
+        }
+        return item;
     }
 
     internal async Task<InboxEvent> EnqueueConversationAsync(
         ConversationOrigin origin, string userText, string? externalId = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        TaskCompletionSource<FrontDeskTurnResult>? completion = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        const string blocked = "保存保留中のため受付を停止しています。原本を保全し、読み取り権限と保存先を確認して再起動してください。";
         if (!engine.CanRun)
         {
             return new InboxEvent
@@ -73,7 +108,7 @@ internal sealed class MailboxProcessor(
                 ChannelId = origin.ChannelId,
                 ParticipantId = origin.ParticipantId,
                 Status = InboxEventStatus.Rejected,
-                LastError = blocked,
+                LastError = Blocked,
             };
         }
         var text = userText.Trim();
@@ -84,7 +119,7 @@ internal sealed class MailboxProcessor(
         var dedupKey = string.IsNullOrWhiteSpace(externalId)
             ? $"conversation:{Guid.NewGuid():N}"
             : $"conversation:{origin.ChannelId}:{origin.ParticipantId}:{externalId}";
-        var (item, added) = MailboxState.EnqueueInbox(engine.State, new InboxEvent
+        return await EnqueueAsync(new InboxEvent
         {
             Kind = InboxEventKind.ConversationMessage,
             ChannelId = origin.ChannelId,
@@ -92,19 +127,7 @@ internal sealed class MailboxProcessor(
             Text = text,
             ReceivedAt = DateTimeOffset.Now,
             DedupKey = dedupKey,
-        });
-        if (added)
-        {
-            if (await PersistAsync() == StateSaveResult.Blocked)
-            {
-                engine.State.InboxEvents.Remove(item);
-                item.Status = InboxEventStatus.Rejected;
-                item.LastError = blocked;
-                return item;
-            }
-            signalWorker();
-        }
-        return item;
+        }, completion);
     }
 
     internal async Task ProcessPendingAsync(
@@ -142,7 +165,12 @@ internal sealed class MailboxProcessor(
     {
         var state = engine.State;
         var now = DateTimeOffset.Now;
-        var first = state.InboxEvents.FirstOrDefault(e =>
+        List<InboxEvent> ready;
+        lock (_stateLock)
+        {
+            ready = state.InboxEvents.TakeWhile(e => !_saving.Contains(e)).ToList();
+        }
+        var first = ready.FirstOrDefault(e =>
             e.Kind != InboxEventKind.ScheduleFired
             && e.Status == InboxEventStatus.Pending
             && (e.NextAttemptAt is null || e.NextAttemptAt <= now));
@@ -156,7 +184,7 @@ internal sealed class MailboxProcessor(
             // 同じ会話で連続して溜まった分だけを束ねる（順序を崩さない）。
             // 画面送信は入力が無効化されるため通常1件で、応答性は変わらない
             var batch = new List<InboxEvent>();
-            foreach (var item in state.InboxEvents.SkipWhile(e => e != first))
+            foreach (var item in ready.SkipWhile(e => e != first))
             {
                 if (batch.Count >= MaxConversationBatchSize
                     || item.Kind != InboxEventKind.ConversationMessage
@@ -213,7 +241,7 @@ internal sealed class MailboxProcessor(
                         item.LastError = rejection;
                         item.CompletedAt = DateTimeOffset.Now;
                     }
-                    MailboxState.Prune(state);
+                    lock (_stateLock) MailboxState.Prune(state);
                     await PersistAsync();
                     CompleteBatchWithError(batch, new InvalidOperationException(rejection));
                     return;
@@ -253,7 +281,7 @@ internal sealed class MailboxProcessor(
                 item.NextAttemptAt = null;
                 item.OutboxMessageId = outbox.Id;
             }
-            MailboxState.Prune(state);
+            lock (_stateLock) MailboxState.Prune(state);
             await PersistAsync();
             if (turn is not null)
             {
@@ -301,7 +329,7 @@ internal sealed class MailboxProcessor(
                         + TimeSpan.FromSeconds(Math.Pow(2, item.AttemptCount - 1));
                 }
             }
-            MailboxState.Prune(state);
+            lock (_stateLock) MailboxState.Prune(state);
             await PersistAsync();
             if (batch.All(e => e.Status == InboxEventStatus.Failed))
             {
@@ -423,7 +451,7 @@ internal sealed class MailboxProcessor(
                 signalWorker();
             }
         }
-        MailboxState.Prune(state);
+        lock (_stateLock) MailboxState.Prune(state);
         await PersistAsync();
         return true;
     }
@@ -436,7 +464,11 @@ internal sealed class MailboxProcessor(
     private OutboxMessage EnqueueOutboxWithHistory(
         OutboxMessage message, ConversationOrigin origin)
     {
-        var (stored, _) = MailboxState.EnqueueOutbox(engine.State, message);
+        OutboxMessage stored;
+        lock (_stateLock)
+        {
+            (stored, _) = MailboxState.EnqueueOutbox(engine.State, message);
+        }
         if (!stored.HistoryRecorded)
         {
             AppendChatMessage(
@@ -446,18 +478,11 @@ internal sealed class MailboxProcessor(
         return stored;
     }
 
-    internal TaskCompletionSource<FrontDeskTurnResult> RegisterCompletion(
-        InboxEvent item)
+    internal void RemoveCompletion(InboxEvent item)
     {
         lock (_stateLock)
         {
-            if (!_completions.TryGetValue(item.Id, out var completion))
-            {
-                completion = new TaskCompletionSource<FrontDeskTurnResult>(
-                    TaskCreationOptions.RunContinuationsAsynchronously);
-                _completions[item.Id] = completion;
-            }
-            return completion;
+            _completions.Remove(item.Id);
         }
     }
 

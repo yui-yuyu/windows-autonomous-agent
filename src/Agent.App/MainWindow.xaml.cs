@@ -54,10 +54,27 @@ public partial class MainWindow : System.Windows.Window
     private readonly Dictionary<int, System.Windows.Controls.TreeViewItem> _livePhaseNodesByAttempt = new();
     private int _livePhaseDisplayedCount;
 
+    private void RefreshApprovals() => Dispatcher.InvokeAsync(() =>
+    {
+        ApprovalRequests.ItemsSource = _toolSetup.Approvals.Requests;
+    });
+
+    private void Respond(object sender, ApprovalResponse response)
+    {
+        if (!_exitRequested && sender is System.Windows.FrameworkElement { DataContext: ToolApprovalRequest request })
+            _toolSetup.Approvals.Respond(request.Id, response);
+    }
+
+    private void Approve_Click(object sender, System.Windows.RoutedEventArgs e) => Respond(sender, ApprovalResponse.Approve);
+    private void Reject_Click(object sender, System.Windows.RoutedEventArgs e) => Respond(sender, ApprovalResponse.Reject);
+    private void CancelApproval_Click(object sender, System.Windows.RoutedEventArgs e) => Respond(sender, ApprovalResponse.Cancel);
+
     internal MainWindow(AppRuntime runtime)
     {
         _runtime = runtime;
         InitializeComponent();
+        _toolSetup.Approvals.Changed += RefreshApprovals;
+        RefreshApprovals();
         SetRequestControlsEnabled(false);
 
         // 経過時間の定期更新（イベントが無い間も固まって見えないようにする）
@@ -1607,6 +1624,7 @@ public partial class MainWindow : System.Windows.Window
             return;
         }
         _exitRequested = true;
+        _toolSetup.Approvals.Changed -= RefreshApprovals;
         IsEnabled = false;
         await _runtime.StopAsync();
         _elapsedTimer.Stop();

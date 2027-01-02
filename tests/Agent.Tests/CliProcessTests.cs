@@ -1,3 +1,4 @@
+using Agent.Core.Engine.FrontDesk;
 using System.Diagnostics;
 using System.Text.Json;
 using Agent.Core.Engine.Runners.Planner;
@@ -37,6 +38,108 @@ public sealed class CliProcessTests : IDisposable
             }).ToList()
         }));
         return ToolSetup.Load([config]);
+    }
+
+    private static string[] WriteMarker() => Script("Set-Content started ok", "echo ok > started");
+
+    private CliToolRunner ProtectedRunner(ToolApprovalService? approvals) =>
+        new(new ToolRegistry([new ToolDefinition { Id = "test", Path = Shell, RequiresApproval = true }]),
+            _root.FullName, approvals);
+
+    [Fact]
+    public async Task ApprovalCoversOnlyTheDisplayedInvocation()
+    {
+        var setup = Setup(Script("exit 1", "exit 1"));
+        var tool = setup.Registry.GetRequired("0");
+        tool.RequiresApproval = true;
+        tool.AllowedArguments.Clear();
+        await setup.ValidateAsync(Token);
+        Assert.True(setup.IsUsable("0"));
+
+        var args = WriteMarker();
+        var run = setup.CreateRunner(_root.FullName).RunAsync("0", args, Token);
+        var request = Assert.Single(setup.Approvals.Requests);
+        Assert.Contains("started", request.Details);
+        Assert.Contains(_root.FullName, request.Details);
+        Assert.False(File.Exists(Marker));
+        args[^1] = "exit 1";
+        Assert.True(setup.Approvals.Respond(request.Id, ApprovalResponse.Approve));
+        Assert.False(setup.Approvals.Respond(request.Id, ApprovalResponse.Approve));
+        Assert.Equal(0, (await run).ExitCode);
+        Assert.True(File.Exists(Marker));
+        Assert.Empty(setup.Approvals.Requests);
+    }
+
+    [Theory]
+    [InlineData(ApprovalResponse.Reject)]
+    [InlineData(ApprovalResponse.Cancel)]
+    public async Task NegativeResponseDoesNotStartProcess(ApprovalResponse response)
+    {
+        var service = new ToolApprovalService();
+        var run = ProtectedRunner(service).RunAsync("test", WriteMarker(), Token);
+        var request = Assert.Single(service.Requests);
+        Assert.True(service.Respond(request.Id, response));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => run);
+        Assert.False(service.Respond(request.Id, ApprovalResponse.Approve));
+        Assert.Empty(service.Requests);
+        Assert.False(File.Exists(Marker));
+    }
+
+    [Fact]
+    public async Task ForbiddenOperationCannotBeApproved()
+    {
+        var service = new ToolApprovalService();
+        var notifications = 0;
+        service.Changed += () => notifications++;
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.EnforceAsync(ToolAccess.Deny, "test", "禁止操作", Token));
+        Assert.Equal(0, notifications);
+    }
+
+    [Fact]
+    public async Task TimeoutOrMissingApprovalServiceFailsClosed()
+    {
+        var service = new ToolApprovalService(TimeSpan.FromMilliseconds(50));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ProtectedRunner(service).RunAsync("test", WriteMarker(), Token));
+        Assert.Contains("タイムアウト", error.Message);
+        Assert.Empty(service.Requests);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ProtectedRunner(null).RunAsync("test", WriteMarker(), Token));
+        Assert.False(File.Exists(Marker));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StopWithdrawsPendingRequest(bool shutdown)
+    {
+        using var cycle = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        var service = new ToolApprovalService();
+        var run = ProtectedRunner(service).RunAsync("test", WriteMarker(), cycle.Token);
+        var request = Assert.Single(service.Requests);
+        if (shutdown) service.Stop();
+        else cycle.Cancel();
+        Assert.False(service.Respond(request.Id, ApprovalResponse.Approve));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        Assert.Empty(service.Requests);
+        Assert.False(File.Exists(Marker));
+    }
+
+    [Fact]
+    public async Task CycleCancellationDuringApprovalWinsBeforeLaunch()
+    {
+        using var cycle = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        var service = new ToolApprovalService();
+        service.Changed += () =>
+        {
+            if (service.Requests.SingleOrDefault() is not { } request) return;
+            Assert.True(service.Respond(request.Id, ApprovalResponse.Approve));
+            cycle.Cancel();
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            ProtectedRunner(service).RunAsync("test", WriteMarker(), cycle.Token));
+        Assert.False(File.Exists(Marker));
     }
 
     private async Task<Process> StartedAsync()

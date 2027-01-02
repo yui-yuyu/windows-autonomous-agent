@@ -91,6 +91,8 @@ public sealed partial class GoalCycleEngine
         public DateTimeOffset StartedAt { get; } = DateTimeOffset.Now;
         public CancellationTokenSource Cancellation { get; } = cancellation;
         public string? SupervisorCancelReason { get; set; }
+        public ReportResult? Draft { get; set; }
+        public bool Committed { get; set; }
         public int AttemptNumber { get; set; }
         public string? GoalTitle { get; set; }
         public List<CycleAttempt> Attempts { get; } = new();
@@ -712,11 +714,16 @@ public sealed partial class GoalCycleEngine
             return await RunOneCycleCoreAsync(cycle, cycleCts.Token);
         }
         catch (OperationCanceledException) when (
-            cycle.SupervisorCancelReason is not null && !cancellationToken.IsCancellationRequested)
+            !cycle.Committed && cycle.SupervisorCancelReason is not null && !cancellationToken.IsCancellationRequested)
         {
             // 中止時は中断ターンの履歴を保存しないため、次回は最後に保存できた
             // 状態から再開する（中断ターンの履歴を引き継がない。Issue #29）
             return BuildSupervisorCancelledReport(cycle, cycle.SupervisorCancelReason);
+        }
+        catch (OperationCanceledException) when (!cycle.Committed && cycle.Draft is not null)
+        {
+            CommitCycle(cycle, cycle.Draft.Usage, report: null);
+            throw;
         }
         finally
         {
@@ -762,10 +769,13 @@ public sealed partial class GoalCycleEngine
         var plan = await PrepareGoalAsync(cycle, cancellationToken);
         var work = await ExecuteGoalAsync(cycle, plan.Goal, cancellationToken);
         var outcome = await CheckDirectionAsync(cycle, plan.Goal, work, cancellationToken);
-        var draft = RecordReport(cycle, plan, outcome);
-        var evaluated = await EvaluateReportAsync(cycle, plan, draft, cancellationToken);
-        var final = await ReportToPlannerAsync(cycle, evaluated, cancellationToken);
-        return PublishReport(cycle, final);
+        cycle.Draft = DraftReport(cycle, plan, outcome);
+        cancellationToken.ThrowIfCancellationRequested();
+        cycle.Draft = await EvaluateReportAsync(cycle, plan, cycle.Draft, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        cycle.Draft = await ReportToPlannerAsync(cycle, cycle.Draft, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        return PublishReport(cycle, cycle.Draft);
     }
 
     /// <summary>
@@ -1371,7 +1381,7 @@ public sealed partial class GoalCycleEngine
     public bool CancelCurrentActivity(string reason)
     {
         var cycle = _activeCycle;
-        if (cycle is null || cycle.Cancellation.IsCancellationRequested)
+        if (cycle is null || cycle.Committed || cycle.Cancellation.IsCancellationRequested)
         {
             return false;
         }
@@ -1388,9 +1398,11 @@ public sealed partial class GoalCycleEngine
     {
         var framework = cycle.Framework;
         var cycleNumber = cycle.CycleNumber;
-        var goal = framework.ShortTermGoals.LastOrDefault(g =>
-            g.Status is ShortTermGoalStatus.Running or ShortTermGoalStatus.Running
-                or ShortTermGoalStatus.Proposed);
+        var draft = cycle.Draft?.Report;
+        var goal = draft is not null
+            ? framework.ShortTermGoals.FirstOrDefault(g => g.Id == draft.ShortTermGoalId)
+            : framework.ShortTermGoals.LastOrDefault(g =>
+                g.Status is ShortTermGoalStatus.Running or ShortTermGoalStatus.Proposed);
         if (goal is not null)
         {
             goal.Status = ShortTermGoalStatus.Cancelled;
@@ -1398,7 +1410,7 @@ public sealed partial class GoalCycleEngine
             goal.ResultSummary = $"上司の介入により中止: {reason}";
         }
 
-        var usage = cycle.AttemptsUsage.Normalized();
+        var usage = cycle.Draft?.Usage ?? cycle.AttemptsUsage.Normalized();
         var report = new CycleReport
         {
             CycleNumber = cycleNumber,
@@ -1408,7 +1420,13 @@ public sealed partial class GoalCycleEngine
             ShortTermGoalId = goal?.Id,
             Outcome = ShortTermGoalStatus.Cancelled,
             CompletedSummary = "上司の介入により、このサイクルは中止されました。",
-            DirectionCheck = null,
+            VerificationEvidence = draft?.VerificationEvidence ?? [],
+            GoalFeasibilityRecords = draft?.GoalFeasibilityRecords ?? [],
+            DirectionCheck = draft?.DirectionCheck,
+            RoadmapStepId = draft?.RoadmapStepId,
+            RoadmapStepTitle = draft?.RoadmapStepTitle,
+            RoadmapNote = draft?.RoadmapNote,
+            LongTermGoalAchieved = draft?.LongTermGoalAchieved ?? false,
             Attempts = new List<CycleAttempt>(cycle.Attempts),
             Phases = new List<PhaseRecord>(cycle.Phases),
             ProgressNote = "上司の介入で中止しました。次サイクルで改めて計画します。",
@@ -1422,10 +1440,7 @@ public sealed partial class GoalCycleEngine
             CacheWriteTokens = usage.CacheWriteTokens,
         };
 
-        framework.Reports.Add(report);
-        framework.CycleCount = cycleNumber;
-        AddUsageTotals(framework, usage);
-        _state.LastUpdatedAt = DateTimeOffset.Now;
+        CommitCycle(cycle, usage, report);
         SetPhase(cycle, CyclePhase.Completed);
         Log?.Invoke($"[cycle {cycleNumber}] 上司の介入により中止されました: {reason}");
         SafeInvoke(() => ReportProduced?.Invoke(report));

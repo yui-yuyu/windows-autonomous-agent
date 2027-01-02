@@ -9,7 +9,7 @@ public sealed partial class GoalCycleEngine
     // 評価・報告のたびに同じ報告を更新し、累計と確認待ちは公開直前に確定する。
     internal sealed record ReportResult(CycleReport Report, TokenUsage Usage, string? Escalation);
 
-    internal ReportResult RecordReport(CycleExecutionContext cycle, GoalPlan plan, CheckedExecution outcome)
+    internal ReportResult DraftReport(CycleExecutionContext cycle, GoalPlan plan, CheckedExecution outcome)
     {
         var framework = cycle.Framework;
         var cycleNumber = cycle.CycleNumber;
@@ -18,8 +18,6 @@ public sealed partial class GoalCycleEngine
         var (execution, feasibilityRecords, feasibilityExhausted) = work;
         // 5. 振り返りと状態更新
         SetPhase(cycle, CyclePhase.Updating);
-        framework.CycleCount = cycleNumber;
-        _state.LastUpdatedAt = DateTimeOffset.Now;
 
         // トークン消費: サイクル合計（提案＋実行・方向確認＋ロードマップ生成）を
         // 報告へ、累計を状態へ積む。ロードマップ評価の分は評価後に加算し直すため、
@@ -99,7 +97,6 @@ public sealed partial class GoalCycleEngine
             CachedReadTokens = cycleUsage.CachedReadTokens,
             CacheWriteTokens = cycleUsage.CacheWriteTokens,
         };
-        framework.Reports.Add(report);
         return new ReportResult(report, cycleUsage, escalation);
     }
 
@@ -269,6 +266,21 @@ public sealed partial class GoalCycleEngine
         return new ReportResult(report, cycleUsage, escalation);
     }
 
+    // 作業完了後の外部取消では番号と消費量だけを確定し、下書きを配達対象にしない。
+    private void CommitCycle(CycleExecutionContext cycle, TokenUsage usage, CycleReport? report)
+    {
+        var framework = cycle.Framework;
+        cycle.Committed = true;
+        framework.CycleCount = cycle.CycleNumber;
+        if (report is not null)
+        {
+            framework.Reports.Add(report);
+        }
+        AddUsageTotals(framework, usage);
+        cycle.LiveUsage = TokenUsage.Zero;
+        _state.LastUpdatedAt = DateTimeOffset.Now;
+    }
+
     internal CycleReport PublishReport(CycleExecutionContext cycle, ReportResult final)
     {
         var framework = cycle.Framework;
@@ -276,14 +288,13 @@ public sealed partial class GoalCycleEngine
         var (report, cycleUsage, escalation) = final;
         // トークン消費の累計を状態へ反映する（ロードマップ評価分を含む最終値で。
         // 全体累計と、この枠組みの累計の両方へ積む）
-        AddUsageTotals(framework, cycleUsage);
+        CommitCycle(cycle, cycleUsage, report);
         Log?.Invoke($"[cycle {cycleNumber}] トークン消費: 入力 {cycleUsage.InputTokens}" +
                     $"（読 {cycleUsage.CachedReadTokens}／書 {cycleUsage.CacheWriteTokens}） / " +
                     $"出力 {cycleUsage.OutputTokens} / 合計 {cycleUsage.TotalTokens}" +
                     $"（累計 {_state.TotalTokens}）");
 
         // 状態へ累計を反映したので、途中経過の見込みは確定値に一致させる
-        cycle.LiveUsage = TokenUsage.Zero;
         EmitTokenProgress(cycle);
 
         if (escalation is not null)

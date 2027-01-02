@@ -11,8 +11,9 @@ internal static class StaticToolRegistry
         Register(c => new FileListTool(c.Files!, c.Recorder), t => t.ListFiles),
         Register(c => new FileReadTool(c.Files!, c.Recorder), t => t.ReadTextAsync),
         Register(c => new FileWriteTool(c.Files!, c.Recorder), t => t.WriteTextAsync),
-        Register(c => new FileCopyTool(c.Files!, c.Recorder), t => t.CopyFile),
+        Register(c => new FileCopyTool(c.Files!, c.Recorder, c.Approvals), t => t.CopyFile),
         Register(c => new FileReplaceRegexTool(c.Files!, c.Recorder), t => t.ReplaceRegexAsync),
+        Register(c => new FileMoveTool(c.Files!, c.Recorder, c.Approvals), t => t.MoveFile),
     ];
 
     internal static readonly ToolDescriptor[] FrontDesk =

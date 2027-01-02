@@ -1,3 +1,4 @@
+using Agent.Core.Engine.FrontDesk;
 using System.Text.RegularExpressions;
 using Agent.Core.Settings;
 
@@ -5,8 +6,7 @@ namespace Agent.Core.Tools;
 
 /// <summary>
 /// ファイル基本ツール（ネイティブ実装）。
-/// 一覧／読み（行範囲の部分読み込み対応）／書き／コピー／正規表現置換を提供する。
-/// 移動・削除は承認必須のため次段階で追加する。
+/// 一覧／読み／書き／コピー／移動／正規表現置換を提供する。
 ///
 /// アクセス範囲（Issue #35、置き場所は Issue #39）:
 /// - 作業ルート（入力文書の共有領域）: 相対パスで指定し、読み取りのみ
@@ -137,7 +137,7 @@ public sealed class FileTools
     /// への相対指定は自フォルダ配下へ振り替え、派生元・他枠組み・範囲外への
     /// 書き込みは例外。戻り値は実際に保存する絶対パス。
     /// </summary>
-    private string ResolveWritable(string path)
+    private string ResolveWritable(string path, bool allowRedirect = true)
     {
         var full = ResolvePath(path);
         if (_ownFolder is null)
@@ -167,6 +167,10 @@ public sealed class FileTools
         }
         if (IsUnderSharedArea(full))
         {
+            if (!allowRedirect && FindSharedFolder(full)?.IsReadWrite != true)
+            {
+                throw new InvalidOperationException($"読み取り専用のフォルダは移動元・移動先に指定できません: {path}");
+            }
             if (_sharedFolders is not null)
             {
                 var folder = FindSharedFolder(full)!;
@@ -351,18 +355,62 @@ public sealed class FileTools
         return count;
     }
 
-    /// <summary>単一ファイルの内容を上書きコピーし、実際の保存先の絶対パスを返す。更新日時などのメタデータの保持は保証しない。</summary>
-    public string CopyFile(string sourcePath, string destinationPath)
+    private async Task<FileAccessScope.TransferState?> ApproveTransferAsync(string source, string destination, bool move,
+        ToolApprovalService? approvals, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var access = _ownFolder is not null && IsUnderPath(source, _ownFolder)
+            && IsUnderPath(destination, _ownFolder) ? ToolAccess.Allow : ToolAccess.RequireApproval;
+        var state = FileAccessScope.ValidateTransfer(source, destination, access == ToolAccess.RequireApproval, move);
+        if (approvals is null)
+        {
+            if (access != ToolAccess.Allow)
+                throw new InvalidOperationException("承認サービスが利用できません。");
+            return null;
+        }
+        var operation = move ? "移動" : "コピー";
+        var details = $"{operation}元: {source}\n{operation}先: {destination}"
+            + (move ? "\n移動先は上書きしません。" : state?.Destination is null ? "\n新規作成します。" : "\n既存ファイルは上書きします。")
+            + "\n承認待ちの間に元または先が変更された場合は中断します。";
+        await approvals.EnforceAsync(access, move ? "file_move" : "file_copy", details, token);
+        return state;
+    }
+
+    public async Task<string> MoveFileAsync(string sourcePath, string destinationPath,
+        ToolApprovalService? approvals, CancellationToken token = default)
+    {
+        var source = ResolveWritable(ResolveReadable(sourcePath), allowRedirect: false);
+        var destination = ResolveWritable(destinationPath, allowRedirect: false);
+        if (Directory.Exists(source) || Directory.Exists(destination) || Path.GetFileName(destination).Length == 0)
+            throw new IOException("移動元・移動先にはファイル名を指定してください。");
+        if (File.Exists(destination))
+            throw new IOException($"移動先が既に存在します: {destination}");
+
+        var state = await ApproveTransferAsync(source, destination, true, approvals, token);
+        token.ThrowIfCancellationRequested();
+        using var scope = new FileAccessScope();
+        scope.MoveFile(source, destination, state?.Source);
+        return destination;
+    }
+
+    public async Task<string> CopyFileAsync(string sourcePath, string destinationPath,
+        ToolApprovalService? approvals, CancellationToken token = default)
     {
         var source = ResolveReadable(sourcePath);
         var destination = ResolveWritable(destinationPath);
+        if (source == destination)
+            throw new IOException("コピー元とコピー先が同じです。");
+
+        var state = await ApproveTransferAsync(source, destination, false, approvals, token);
+        token.ThrowIfCancellationRequested();
         using var scope = new FileAccessScope();
         using var input = scope.OpenFile(source, FileAccess.Read);
-        if (source == destination)
-        {
-            throw new IOException("コピー元とコピー先が同じです。");
-        }
-        using var output = scope.OpenFile(destination, FileAccess.Write);
+        state?.Source.Verify(input);
+        // 承認時に存在した先は再作成せず、未作成なら排他的に新規作成する。
+        using var output = state?.Destination is not null
+            ? scope.OpenFile(destination, FileAccess.ReadWrite)
+            : scope.OpenFile(destination, FileAccess.Write, createNew: state is not null);
+        state?.Destination?.Verify(output);
         output.SetLength(0);
         input.CopyTo(output);
         return destination;

@@ -1,3 +1,4 @@
+using Agent.Core.Engine.FrontDesk;
 using System.Diagnostics;
 using Agent.Core.Settings;
 using Agent.Core.Tools;
@@ -85,22 +86,22 @@ public sealed class FileAccessBoundaryTests : IDisposable
         await Assert.ThrowsAsync<InvalidOperationException>(() => _files.ReadTextAsync(file, cancellationToken: token));
         await Assert.ThrowsAsync<InvalidOperationException>(() => _files.WriteTextAsync(file, "new", token));
         await Assert.ThrowsAsync<InvalidOperationException>(() => _files.ReplaceRegexAsync(file, ".", "x", token));
-        Assert.Throws<InvalidOperationException>(() => _files.CopyFile(file, "copy.txt"));
-        Assert.Throws<InvalidOperationException>(() => _files.CopyFile(source, "linked/sub/copy.txt"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _files.CopyFileAsync(file, "copy.txt", TransferApproval.Approve(), TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _files.CopyFileAsync(source, "linked/sub/copy.txt", TransferApproval.Approve(), TestContext.Current.CancellationToken));
         Assert.False(Directory.Exists(Path.Combine(_input, "sub")));
         Assert.Equal("original", File.ReadAllText(source));
     }
 
     [Fact]
-    public void ChecksRedirectedDestinationAfterSuccessfulCopy()
+    public async Task ChecksRedirectedDestinationAfterSuccessfulCopy()
     {
         var files = new FileTools(_input, ownFolderAbsolutePath: _output,
             sharedFolders: [new(_input, WorkFolderMode.ReadOnly)]);
-        var saved = files.CopyFile("data.txt", "sub/copy.txt");
+        var saved = await files.CopyFileAsync("data.txt", "sub/copy.txt", TransferApproval.Approve(), TestContext.Current.CancellationToken);
         Assert.Equal("original", File.ReadAllText(saved));
         Directory.Move(Path.Combine(_output, "sub"), Path.Combine(_output, "previous"));
         LinkDirectory("sub");
-        Assert.Throws<InvalidOperationException>(() => files.CopyFile("data.txt", "sub/copy.txt"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => files.CopyFileAsync("data.txt", "sub/copy.txt", TransferApproval.Approve(), TestContext.Current.CancellationToken));
         Assert.False(File.Exists(Path.Combine(_input, "copy.txt")));
     }
 
@@ -113,11 +114,26 @@ public sealed class FileAccessBoundaryTests : IDisposable
         var missing = Path.Combine(_input, "missing");
         _links.Add(File.CreateSymbolicLink(Path.Combine(_output, "link"), source));
         _links.Add(File.CreateSymbolicLink(Path.Combine(_output, "dangling"), missing));
-        Assert.Throws<InvalidOperationException>(() => _files.CopyFile("link", "copy"));
-        Assert.Throws<InvalidOperationException>(() => _files.CopyFile(source, "dangling"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _files.CopyFileAsync("link", "copy", TransferApproval.Approve(), TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _files.CopyFileAsync(source, "dangling", TransferApproval.Approve(), TestContext.Current.CancellationToken));
         await Assert.ThrowsAsync<InvalidOperationException>(() => _files.WriteTextAsync("link", "new", token));
         Assert.Equal("original", File.ReadAllText(source));
         Assert.False(File.Exists(missing));
+    }
+
+    [Fact]
+    public async Task MoveRechecksDestinationAfterApproval()
+    {
+        var service = new ToolApprovalService();
+        var source = Path.Combine(_output, "source");
+        File.WriteAllText(source, "original");
+        var move = _files.MoveFileAsync(source, "linked/target", service, TestContext.Current.CancellationToken);
+        var request = Assert.Single(service.Requests);
+        LinkDirectory("linked");
+        Assert.True(service.Respond(request.Id, ApprovalResponse.Approve));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => move);
+        Assert.Equal("original", File.ReadAllText(source));
+        Assert.False(File.Exists(Path.Combine(_input, "target")));
     }
 
     public void Dispose()

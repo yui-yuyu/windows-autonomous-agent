@@ -22,12 +22,12 @@ public sealed class FileCopyToolTests : IDisposable
     }
 
     [Fact]
-    public void CopiesBinaryFromReadOnlyFolderAndRecordsDestination()
+    public async Task CopiesBinaryFromReadOnlyFolderAndRecordsDestination()
     {
         var recorder = new StepRecorder();
-        var tool = new FileCopyTool(_files, recorder);
+        var tool = new FileCopyTool(_files, recorder, TransferApproval.Approve());
         var target = Path.Combine(_files.WorkRoot, "sub", "copy.bin");
-        Assert.Contains(target, tool.CopyFile(_source, Path.Combine("sub", "copy.bin")));
+        Assert.Contains(target, await tool.CopyFile(_source, Path.Combine("sub", "copy.bin"), TestContext.Current.CancellationToken));
         Assert.Equal(File.ReadAllBytes(_source), File.ReadAllBytes(target));
         var step = Assert.Single(recorder.Steps);
         Assert.Equal("file_copy", step.ToolName);
@@ -35,30 +35,30 @@ public sealed class FileCopyToolTests : IDisposable
     }
 
     [Fact]
-    public void OverwritesExistingFile()
+    public async Task OverwritesExistingFile()
     {
         var target = Path.Combine(_files.WorkRoot, "copy.bin");
         File.WriteAllText(target, "previous");
-        _files.CopyFile(_source, target);
+        await _files.CopyFileAsync(_source, target, TransferApproval.Approve(), TestContext.Current.CancellationToken);
         Assert.Equal(File.ReadAllBytes(_source), File.ReadAllBytes(target));
     }
 
     [Fact]
-    public void RejectsOutsideSourceAndDestination()
+    public async Task RejectsOutsideSourceAndDestination()
     {
         var outside = Path.Combine(_root.FullName, "outside");
         File.WriteAllText(outside, "original");
-        Assert.Throws<InvalidOperationException>(() => _files.CopyFile(outside, "copy.bin"));
-        Assert.Throws<InvalidOperationException>(() => _files.CopyFile(_source, "../outside"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _files.CopyFileAsync(outside, "copy.bin", TransferApproval.Approve(), TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _files.CopyFileAsync(_source, "../outside", TransferApproval.Approve(), TestContext.Current.CancellationToken));
         Assert.Equal("original", File.ReadAllText(outside));
     }
 
     [Fact]
-    public void RejectsReadOnlyDestinationAndEscapingRedirect()
+    public async Task RejectsReadOnlyDestinationAndEscapingRedirect()
     {
         var target = Path.Combine(_root.FullName, "input", "copy.bin");
-        Assert.Throws<InvalidOperationException>(() => _files.CopyFile(_source, target));
-        Assert.Throws<InvalidOperationException>(() => _files.CopyFile(_source, "../input/copy.bin"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _files.CopyFileAsync(_source, target, TransferApproval.Approve(), TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _files.CopyFileAsync(_source, "../input/copy.bin", TransferApproval.Approve(), TestContext.Current.CancellationToken));
         Assert.False(File.Exists(target));
     }
 
@@ -82,19 +82,19 @@ public sealed class FileCopyToolTests : IDisposable
     }
 
     [Fact]
-    public void RedirectsRelativeDestinationFromReadOnlyRoot()
+    public async Task RedirectsRelativeDestinationFromReadOnlyRoot()
     {
         var input = Path.GetDirectoryName(_source)!;
         var files = new FileTools(input, ownFolderAbsolutePath: _own,
             sharedFolders: [new(input, WorkFolderMode.ReadOnly)]);
-        Assert.Equal(Path.Combine(_own, "copy.bin"), files.CopyFile("data.bin", "copy.bin"));
+        Assert.Equal(Path.Combine(_own, "copy.bin"), await files.CopyFileAsync("data.bin", "copy.bin", TransferApproval.Approve(), TestContext.Current.CancellationToken));
         Assert.False(File.Exists(Path.Combine(input, "copy.bin")));
     }
 
     [Fact]
-    public void RejectsDirectorySource()
+    public async Task RejectsDirectorySource()
     {
-        Assert.Throws<InvalidOperationException>(() => _files.CopyFile(".", "copy"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _files.CopyFileAsync(".", "copy", TransferApproval.Approve(), TestContext.Current.CancellationToken));
     }
 
     public void Dispose() => _root.Delete(true);

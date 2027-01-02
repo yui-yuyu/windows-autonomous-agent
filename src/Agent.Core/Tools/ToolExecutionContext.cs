@@ -14,4 +14,5 @@ internal sealed record ToolExecutionContext(
     IFrontDeskActions? Actions = null,
     Action<string>? OnToolCalled = null,
     ConversationChannelConfig? Channel = null,
-    bool IncludeTools = true);
+    bool IncludeTools = true,
+    ToolApprovalService? Approvals = null);

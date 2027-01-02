@@ -760,6 +760,7 @@ public sealed partial class GoalCycleEngine
 
     private async Task<CycleReport?> ExecuteCycleAsync(CancellationToken cancellationToken, bool fromLoop)
     {
+        if (!CanRun) throw new InvalidOperationException("保存保留中のためサイクルを開始できません。");
         var cycle = _lifecycle.BeginCycle(cancellationToken, fromLoop, out var cycleToken);
         if (cycle is null) return null;
         try

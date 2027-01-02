@@ -134,7 +134,7 @@ public partial class MainWindow : System.Windows.Window
         var loaded = await _runtime.RestoreAsync();
         if (_exitRequested) return;
         _stateRestored = loaded.Status == StateLoadStatus.Restored && loaded.State.Frameworks.Count > 0;
-        _stateLoadNotice = loaded.Status switch
+        _stateLoadNotice = loaded.RecoveryNotice ?? loaded.Status switch
         {
             StateLoadStatus.ReadFailed => $"状態: 読み込みに失敗したため、新規状態で起動しました。保存を保留しています - {loaded.Error}",
             StateLoadStatus.Invalid or StateLoadStatus.Blank when loaded.BackupPath is null =>

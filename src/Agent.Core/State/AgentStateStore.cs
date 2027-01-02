@@ -9,7 +9,10 @@ public enum StateSaveResult { Saved, Blocked, Failed }
 public enum StateLoadStatus { Missing, Restored, Blank, Invalid, ReadFailed }
 
 public sealed record StateLoadResult(
-    StateLoadStatus Status, AgentState State, string? BackupPath = null, string? Error = null);
+    StateLoadStatus Status, AgentState State, string? BackupPath = null, string? Error = null)
+{
+    public string? RecoveryNotice { get; init; }
+}
 
 /// <summary>
 /// AgentState の JSON 永続化。終了・クラッシュ後もサイクルを再開できるようにする。
@@ -44,6 +47,20 @@ public sealed class AgentStateStore
         {
             _canSave = false;
             var result = await ReadAsync(cancellationToken);
+            if (result.Status == StateLoadStatus.Restored && FrameworkRestore.Repair(result.State) is { } notice)
+            {
+                try
+                {
+                    // 保存が確定するまで CanSave（実行許可）を開かない。
+                    await WriteAsync(result.State, cancellationToken);
+                    result = result with { RecoveryNotice = notice };
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+                {
+                    return result with { Error = ex.Message,
+                        RecoveryNotice = $"状態: 枠組みの復旧結果を保存できないため実行を停止しました。{ex.Message}" };
+                }
+            }
             _canSave = result.Status is StateLoadStatus.Missing or StateLoadStatus.Restored
                 || result.BackupPath is not null;
             return result;
@@ -78,7 +95,8 @@ public sealed class AgentStateStore
         try
         {
             var state = JsonSerializer.Deserialize<AgentState>(text, JsonOptions);
-            return state?.Frameworks is null || state.ChatHistory is null
+            return state?.Frameworks is null || state.Frameworks.Any(f => f?.Goal is null)
+                || state.ChatHistory is null
                 || state.ConversationChannels is null || state.Schedules is null || state.ScheduleQueue is null
                 ? BackupOriginal(StateLoadStatus.Invalid)
                 : new(StateLoadStatus.Restored, state);
@@ -122,22 +140,27 @@ public sealed class AgentStateStore
                 Directory.CreateDirectory(dir);
             }
             MailboxState.Prune(state);
-            state.LastUpdatedAt = DateTimeOffset.Now;
-            // 一時ファイルへ書いてから置き換え、保存途中の終了で
-            // state.json 本体が壊れないようにする
-            var tempPath = _filePath + ".tmp";
-            await using (var stream = File.Create(tempPath))
-            {
-                await JsonSerializer.SerializeAsync(
-                    stream, state, JsonOptions, cancellationToken);
-                await stream.FlushAsync(cancellationToken);
-            }
-            File.Move(tempPath, _filePath, overwrite: true);
+            await WriteAsync(state, cancellationToken);
             return StateSaveResult.Saved;
         }
         finally
         {
             _fileLock.Release();
         }
+    }
+
+    private async Task WriteAsync(AgentState state, CancellationToken cancellationToken)
+    {
+        state.LastUpdatedAt = DateTimeOffset.Now;
+        // 一時ファイルへ書いてから置き換え、保存途中の終了で
+        // state.json 本体が壊れないようにする
+        var tempPath = _filePath + ".tmp";
+        await using (var stream = File.Create(tempPath))
+        {
+            await JsonSerializer.SerializeAsync(
+                stream, state, JsonOptions, cancellationToken);
+            await stream.FlushAsync(cancellationToken);
+        }
+        File.Move(tempPath, _filePath, overwrite: true);
     }
 }

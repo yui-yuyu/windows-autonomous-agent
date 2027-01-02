@@ -14,7 +14,7 @@ namespace Agent.App;
 /// <summary>起動ごとに一組の状態・ランナー・エンジン・窓口を所有する。</summary>
 internal sealed class AppRuntime
 {
-    public AgentSettings Settings { get; } = new();
+    public AgentSettings Settings { get; } = new AgentSettingsLoader().Load();
     public AgentState State { get; } = new();
     private readonly AgentStateStore _store;
     public bool CanSave => _store.CanSave;

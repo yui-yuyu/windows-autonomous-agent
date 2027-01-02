@@ -80,8 +80,8 @@ internal sealed class MafAgentFactory(AgentSettings settings, MafChatClientFacto
     private CompactionProvider CreateCompactionProvider(
         IChatClient chatClient, string summarizationPrompt)
     {
-        var triggerTokens = Math.Max(10, settings.ResolvedPlannerCompactionTriggerTokens);
-        var targetTokens = Math.Clamp(settings.ResolvedPlannerCompactionTargetTokens, 5, triggerTokens - 1);
+        var triggerTokens = settings.Compaction.TriggerTokens;
+        var targetTokens = settings.Compaction.TargetTokens;
         var strategy = new SummarizationCompactionStrategy(
             chatClient,
             CompactionTriggers.TokensExceed(triggerTokens),

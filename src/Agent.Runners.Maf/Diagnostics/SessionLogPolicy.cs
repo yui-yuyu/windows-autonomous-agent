@@ -1,3 +1,4 @@
+using Agent.Core.Settings;
 using System.ClientModel.Primitives;
 using System.Diagnostics;
 using System.Text;
@@ -11,7 +12,7 @@ namespace Agent.Runners.Maf.Diagnostics;
 /// <summary>
 /// HTTP パイプライン層で、実際に流れたリクエスト／レスポンスをセッションログへ記録するポリシー。
 /// PipelinePosition.BeforeTransport で RequestSettingsPolicy の後ろに差し込むため、
-/// 最終形の URL（api-version 付与後）やヘッダをそのまま残せる。
+/// URL のクエリや秘密を含むヘッダはマスクして残す。
 /// 秘密情報のマスキング: api-key / Authorization（および類似名）ヘッダの値は必ず "***" に伏せる。
 /// レスポンスは BufferContent で読み切ってから記録するため、後段の SDK 処理にも影響しない。
 /// 現在のセッション（SessionLog.Current）が無い呼び出しは記録しない。
@@ -23,14 +24,6 @@ internal sealed class SessionLogPolicy : PipelinePolicy
 
     /// <summary>これを超えるボディは JSON パース自体を諦め、文字列のまま切り詰める（病的な巨大ペイロード対策）。</summary>
     private const int MaxParseChars = 4_000_000;
-
-    private static readonly HashSet<string> SecretHeaders = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "api-key",
-        "Authorization",
-        "x-api-key",
-        "Ocp-Apim-Subscription-Key",
-    };
 
     public override void Process(
         PipelineMessage message, IReadOnlyList<PipelinePolicy> pipeline, int currentIndex)
@@ -121,7 +114,7 @@ internal sealed class SessionLogPolicy : PipelinePolicy
                 InputChars: inputChars,
                 Session: session.SessionName,
                 Method: message.Request.Method,
-                Url: message.Request.Uri?.ToString() ?? string.Empty,
+                Url: SettingsMask.Endpoint(message.Request.Uri?.ToString() ?? string.Empty),
                 RequestHeaders: SnapshotHeaders(message.Request.Headers),
                 RequestBody: ToLogBody(requestBody),
                 Status: response?.Status ?? 0,
@@ -170,7 +163,7 @@ internal sealed class SessionLogPolicy : PipelinePolicy
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (name, value) in headers)
         {
-            result[name] = SecretHeaders.Contains(name) ? "***" : value;
+            result[name] = SettingsMask.IsSecretName(name) ? "***" : value;
         }
         return result;
     }

@@ -77,7 +77,7 @@ public static class DotEnv
         yield return Path.Combine(appDataDirectory, "WindowsAutonomousAgent", ".env");
     }
 
-    private static IReadOnlyDictionary<string, string> Parse(string path)
+    internal static IReadOnlyDictionary<string, string> Parse(string path)
     {
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var rawLine in File.ReadAllLines(path))

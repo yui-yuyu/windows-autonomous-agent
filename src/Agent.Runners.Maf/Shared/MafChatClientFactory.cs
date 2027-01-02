@@ -14,13 +14,13 @@ namespace Agent.Runners.Maf.Shared;
 /// <summary>プロバイダの SDK クライアントを共有し、store=false のチャットクライアントを作る。</summary>
 internal sealed class MafChatClientFactory
 {
-    private readonly AgentSettings _settings;
+    private readonly ModelConnection _model;
     private readonly PipelineTransport? _transport;
     private readonly Lazy<OpenAIClient> _client;
 
     internal MafChatClientFactory(AgentSettings settings, PipelineTransport? transport)
     {
-        _settings = settings;
+        _model = settings.Model;
         _transport = transport;
         _client = new Lazy<OpenAIClient>(CreateClient);
     }
@@ -38,11 +38,11 @@ internal sealed class MafChatClientFactory
     {
         // 設定不備（Meta 選択時のキー欠落等）は、暗号めいた接続エラーではなく
         // 何を設定すればよいか分かる例外で知らせる
-        if (_settings.ModelConfigurationError is { } configurationError)
+        if (!_model.IsConfigured)
         {
-            throw new InvalidOperationException(configurationError);
+            throw new InvalidOperationException(_model.Error ?? "モデル接続が未設定です。");
         }
-        return _settings.ResolvedModelProvider switch
+        return _model.Provider switch
         {
             ModelProvider.MetaModelApi => CreateMetaClient(),
             _ => CreateAzureClient(),
@@ -51,13 +51,13 @@ internal sealed class MafChatClientFactory
 
     private AzureOpenAIClient CreateAzureClient()
     {
-        var endpoint = new Uri(_settings.ResolvedAzureEndpoint);
+        var endpoint = new Uri(_model.AzureEndpoint);
         var options = new AzureOpenAIClientOptions();
         // 追加ヘッダ／クエリ（api-version 含む）をリクエスト直前に付与する。
         // BeforeTransport なので Responses サブクライアントにも同じパイプラインが効く。
         options.AddPolicy(
             new RequestSettingsPolicy(
-                _settings.ResolvedAzureHeaders, _settings.ResolvedAzureQueryParameters),
+                _model.AzureHeaders, _model.AzureQueryParameters),
             PipelinePosition.BeforeTransport);
         // セッションログ記録は設定付与の後ろに差し込み、最終形のリクエストを残す。
         options.AddPolicy(new SessionLogPolicy(), PipelinePosition.BeforeTransport);
@@ -66,7 +66,7 @@ internal sealed class MafChatClientFactory
             // テスト／検証用にトランスポートを差し替えられるようにする（通常は null）
             options.Transport = _transport;
         }
-        var apiKey = _settings.ResolvedAzureApiKey;
+        var apiKey = _model.AzureApiKey;
         return string.IsNullOrWhiteSpace(apiKey)
             ? new AzureOpenAIClient(endpoint, new DefaultAzureCredential(), options)
             : new AzureOpenAIClient(endpoint, new ApiKeyCredential(apiKey), options);
@@ -76,7 +76,7 @@ internal sealed class MafChatClientFactory
     {
         var options = new OpenAIClientOptions
         {
-            Endpoint = new Uri(_settings.ResolvedMetaEndpoint),
+            Endpoint = new Uri(_model.MetaEndpoint),
         };
         // セッションログ記録を差し込み、最終形のリクエストを残す（Azure 経路と同じ）。
         // Azure 用の追加ヘッダ／クエリ（api-version 等）は Meta へは付けない。
@@ -88,7 +88,7 @@ internal sealed class MafChatClientFactory
             new HttpClient(new MetaResponseNormalizingHandler(new HttpClientHandler())));
         // キーの存在は CreateClient の ModelConfigurationError チェックで保証済み。
         // ApiKeyCredential が Authorization: Bearer を付与する。
-        return new OpenAIClient(new ApiKeyCredential(_settings.ResolvedMetaApiKey!), options);
+        return new OpenAIClient(new ApiKeyCredential(_model.MetaApiKey!), options);
     }
 
     /// <summary>store=false 構成の IChatClient を作る。</summary>
@@ -101,7 +101,7 @@ internal sealed class MafChatClientFactory
         return _client.Value
             .GetResponsesClient()
             .AsIChatClientWithStoredOutputDisabled(
-                _settings.ResolvedModelName,
+                _model.Name,
                 includeReasoningEncryptedContent: true);
 #pragma warning restore OPENAI001, MAAI001
     }

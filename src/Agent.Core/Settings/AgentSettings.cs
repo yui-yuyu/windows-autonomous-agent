@@ -22,14 +22,20 @@ public sealed class AgentSettings
         _findPersona = () => FrontPersona.CandidatePaths(baseDirectory, appDataDirectory).FirstOrDefault(File.Exists);
     }
 
-    public AgentSettings()
+    private readonly AgentSettingsLoader _loader;
+    public AgentSettings() : this(new AgentSettingsLoader()) { }
+
+    internal AgentSettings(AgentSettingsLoader loader)
     {
-        // 初期化時に .env を読み、未設定の項目を補えるようにする
-        DotEnv.EnsureLoaded();
+        _loader = loader;
+        _model = new(() => loader.ResolveModel(this));
+        _compaction = new(() => loader.ResolveCompaction(this));
     }
 
+    internal const string PlaceholderEndpoint = "https://<your-resource>.openai.azure.com/";
+
     /// <summary>Azure OpenAI エンドポイント（プレースホルダ。実値は環境側で設定する）。</summary>
-    public string AzureEndpoint { get; set; } = "https://<your-resource>.openai.azure.com/";
+    public string AzureEndpoint { get; set; } = PlaceholderEndpoint;
 
     /// <summary>
     /// Azure のデプロイ名。当面は GPT-6 Luna 系を想定したプレースホルダ。
@@ -69,218 +75,29 @@ public sealed class AgentSettings
     /// </summary>
     public string? MetaModel { get; set; }
 
-    /// <summary>
-    /// 実際に使うエンドポイント。環境変数／.env があればそちらを優先する。
-    /// パスの補完は行わず、設定された値をそのまま使う（Azure API Management 等の
-    /// ゲートウェイ経由でも、呼び出し側が意図したパスでそのまま届くようにするため）。
-    /// Responses API を使う場合は、エンドポイント側に /openai/v1/ までのパスを
-    /// 含めて設定すること。
-    /// </summary>
-    public string ResolvedAzureEndpoint =>
-        GetConfiguredValue("AZURE_OPENAI_ENDPOINT") ?? AzureEndpoint;
+    // オブジェクト初期化子で指定した既定値も取り込む。AppRuntime では Load 時に両方を確定する。
+    private readonly Lazy<ModelConnection> _model;
+    private readonly Lazy<CompactionSettings> _compaction;
+    public ModelConnection Model => _model.Value;
+    public CompactionSettings Compaction => _compaction.Value;
+    internal string? DotEnvPath => _loader.SourcePath;
+    private string? GetConfiguredValue(string name) => _loader.Get(name);
 
-    /// <summary>実際に使うデプロイ名。環境変数／.env があればそちらを優先する。</summary>
-    public string ResolvedAzureDeploymentName =>
-        GetConfiguredValue("AZURE_OPENAI_DEPLOYMENT") ?? AzureDeploymentName;
-
-    /// <summary>実際に使うAPIキー。環境変数／.env があればそちらを優先する。</summary>
-    public string? ResolvedAzureApiKey =>
-        GetConfiguredValue("AZURE_OPENAI_API_KEY") ?? AzureApiKey;
-
-    /// <summary>実際に使う api-version。環境変数／.env があればそちらを優先する。</summary>
-    public string? ResolvedAzureApiVersion =>
-        GetConfiguredValue("AZURE_OPENAI_API_VERSION") ?? AzureApiVersion;
-
-    /// <summary>
-    /// 実際に付与するヘッダ。プロパティ指定に環境変数 AZURE_OPENAI_HEADERS
-    /// （Name=Value;Name2=Value2 形式）を上書きマージする。
-    /// </summary>
-    public IReadOnlyDictionary<string, string> ResolvedAzureHeaders =>
-        MergePairs(AzureHeaders, GetConfiguredValue("AZURE_OPENAI_HEADERS"));
-
-    /// <summary>
-    /// 実際に付与するクエリパラメータ。プロパティ指定に環境変数 AZURE_OPENAI_QUERY
-    /// （同形式）を上書きマージし、最後に api-version（ResolvedAzureApiVersion）を反映する。
-    /// </summary>
-    public IReadOnlyDictionary<string, string> ResolvedAzureQueryParameters
-    {
-        get
-        {
-            var merged = MergePairs(AzureQueryParameters, GetConfiguredValue("AZURE_OPENAI_QUERY"));
-            if (ResolvedAzureApiVersion is { Length: > 0 } version)
-            {
-                merged["api-version"] = version;
-            }
-            return merged;
-        }
-    }
-
-    /// <summary>
-    /// 実際に使うプロバイダ。環境変数／.env の AGENT_MODEL_PROVIDER があればそちらを優先する。
-    /// "azure" / "azure-openai" で Azure OpenAI、"meta" / "meta-model-api" で Meta Model API。
-    /// 未指定は Azure OpenAI（既存環境の動作を変えない）。解釈できない値は
-    /// 黙って倒さず、設定ミスとして例外で知らせる。
-    /// </summary>
-    public ModelProvider ResolvedModelProvider
-    {
-        get
-        {
-            var value = GetConfiguredValue("AGENT_MODEL_PROVIDER") ?? Provider;
-            if (string.IsNullOrWhiteSpace(value))
-            {
-                return ModelProvider.AzureOpenAi;
-            }
-            return value.Trim().ToLowerInvariant().Replace("-", "").Replace("_", "").Replace(" ", "") switch
-            {
-                "azure" or "azureopenai" => ModelProvider.AzureOpenAi,
-                "meta" or "metamodelapi" or "modelapi" => ModelProvider.MetaModelApi,
-                _ => throw new InvalidOperationException(
-                    $"AGENT_MODEL_PROVIDER の値 '{value}' を解釈できません。" +
-                    "\"azure\"（Azure OpenAI）か \"meta\"（Meta Model API）を指定してください。"),
-            };
-        }
-    }
-
-    /// <summary>実際に使う Meta Model API エンドポイント。環境変数／.env があればそちらを優先する。</summary>
-    public string ResolvedMetaEndpoint =>
-        GetConfiguredValue("META_MODEL_API_ENDPOINT") ?? MetaEndpoint;
-
-    /// <summary>
-    /// 実際に使う Meta Model API のモデル名。環境変数／.env があればそちらを優先する。
-    /// 既定値は無く、未指定なら null（Meta 選択時は設定エラーとして扱う）。
-    /// </summary>
-    public string? ResolvedMetaModel =>
-        GetConfiguredValue("META_MODEL_API_MODEL") ?? MetaModel;
-
-    /// <summary>
-    /// Meta Model API の API キー。環境変数／.env の MODEL_API_KEY からのみ読む
-    /// （設定プロパティやリポジトリへ平文で置かせないため、直接指定の口は作らない）。
-    /// </summary>
-    public string? ResolvedMetaApiKey => GetConfiguredValue("MODEL_API_KEY");
-
-    /// <summary>
-    /// 実際に使うモデル名（Azure はデプロイ名、Meta はモデル名）。
-    /// セッションログの表示や Responses リクエストのモデル指定に使う。
-    /// </summary>
-    public string ResolvedModelName => ResolvedModelProvider switch
-    {
-        ModelProvider.MetaModelApi => ResolvedMetaModel ?? string.Empty,
-        _ => ResolvedAzureDeploymentName,
-    };
-
-    /// <summary>実環境変数 > .env の順で値を引く（どちらも無ければ null）。</summary>
-    private static string? GetConfiguredValue(string name)
-    {
-        var env = Environment.GetEnvironmentVariable(name);
-        return string.IsNullOrWhiteSpace(env) ? DotEnv.Get(name) : env;
-    }
-
-    private static Dictionary<string, string> MergePairs(
-        Dictionary<string, string> basePairs, string? serializedPairs)
-    {
-        var merged = new Dictionary<string, string>(basePairs, StringComparer.OrdinalIgnoreCase);
-        if (string.IsNullOrWhiteSpace(serializedPairs))
-        {
-            return merged;
-        }
-        foreach (var part in serializedPairs.Split(';', StringSplitOptions.RemoveEmptyEntries))
-        {
-            var separator = part.IndexOf('=');
-            if (separator <= 0)
-            {
-                continue;
-            }
-            var name = part[..separator].Trim();
-            if (name.Length > 0)
-            {
-                merged[name] = part[(separator + 1)..].Trim();
-            }
-        }
-        return merged;
-    }
-
-    /// <summary>
-    /// Azure 接続に使える設定が揃っているか（プレースホルダのままなら false）。
-    /// App はこれを見て MafRunnerFactory と DummyRunnerFactory を切り替える。
-    /// </summary>
-    public bool HasAzureConfiguration =>
-        !string.IsNullOrWhiteSpace(ResolvedAzureEndpoint)
-        && !ResolvedAzureEndpoint.Contains('<')
-        && Uri.TryCreate(ResolvedAzureEndpoint, UriKind.Absolute, out _)
-        && !string.IsNullOrWhiteSpace(ResolvedAzureDeploymentName);
-
-    /// <summary>
-    /// Meta Model API 接続に使える設定が揃っているか（キー・モデル名・エンドポイント）。
-    /// </summary>
-    public bool HasMetaConfiguration =>
-        !string.IsNullOrWhiteSpace(ResolvedMetaApiKey)
-        && !string.IsNullOrWhiteSpace(ResolvedMetaModel)
-        && Uri.TryCreate(ResolvedMetaEndpoint, UriKind.Absolute, out _);
-
-    /// <summary>
-    /// 選択中プロバイダの接続設定が揃っているか。
-    /// App はこれを見て MafRunnerFactory と DummyRunnerFactory を切り替える。
-    /// </summary>
-    public bool HasModelConfiguration
-    {
-        get
-        {
-            try
-            {
-                return ResolvedModelProvider switch
-                {
-                    ModelProvider.MetaModelApi => HasMetaConfiguration,
-                    _ => HasAzureConfiguration,
-                };
-            }
-            catch (InvalidOperationException)
-            {
-                return false;
-            }
-        }
-    }
-
-    /// <summary>
-    /// プロバイダ設定の不備を人間向けに説明する文字列（問題なければ null）。
-    /// Meta を選んだのに MODEL_API_KEY が無い等、「設定したつもりなのにダミーで動く」
-    /// 状態を画面で分かるようにするためのもの。Azure 未設定（プレースホルダのまま）は
-    /// 従来どおりダミーフォールバックが正常系なのでエラー扱いしない。
-    /// </summary>
-    public string? ModelConfigurationError
-    {
-        get
-        {
-            ModelProvider provider;
-            try
-            {
-                provider = ResolvedModelProvider;
-            }
-            catch (InvalidOperationException ex)
-            {
-                return ex.Message;
-            }
-            if (provider != ModelProvider.MetaModelApi)
-            {
-                return null;
-            }
-            if (string.IsNullOrWhiteSpace(ResolvedMetaApiKey))
-            {
-                return "Meta Model API が選択されていますが、API キーが設定されていません。" +
-                    "環境変数 MODEL_API_KEY（または .env）にキーを設定して再起動してください。";
-            }
-            if (string.IsNullOrWhiteSpace(ResolvedMetaModel))
-            {
-                return "Meta Model API が選択されていますが、モデル名が指定されていません（既定モデルはありません）。" +
-                    "環境変数 META_MODEL_API_MODEL（または .env）に muse-ember-1.1 等のモデル名を指定して再起動してください。";
-            }
-            if (!Uri.TryCreate(ResolvedMetaEndpoint, UriKind.Absolute, out _))
-            {
-                return $"Meta Model API のエンドポイント '{ResolvedMetaEndpoint}' が URL として解釈できません。" +
-                    "META_MODEL_API_ENDPOINT を確認してください（既定は https://api.meta.ai/v1）。";
-            }
-            return null;
-        }
-    }
+    public string ResolvedAzureEndpoint => Model.AzureEndpoint;
+    public string ResolvedAzureDeploymentName => Model.AzureDeploymentName;
+    public string? ResolvedAzureApiKey => Model.AzureApiKey;
+    public string? ResolvedAzureApiVersion => Model.AzureApiVersion;
+    public IReadOnlyDictionary<string, string> ResolvedAzureHeaders => Model.AzureHeaders;
+    public IReadOnlyDictionary<string, string> ResolvedAzureQueryParameters => Model.AzureQueryParameters;
+    public string ResolvedMetaEndpoint => Model.MetaEndpoint;
+    public string? ResolvedMetaModel => Model.MetaModel;
+    public string? ResolvedMetaApiKey => Model.MetaApiKey;
+    public ModelProvider ResolvedModelProvider => Model.Provider ?? throw new InvalidOperationException(Model.Error);
+    public string ResolvedModelName => Model.Name;
+    public bool HasAzureConfiguration => Model.HasAzureConfiguration;
+    public bool HasMetaConfiguration => Model.HasMetaConfiguration;
+    public bool HasModelConfiguration => Model.IsConfigured;
+    public string? ModelConfigurationError => Model.Error;
 
     /// <summary>ファイルツールの作業ルート（直接指定する場合のみ）。</summary>
     public string WorkRoot { get; set; } = string.Empty;
@@ -516,39 +333,8 @@ public sealed class AgentSettings
     /// </summary>
     public int PlannerCompactionTargetTokens { get; set; } = DefaultPlannerCompactionTargetTokens;
 
-    /// <summary>
-    /// 実際に使う圧縮トリガー。環境変数／.env の AGENT_PLANNER_COMPACT_TRIGGER_TOKENS が
-    /// あればそちらを優先する。解釈できない値や 0 以下の値は安全な既定に倒す。
-    /// </summary>
-    public int ResolvedPlannerCompactionTriggerTokens
-    {
-        get
-        {
-            var configured = GetConfiguredValue("AGENT_PLANNER_COMPACT_TRIGGER_TOKENS");
-            var value = int.TryParse(configured, out var parsed) ? parsed : PlannerCompactionTriggerTokens;
-            return value > 0 ? value : DefaultPlannerCompactionTriggerTokens;
-        }
-    }
-
-    /// <summary>
-    /// 実際に使う圧縮ターゲット。環境変数／.env の AGENT_PLANNER_COMPACT_TARGET_TOKENS が
-    /// あればそちらを優先する。解釈できない値や 0 以下の値は安全な既定に倒し、
-    /// トリガー以上になってしまう場合はトリガーの半分に倒す（圧縮が成立する形を保つ）。
-    /// </summary>
-    public int ResolvedPlannerCompactionTargetTokens
-    {
-        get
-        {
-            var configured = GetConfiguredValue("AGENT_PLANNER_COMPACT_TARGET_TOKENS");
-            var value = int.TryParse(configured, out var parsed) ? parsed : PlannerCompactionTargetTokens;
-            if (value <= 0)
-            {
-                value = DefaultPlannerCompactionTargetTokens;
-            }
-            var trigger = ResolvedPlannerCompactionTriggerTokens;
-            return value < trigger ? value : Math.Max(1, trigger / 2);
-        }
-    }
+    public int ResolvedPlannerCompactionTriggerTokens => Compaction.TriggerTokens;
+    public int ResolvedPlannerCompactionTargetTokens => Compaction.TargetTokens;
 
     /// <summary>スキルフォルダの場所。</summary>
     public string SkillsRoot { get; set; } = "skills";

@@ -23,42 +23,29 @@ public static class SettingsReport
         var lines = new List<string>();
 
         lines.Add("■ モデル接続");
-        string providerText;
-        try
+        var model = settings.Model;
+        var providerText = model.Provider switch
         {
-            providerText = settings.ResolvedModelProvider switch
-            {
-                ModelProvider.MetaModelApi => "Meta Model API",
-                _ => "Azure OpenAI",
-            };
-        }
-        catch (InvalidOperationException ex)
-        {
-            providerText = $"（解釈できません: {ex.Message}）";
-        }
+            ModelProvider.MetaModelApi => "Meta Model API",
+            ModelProvider.AzureOpenAi => "Azure OpenAI",
+            _ => "（解釈できません）",
+        };
         lines.Add($"プロバイダ: {providerText}");
         lines.Add($"ランナー: {runnerName}");
-        try
+        if (model.Provider == ModelProvider.MetaModelApi)
         {
-            if (settings.ResolvedModelProvider == ModelProvider.MetaModelApi)
-            {
-                lines.Add($"モデル名: {settings.ResolvedMetaModel ?? "（未指定）"}");
-                lines.Add($"エンドポイント: {settings.ResolvedMetaEndpoint}");
-                lines.Add($"APIキー（MODEL_API_KEY）: {MaskSecret(settings.ResolvedMetaApiKey)}");
-            }
-            else
-            {
-                lines.Add($"デプロイ名: {settings.ResolvedAzureDeploymentName}");
-                lines.Add($"エンドポイント: {settings.ResolvedAzureEndpoint}");
-                lines.Add($"APIキー（AZURE_OPENAI_API_KEY）: {MaskSecret(settings.ResolvedAzureApiKey)}");
-                lines.Add($"api-version: {settings.ResolvedAzureApiVersion ?? "（未指定）"}");
-                lines.Add($"追加ヘッダ: {DescribePairs(settings.ResolvedAzureHeaders)}");
-                lines.Add($"追加クエリ: {DescribePairs(settings.ResolvedAzureQueryParameters)}");
-            }
+            lines.Add($"モデル名: {model.MetaModel ?? "（未指定）"}");
+            lines.Add($"エンドポイント: {SettingsMask.Endpoint(model.MetaEndpoint)}");
+            lines.Add($"APIキー（MODEL_API_KEY）: {MaskSecret(model.MetaApiKey)}");
         }
-        catch (InvalidOperationException)
+        else if (model.Provider == ModelProvider.AzureOpenAi)
         {
-            // プロバイダ値自体が不正な場合は上の表示で足りる
+            lines.Add($"デプロイ名: {model.AzureDeploymentName}");
+            lines.Add($"エンドポイント: {SettingsMask.Endpoint(model.AzureEndpoint)}");
+            lines.Add($"APIキー（AZURE_OPENAI_API_KEY）: {MaskSecret(model.AzureApiKey)}");
+            lines.Add($"api-version: {model.AzureApiVersion ?? "（未指定）"}");
+            lines.Add($"追加ヘッダ: {DescribePairs(model.AzureHeaders)}");
+            lines.Add($"追加クエリ: {DescribePairs(model.AzureQueryParameters)}");
         }
         if (settings.ModelConfigurationError is { } configurationError)
         {
@@ -75,7 +62,7 @@ public static class SettingsReport
         lines.Add("");
 
         lines.Add("■ 設定ファイル");
-        lines.Add($".env: {DotEnv.SourcePath ?? "（見つかりません。実環境変数と既定値で動作）"}");
+        lines.Add($".env: {settings.DotEnvPath ?? "（見つかりません。実環境変数と既定値で動作）"}");
         var folders = settings.ResolvedWorkFolders;
         lines.Add(folders.FromFoldersJson
             ? $"folders.json: {folders.SourcePath}" +
@@ -123,7 +110,7 @@ public static class SettingsReport
         lines.Add($"文脈圧縮: トリガー {settings.ResolvedPlannerCompactionTriggerTokens:N0} / " +
                   $"ターゲット {settings.ResolvedPlannerCompactionTargetTokens:N0} トークン");
 
-        var warnings = folders.Warnings;
+        var warnings = folders.Warnings.Concat(settings.Compaction.Warnings).ToList();
         if (warnings.Count > 0)
         {
             lines.Add("");
@@ -144,14 +131,29 @@ public static class SettingsReport
             return "（なし）";
         }
         return string.Join(" / ", pairs.Select(pair =>
-            $"{pair.Key}={(IsSecretName(pair.Key) ? "********" : pair.Value)}"));
+            $"{pair.Key}={(SettingsMask.IsSecretName(pair.Key) ? "********" : pair.Value)}"));
+    }
+}
+
+internal static class SettingsMask
+{
+    internal static string Endpoint(string value)
+    {
+        if (value is AgentSettings.PlaceholderEndpoint or "<unset>")
+            return value;
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
+            uri.Scheme is not ("https" or "http") || uri.UserInfo.Length > 0)
+            return "（不正な URL）";
+        var index = value.IndexOfAny(['?', '#']);
+        return index >= 0
+            ? value[..index] + "?********" : value;
     }
 
-    private static bool IsSecretName(string name)
+    internal static bool IsSecretName(string name)
     {
         var key = name.ToLowerInvariant();
         return key.Contains("key") || key.Contains("token")
             || key.Contains("secret") || key.Contains("authorization")
-            || key.Contains("password");
+            || key.Contains("password") || key is "sig" or "signature" or "cookie" or "set-cookie";
     }
 }

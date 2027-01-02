@@ -202,6 +202,61 @@ public class CycleTests
         Assert.Equal(["waiting:3", "report", "attention"], events);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellationBlockedInLogWinsBeforeCommit(bool releaseAfterCycle)
+    {
+        using var agent = new TestAgent();
+        var engine = agent.Engine;
+        var framework = engine.AddFramework("調査", null, null);
+        var bridge = new FrontDeskActionBridge(engine, agent.Runners.FrameworkRunners);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        var token = timeout.Token;
+        using var inLog = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        using var replied = new ManualResetEventSlim();
+        Task<string>? reply = null;
+        var published = new List<CycleReport>();
+        engine.Log += message =>
+        {
+            if (!message.StartsWith("上司の介入により実行中", StringComparison.Ordinal)) return;
+            inLog.Set();
+            resume.Wait(token);
+        };
+        engine.PhaseRecorded += info =>
+        {
+            if (info.Record.Kind != CyclePhaseKind.CycleResultReport) return;
+            reply = Task.Run(async () =>
+            {
+                try { return await bridge.CancelCurrentActivityAsync("中断", token); }
+                finally { replied.Set(); }
+            }, token);
+            inLog.Wait(token);
+        };
+        engine.ReportProduced += published.Add;
+        engine.PhaseChanged += change =>
+        {
+            if (releaseAfterCycle || change.Phase != CyclePhase.Completed) return;
+            // 確定済み、かつサイクルの finally より前に窓口へ戻す。
+            resume.Set();
+            replied.Wait(token);
+        };
+
+        CycleReport result;
+        try { result = await engine.RunOneCycleAsync(token); }
+        finally { resume.Set(); }
+
+        Assert.NotNull(reply);
+        Assert.Contains("止める指示を出しました", await reply);
+        Assert.Equal(ShortTermGoalStatus.Cancelled, result.Outcome);
+        Assert.Same(result, Assert.Single(framework.Reports));
+        Assert.Same(result, Assert.Single(published));
+        Assert.Equal(1, framework.CycleCount);
+        Assert.False(engine.IsCycleRunning);
+    }
+
     [Fact]
     public async Task FrontDeskCancellationAfterCommitBeforePublicationExplainsCompletion()
     {

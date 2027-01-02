@@ -270,7 +270,6 @@ public sealed partial class GoalCycleEngine
     private void CommitCycle(CycleExecutionContext cycle, TokenUsage usage, CycleReport? report)
     {
         var framework = cycle.Framework;
-        cycle.Committed = true;
         framework.CycleCount = cycle.CycleNumber;
         if (report is not null)
         {
@@ -285,6 +284,11 @@ public sealed partial class GoalCycleEngine
     {
         var framework = cycle.Framework;
         var cycleNumber = cycle.CycleNumber;
+        if (!cycle.TryClose(out var reason))
+            throw new InvalidOperationException("サイクルは確定済みです。");
+        if (reason is not null)
+            return BuildSupervisorCancelledReport(cycle, reason);
+
         var (report, cycleUsage, escalation) = final;
         // トークン消費の累計を状態へ反映する（ロードマップ評価分を含む最終値で。
         // 全体累計と、この枠組みの累計の両方へ積む）

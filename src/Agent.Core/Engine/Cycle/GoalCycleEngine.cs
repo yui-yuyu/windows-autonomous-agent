@@ -89,10 +89,49 @@ public sealed partial class GoalCycleEngine
         public GoalFramework Framework { get; } = framework;
         public int CycleNumber { get; } = framework.CycleCount + 1;
         public DateTimeOffset StartedAt { get; } = DateTimeOffset.Now;
-        public CancellationTokenSource Cancellation { get; } = cancellation;
-        public string? SupervisorCancelReason { get; set; }
         public ReportResult? Draft { get; set; }
-        public bool Committed { get; set; }
+
+        private readonly object _gate = new();
+        private string? _cancelReason;
+        private bool _closed;
+        private int _owners = 1; // サイクル本体と、受付に成功した中止処理で CTS を共有する。
+
+        public bool TryRequestCancellation(string reason)
+        {
+            lock (_gate)
+            {
+                if (_closed || _cancelReason is not null || cancellation.IsCancellationRequested)
+                    return false;
+
+                _cancelReason = reason;
+                _owners++;
+                return true;
+            }
+        }
+
+        // ログや Cancel の完了を待たず、受付済みの理由で報告を決める。
+        public bool TryClose(out string? reason)
+        {
+            lock (_gate)
+            {
+                reason = _cancelReason;
+                if (_closed) return false;
+                _closed = true;
+                return true;
+            }
+        }
+
+        public void SignalCancellation() => cancellation.Cancel();
+
+        public void Release()
+        {
+            lock (_gate)
+            {
+                if (--_owners != 0) return;
+            }
+            cancellation.Dispose();
+        }
+
         public int AttemptNumber { get; set; }
         public string? GoalTitle { get; set; }
         public List<CycleAttempt> Attempts { get; } = new();
@@ -706,28 +745,28 @@ public sealed partial class GoalCycleEngine
     public async Task<CycleReport> RunOneCycleAsync(CancellationToken cancellationToken = default)
     {
         var framework = PrepareCycleFramework();
-        using var cycleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var cycleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var cycle = new CycleExecutionContext(framework, cycleCts);
         _activeCycle = cycle;
         try
         {
             return await RunOneCycleCoreAsync(cycle, cycleCts.Token);
         }
-        catch (OperationCanceledException) when (
-            !cycle.Committed && cycle.SupervisorCancelReason is not null && !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
-            // 中止時は中断ターンの履歴を保存しないため、次回は最後に保存できた
-            // 状態から再開する（中断ターンの履歴を引き継がない。Issue #29）
-            return BuildSupervisorCancelledReport(cycle, cycle.SupervisorCancelReason);
-        }
-        catch (OperationCanceledException) when (!cycle.Committed && cycle.Draft is not null)
-        {
-            CommitCycle(cycle, cycle.Draft.Usage, report: null);
+            if (!cycle.TryClose(out var reason)) throw;
+            if (reason is not null && !cancellationToken.IsCancellationRequested)
+                return BuildSupervisorCancelledReport(cycle, reason);
+
+            if (cycle.Draft is not null)
+                CommitCycle(cycle, cycle.Draft.Usage, report: null);
             throw;
         }
         finally
         {
+            cycle.TryClose(out _); // 例外終了時も、取得済みの参照からの新規受付を防ぐ。
             _activeCycle = null;
+            cycle.Release();
         }
     }
 
@@ -1381,16 +1420,20 @@ public sealed partial class GoalCycleEngine
     public bool CancelCurrentActivity(string reason)
     {
         var cycle = _activeCycle;
-        if (cycle is null || cycle.Committed || cycle.Cancellation.IsCancellationRequested)
-        {
+        var detail = string.IsNullOrWhiteSpace(reason) ? "上司指示による中止" : reason.Trim();
+        if (cycle is null || !cycle.TryRequestCancellation(detail))
             return false;
+
+        try
+        {
+            Log?.Invoke($"上司の介入により実行中のサイクル #{cycle.CycleNumber} を中止します: {detail}");
+            cycle.SignalCancellation();
+            return true;
         }
-        cycle.SupervisorCancelReason = string.IsNullOrWhiteSpace(reason)
-            ? "上司指示による中止"
-            : reason.Trim();
-        Log?.Invoke($"上司の介入により実行中のサイクル #{cycle.CycleNumber} を中止します: {cycle.SupervisorCancelReason}");
-        cycle.Cancellation.Cancel();
-        return true;
+        finally
+        {
+            cycle.Release();
+        }
     }
 
     /// <summary>上司の介入で中止されたサイクルの報告を組み立て、状態へ反映する。</summary>
@@ -1650,7 +1693,7 @@ public sealed partial class GoalCycleEngine
                 $"枠組み『{target.Goal.Title}』は定時実行のため再開・版上げできません。" +
                 "内容を変えたい場合はスケジュールを取り消してから通常ゴールとして登録してください。");
         }
-        if (IsCycleRunning && _activeCycle?.Framework.Id == target.Id)
+        if (_activeCycle?.Framework.Id == target.Id)
         {
             throw new InvalidOperationException(
                 $"枠組み『{target.Goal.Title}』は現在実行中のため、再開・版上げはできません。" +

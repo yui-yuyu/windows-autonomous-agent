@@ -76,10 +76,10 @@ public sealed partial class GoalCycleEngine
             if (proposalsResult.RoadmapRevision is { Revisions.Count: > 0 } revision
                 && framework.Roadmap is { } currentRoadmap)
             {
-                if (IsMinorRevision(currentRoadmap, revision, out var blockedReason))
+                if (RoadmapRevisionService.CreatePlan(currentRoadmap, revision, out var blockedReason) is { } plan)
                 {
-                    roadmapRevisionNote = ApplyRoadmapRevision(
-                        framework, currentRoadmap, revision, cycleNumber);
+                    roadmapRevisionNote = CommitRoadmapRevision(
+                        framework, currentRoadmap, revision, plan, cycleNumber);
                 }
                 else
                 {

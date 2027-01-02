@@ -48,6 +48,27 @@
                    FontSize="11" Foreground="Gray" Text="累計トークン: -" />
 
         <StackPanel Grid.Row="5">
+            <ScrollViewer MaxHeight="160" VerticalScrollBarVisibility="Auto">
+                <ItemsControl x:Name="ApprovalRequests">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Background="LightYellow" Margin="0,0,0,6">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock FontWeight="Bold" Text="ツール実行の承認待ち　"/>
+                                    <TextBlock Text="{Binding ExpiresAt, StringFormat=期限 {0:HH:mm:ss zzz}}"/>
+                                </StackPanel>
+                                <TextBlock Text="{Binding ToolId}" FontWeight="Bold" TextWrapping="Wrap"/>
+                                <TextBlock Text="{Binding Details}" TextWrapping="Wrap"/>
+                                <StackPanel Orientation="Horizontal">
+                                    <Button Content="承認" Width="80" Click="Approve_Click"/>
+                                    <Button Content="拒否" Width="80" Click="Reject_Click"/>
+                                    <Button Content="取り消し" Width="80" Click="CancelApproval_Click"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ScrollViewer>
             <TextBlock x:Name="SaveWarning" Visibility="Collapsed" Foreground="DarkRed"
                        Background="LightYellow" FontWeight="Bold" TextWrapping="Wrap" Padding="8" />
             <TextBlock x:Name="ToolsStatusText" Margin="0,0,0,8"

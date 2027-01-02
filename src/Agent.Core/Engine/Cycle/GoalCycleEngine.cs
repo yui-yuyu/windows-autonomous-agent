@@ -147,6 +147,7 @@ public sealed partial class GoalCycleEngine
     // トレイ格納中も生き続ける。例外で落ちたらエラー停止として記録し、
     // 窓口の resume_framework（Resume）で再起動できる。
     private readonly object _loopLock = new();
+    private bool _shutdownRequested;
     private CancellationTokenSource? _loopCts;
     private Task? _loopTask;
     // 定時実行の発火判定は、サイクル実行中でもキューへ溜められるよう
@@ -503,7 +504,7 @@ public sealed partial class GoalCycleEngine
         }
         lock (_loopLock)
         {
-            if (_loopTask is { IsCompleted: false })
+            if (_shutdownRequested || _loopTask is { IsCompleted: false })
             {
                 return;
             }
@@ -577,6 +578,21 @@ public sealed partial class GoalCycleEngine
         {
             // アプリ完全終了による協調的キャンセルは正常系
         }
+    }
+
+    /// <summary>
+    /// アプリの完全終了を通知し、窓口からの再起動を防いで実行中のサイクルを取り消す。
+    /// 窓口のターン停止後に StopLoopAsync で終了を待つ。
+    /// </summary>
+    public void RequestShutdown()
+    {
+        CancellationTokenSource? cts;
+        lock (_loopLock)
+        {
+            _shutdownRequested = true;
+            cts = _loopCts;
+        }
+        cts?.Cancel();
     }
 
     /// <summary>

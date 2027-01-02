@@ -1,3 +1,5 @@
+using Agent.App;
+using Agent.Core.State;
 using Agent.Core.Engine.FrontDesk;
 using System.Diagnostics;
 using System.Text.Json;
@@ -311,6 +313,65 @@ public sealed class CliProcessTests : IDisposable
         finally
         {
             await engine.StopLoopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ShutdownWhileAwaitingApprovalStopsLoopAndSavesWithoutStartingProcess()
+    {
+        using var agent = new TestAgent();
+        var approvals = new ToolApprovalService();
+        var pending = new TaskCompletionSource<Guid>(TaskCreationOptions.RunContinuationsAsynchronously);
+        approvals.Changed += () =>
+        {
+            if (approvals.Requests.FirstOrDefault() is { } request) pending.TrySetResult(request.Id);
+        };
+        var registry = new CliRegistry(agent.Runners.FrameworkRunners,
+            new CliToolFunction(ProtectedRunner(approvals), "test"), WriteMarker());
+        var path = Path.Combine(_root.FullName, "state.json");
+        var store = new AgentStateStore(path);
+        var state = (await store.LoadAsync(Token)).State;
+        var saves = new StateSaveQueue(() => store.SaveAsync(state, Token));
+        var engine = new GoalCycleEngine(registry, agent.Runners.Verifier, agent.Runners.Curator,
+            agent.Events, state, frameworksRoot: _root.FullName);
+        engine.AddFramework("調査", null, null);
+        var failures = new List<string>();
+        engine.LoopFailed += failures.Add;
+        var bridge = new FrontDeskActionBridge(engine, registry);
+        var desk = new FrontDeskService(agent.Runners.CreateFrontDesk(bridge), engine, bridge,
+            () => saves.SaveAsync());
+        var timeout = TimeSpan.FromSeconds(5);
+        try
+        {
+            await desk.StartAsync(Token);
+            engine.StartLoop();
+            var id = await pending.Task.WaitAsync(timeout, Token);
+            AppShutdown.Begin(engine, approvals);
+            // 検証の終了待ち中にループが先に抜ける順序を再現する。
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(Token);
+            deadline.CancelAfter(timeout);
+            while (engine.IsLoopRunning) await Task.Delay(10, deadline.Token);
+            Assert.Empty(failures);
+            engine.StartLoop();
+            Assert.False(engine.IsLoopRunning);
+            await desk.StopTurnsAsync().WaitAsync(timeout, Token);
+            await engine.StopLoopAsync().WaitAsync(timeout, Token);
+            await desk.StopAsync().WaitAsync(timeout, Token);
+            await saves.FlushAndCloseAsync().WaitAsync(timeout, Token);
+
+            Assert.Empty(failures);
+            Assert.Equal(EngineRunState.Waiting, engine.RunState);
+            Assert.False(engine.IsLoopRunning);
+            Assert.Empty(approvals.Requests);
+            Assert.False(approvals.Respond(id, ApprovalResponse.Approve));
+            Assert.False(File.Exists(Marker));
+            var restored = (await new AgentStateStore(path).LoadAsync(Token)).State;
+            Assert.Equal("調査", restored.ActiveFramework?.Goal.Title);
+        }
+        finally
+        {
+            await engine.StopLoopAsync();
+            await desk.StopAsync();
         }
     }
 

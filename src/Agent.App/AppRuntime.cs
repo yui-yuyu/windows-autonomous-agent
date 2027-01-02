@@ -105,7 +105,7 @@ internal sealed class AppRuntime
 
     private async Task StopCoreAsync()
     {
-        Tools.Approvals.Stop();
+        AppShutdown.Begin(Engine, Tools.Approvals);
         _startup.Cancel();
         if (_validation != null)
         {

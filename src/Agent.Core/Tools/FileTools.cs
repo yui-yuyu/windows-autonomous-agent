@@ -5,8 +5,7 @@ namespace Agent.Core.Tools;
 
 /// <summary>
 /// ファイル基本ツール（ネイティブ実装）。
-/// 一覧／読み（行範囲の部分読み込み対応）／書き／正規表現置換を提供する。
-/// 移動・削除は承認必須のため次段階で追加する。
+/// 一覧／読み（行範囲の部分読み込み対応）／書き／正規表現置換／ファイル移動を提供する。
 ///
 /// アクセス範囲（Issue #35、置き場所は Issue #39）:
 /// - 作業ルート（入力文書の共有領域）: 相対パスで指定し、読み取りのみ
@@ -135,7 +134,7 @@ public sealed class FileTools
     /// への相対指定は自フォルダ配下へ振り替え、派生元・他枠組み・範囲外への
     /// 書き込みは例外。戻り値は実際に保存する絶対パス。
     /// </summary>
-    private string ResolveWritable(string path)
+    private string ResolveWritable(string path, bool allowRedirect = true)
     {
         var full = ResolvePath(path);
         if (_ownFolder is null)
@@ -165,6 +164,10 @@ public sealed class FileTools
         }
         if (IsUnderSharedArea(full))
         {
+            if (!allowRedirect && FindSharedFolder(full)?.IsReadWrite != true)
+            {
+                throw new InvalidOperationException($"読み取り専用のフォルダは移動元・移動先に指定できません: {path}");
+            }
             if (_sharedFolders is not null)
             {
                 var folder = FindSharedFolder(full)!;
@@ -321,6 +324,29 @@ public sealed class FileTools
         var replaced = regex.Replace(content, replacement);
         await File.WriteAllTextAsync(full, replaced, cancellationToken);
         return count;
+    }
+
+    /// <summary>ファイルを上書きせずに移動し、移動先の絶対パスを返す。</summary>
+    public string MoveFile(string sourcePath, string destinationPath)
+    {
+        // 別の同名ファイルを移動しないよう、専用フォルダへの振り替えは両端とも禁止する。
+        var source = ResolveWritable(ResolveReadable(sourcePath), allowRedirect: false);
+        var destination = ResolveWritable(destinationPath, allowRedirect: false);
+        if (Directory.Exists(source))
+        {
+            throw new IOException($"フォルダは移動できません: {source}");
+        }
+        if (!File.Exists(source))
+        {
+            throw new FileNotFoundException($"移動元のファイルが存在しません: {source}", source);
+        }
+        if (string.IsNullOrEmpty(Path.GetFileName(destination)) || Directory.Exists(destination))
+        {
+            throw new IOException($"移動先にはファイル名を指定してください: {destination}");
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        File.Move(source, destination, overwrite: false);
+        return destination;
     }
 
     /// <summary>テキストを書き出し、実際に保存した絶対パスを返す。</summary>

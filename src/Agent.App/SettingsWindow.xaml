@@ -14,6 +14,7 @@
             <TreeViewItem Header="現在の設定" Tag="current" x:Name="CurrentCategory" />
             <TreeViewItem Header="対象フォルダ" Tag="folders" />
             <TreeViewItem Header="人格" Tag="persona" />
+            <TreeViewItem Header="ツール" Tag="tools" />
         </TreeView>
 
         <!-- 右: 選択カテゴリの設定項目 -->
@@ -134,6 +135,58 @@
                 <TextBlock Grid.Row="4" x:Name="PersonaStatusText" TextWrapping="Wrap"
                            FontSize="11" Foreground="Gray" Text="" />
             </Grid>
+
+            <DockPanel x:Name="ToolsPanel" Visibility="Collapsed">
+                <TextBlock DockPanel.Dock="Top" FontWeight="Bold" Margin="0,0,0,8"
+                           Text="CLI ツールの編集（反映は再起動後）" />
+                <TextBlock DockPanel.Dock="Bottom" x:Name="ToolEditStatusText" TextWrapping="Wrap" />
+                <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,8">
+                    <Button Content="追加" Width="70" Click="ToolAdd_Click" />
+                    <Button Content="削除" Width="70" Margin="8,0" Click="ToolRemove_Click" />
+                    <Button Content="tools.json に保存" Width="140" Click="ToolSave_Click" />
+                </StackPanel>
+                <ListBox x:Name="ToolEditList" Width="140" Margin="0,0,12,0" DisplayMemberPath="ListLabel" SelectionChanged="ToolSelectionChanged" />
+                <ScrollViewer x:Name="ToolFields" VerticalScrollBarVisibility="Auto">
+                    <StackPanel DataContext="{Binding SelectedItem, ElementName=ToolEditList}">
+                        <StackPanel.Style>
+                            <Style TargetType="StackPanel">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding}" Value="{x:Null}">
+                                        <Setter Property="Visibility" Value="Collapsed" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </StackPanel.Style>
+                        <StackPanel.Resources>
+                            <Style TargetType="TextBox">
+                                <Setter Property="Margin" Value="0,2,6,6" />
+                                <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
+                            </Style>
+                        </StackPanel.Resources>
+                        <TextBlock Text="ID（必須）" />
+                        <TextBox x:Name="ToolIdBox" Text="{Binding Id, UpdateSourceTrigger=PropertyChanged}" />
+                        <TextBlock Text="表示名" />
+                        <TextBox Text="{Binding DisplayName, UpdateSourceTrigger=PropertyChanged}" />
+                        <TextBlock Text="exe パス（必須、ファイル名のみでも可）" TextWrapping="Wrap" />
+                        <DockPanel>
+                            <Button DockPanel.Dock="Right" Content="参照…" Width="65" Margin="0,2,6,6" Click="ToolBrowse_Click" />
+                            <TextBox x:Name="ToolPathBox" Text="{Binding Path, UpdateSourceTrigger=PropertyChanged}" />
+                        </DockPanel>
+                        <TextBlock Text="説明" />
+                        <TextBox Text="{Binding Description, UpdateSourceTrigger=PropertyChanged}"
+                                 AcceptsReturn="True" TextWrapping="Wrap" Height="70" />
+                        <TextBlock Text="許可する第1引数（1行1件、空欄で制限なし）" TextWrapping="Wrap" />
+                        <TextBox Text="{Binding AllowedArguments, UpdateSourceTrigger=PropertyChanged}"
+                                 AcceptsReturn="True" Height="50" />
+                        <TextBlock Text="起動時の検証引数（1行1件、例 --version）" TextWrapping="Wrap" />
+                        <TextBox Text="{Binding VersionArgs, UpdateSourceTrigger=PropertyChanged}"
+                                 AcceptsReturn="True" Height="50" />
+                        <TextBlock Text="タイムアウト（秒）" />
+                        <TextBox Text="{Binding TimeoutSeconds, UpdateSourceTrigger=PropertyChanged}" />
+                        <CheckBox Content="実行前の承認必須" IsChecked="{Binding RequiresApproval}" />
+                    </StackPanel>
+                </ScrollViewer>
+            </DockPanel>
         </Grid>
     </Grid>
 </Window>

@@ -5,8 +5,6 @@ namespace Agent.App;
 
 /// <summary>
 /// 設定専用の別画面（Issue #52）。左にカテゴリツリー、右に設定項目を並べる。
-/// カテゴリは編集できる設定項目次第で増やす。今は「現在の設定」（読み取り専用）／
-/// 「対象フォルダ」（folders.json 編集）／「人格」（persona.md 編集。Issue #51）。
 /// 保存しても反映は再起動後（設定は起動時に1回だけ読む）。
 /// </summary>
 public partial class SettingsWindow : System.Windows.Window
@@ -44,6 +42,7 @@ public partial class SettingsWindow : System.Windows.Window
 
         InitializeFolderEditor();
         InitializePersonaEditor();
+        InitializeToolEditor();
         // 初期表示の組み立てに失敗しても画面自体は開き、理由を表示する
         TryRefreshCurrentSettings();
     }
@@ -71,6 +70,9 @@ public partial class SettingsWindow : System.Windows.Window
             ? System.Windows.Visibility.Visible
             : System.Windows.Visibility.Collapsed;
         FoldersPanel.Visibility = tag == "folders"
+            ? System.Windows.Visibility.Visible
+            : System.Windows.Visibility.Collapsed;
+        ToolsPanel.Visibility = tag == "tools"
             ? System.Windows.Visibility.Visible
             : System.Windows.Visibility.Collapsed;
         PersonaPanel.Visibility = tag == "persona"
@@ -360,6 +362,74 @@ public partial class SettingsWindow : System.Windows.Window
         catch (Exception ex)
         {
             PersonaStatusText.Text = $"保存に失敗しました: {ex.Message}";
+        }
+    }
+
+    // ===== ツール =====
+
+    private void InitializeToolEditor()
+    {
+        var tools = _editor.LoadToolsForEditing();
+        if (tools.ReadFailed)
+        {
+            ToolsPanel.IsEnabled = false;
+            ToolEditStatusText.Text = $"{tools.SourcePath} を読み込めませんでした。ファイルを確認して設定を開き直してください。";
+            return;
+        }
+
+        foreach (var item in tools.Entries)
+            ToolEditList.Items.Add(item);
+        if (ToolEditList.Items.Count > 0)
+            ToolEditList.SelectedIndex = 0;
+
+        var source = tools.SourcePath switch
+        {
+            null => "tools.json はまだありません。「追加」で登録できます。",
+            var path when path != _editor.ToolsPath => $"読み込み元: {path}（保存後は保存先を優先）。",
+            _ => "",
+        };
+        ToolEditStatusText.Text = $"{source}保存先: {_editor.ToolsPath}";
+    }
+
+    private void ToolSelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e) =>
+        ToolFields.ScrollToTop();
+
+    private void ToolAdd_Click(object sender, System.Windows.RoutedEventArgs e)
+    {
+        var item = new ToolEditItem();
+        ToolEditList.Items.Add(item);
+        ToolEditList.SelectedItem = item;
+        ToolEditList.ScrollIntoView(item);
+        ToolIdBox.Focus();
+    }
+
+    private void ToolRemove_Click(object sender, System.Windows.RoutedEventArgs e)
+    {
+        int index = ToolEditList.SelectedIndex;
+        if (index < 0)
+            return;
+        ToolEditList.Items.RemoveAt(index);
+        ToolEditList.SelectedIndex = Math.Min(index, ToolEditList.Items.Count - 1);
+    }
+
+    private void ToolBrowse_Click(object sender, System.Windows.RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "実行ファイル (*.exe)|*.exe|すべてのファイル|*.*" };
+        if (dialog.ShowDialog(this) == true)
+            ToolPathBox.SetCurrentValue(System.Windows.Controls.TextBox.TextProperty, dialog.FileName);
+    }
+
+    private void ToolSave_Click(object sender, System.Windows.RoutedEventArgs e)
+    {
+        try
+        {
+            _editor.SaveTools(ToolEditList.Items.Cast<ToolEditItem>());
+            ToolEditStatusText.Text = $"保存しました: {_editor.ToolsPath}。反映は再起動後です。";
+            _reportStatus("状態: tools.json を保存しました（反映は再起動後）");
+        }
+        catch (Exception ex)
+        {
+            ToolEditStatusText.Text = $"保存できませんでした。{ex.Message}";
         }
     }
 }

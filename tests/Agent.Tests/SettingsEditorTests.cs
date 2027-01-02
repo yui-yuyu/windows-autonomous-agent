@@ -1,3 +1,5 @@
+using Agent.Core.Tools;
+using System.Text.Json.Nodes;
 using Agent.Core.Settings;
 
 namespace Agent.Tests;
@@ -81,5 +83,84 @@ public sealed class SettingsEditorTests : IDisposable
         Assert.Equal(path, result.SourcePath);
         Assert.True(result.ReadFailed);
         Assert.Empty(result.Entries);
+    }
+
+    [Fact]
+    public void ToolsRoundTripBundledDefinitionsAndPreferSavedCopy()
+    {
+        var editor = new SettingsEditor(Load());
+        var missing = editor.LoadToolsForEditing();
+        Assert.Null(missing.SourcePath);
+        Assert.False(missing.ReadFailed);
+        Assert.Empty(missing.Entries);
+
+        var legacy = Path.Combine(AppData, "WindowsAutonomousAgent", "tools.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(legacy)!);
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures", "tools.json"), legacy);
+        var original = File.ReadAllText(legacy);
+        var loaded = editor.LoadToolsForEditing();
+        Assert.False(loaded.ReadFailed);
+        Assert.Equal(legacy, loaded.SourcePath);
+        Assert.Equal(["xleak", "pdftotext", "pandoc"], loaded.Entries.Select(t => t.Id));
+
+        editor.SaveTools(loaded.Entries);
+        var path = Path.Combine(Exe, "config", "tools.json");
+        var saved = File.ReadAllText(path);
+        Assert.Contains("読み取り", saved);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(original), JsonNode.Parse(saved)));
+
+        var item = loaded.Entries[0];
+        item.AllowedArguments = "read\r\nwrite";
+        item.VersionArgs = "--check\nfile name";
+        item.RequiresApproval = true;
+        editor.SaveTools([item]);
+        var reopened = editor.LoadToolsForEditing();
+        Assert.Equal(path, reopened.SourcePath);
+        Assert.True(Assert.Single(reopened.Entries).RequiresApproval);
+        var tool = ToolRegistry.LoadFromFile(path).GetRequired("xleak");
+        Assert.Equal(["read", "write"], tool.AllowedArguments);
+        Assert.Equal(["--check", "file name"], tool.VersionArgs);
+        Assert.Equal(original, File.ReadAllText(legacy));
+
+        editor.SaveTools([]);
+        Assert.Empty(editor.LoadToolsForEditing().Entries);
+        Assert.False(editor.LoadToolsForEditing().ReadFailed);
+    }
+
+    [Theory]
+    [InlineData("{")]
+    [InlineData("{}")]
+    [InlineData("{\"tools\":null}")]
+    [InlineData("{\"tools\":[null]}")]
+    public void BrokenToolsConfigDoesNotFallBack(string json)
+    {
+        var editor = new SettingsEditor(Load());
+        var legacy = Path.Combine(AppData, "WindowsAutonomousAgent", "tools.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(legacy)!);
+        File.WriteAllText(legacy, "{\"tools\":[]}");
+        Directory.CreateDirectory(Path.GetDirectoryName(editor.ToolsPath)!);
+        File.WriteAllText(editor.ToolsPath, json);
+        var result = editor.LoadToolsForEditing();
+        Assert.Equal(editor.ToolsPath, result.SourcePath);
+        Assert.True(result.ReadFailed);
+        Assert.Empty(result.Entries);
+    }
+
+    [Theory]
+    [InlineData("ABC", "b.exe", "60")]
+    [InlineData(" ", "b.exe", "60")]
+    [InlineData("b", " ", "60")]
+    [InlineData("b", "b.exe", "0")]
+    [InlineData("b", "b.exe", "-1")]
+    [InlineData("b", "b.exe", "abc")]
+    public void InvalidToolLeavesExistingFileUntouched(string id, string path, string timeout)
+    {
+        var editor = new SettingsEditor(Load());
+        var first = new ToolEditItem { Id = "abc", Path = "a.exe" };
+        editor.SaveTools([first]);
+        var before = File.ReadAllText(editor.ToolsPath);
+        var invalid = new ToolEditItem { Id = id, Path = path, TimeoutSeconds = timeout };
+        Assert.Throws<ArgumentException>(() => editor.SaveTools([first, invalid]));
+        Assert.Equal(before, File.ReadAllText(editor.ToolsPath));
     }
 }

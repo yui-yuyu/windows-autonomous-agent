@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <None Include="../../config/tools.json" Link="Fixtures/tools.json" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../../src/Agent.App/KnowledgeReload.cs" Link="KnowledgeReload.cs" />
     <Compile Include="../../src/Agent.App/StateSaveQueue.cs" Link="StateSaveQueue.cs" />
     <Compile Include="../../src/Agent.App/ReportPresentation.cs" Link="ReportPresentation.cs" />

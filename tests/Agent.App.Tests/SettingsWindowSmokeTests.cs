@@ -38,6 +38,10 @@ public sealed class SettingsWindowSmokeTests
                 Assert.Equal(Visibility.Collapsed, window.FoldersPanel.Visibility);
                 Assert.Equal(Visibility.Visible, window.PersonaPanel.Visibility);
 
+                SelectCategory(window, "tools");
+                Assert.Equal(Visibility.Collapsed, window.PersonaPanel.Visibility);
+                Assert.Equal(Visibility.Visible, window.ToolsPanel.Visibility);
+
                 SelectCategory(window, "current");
                 Assert.Equal(Visibility.Visible, window.CurrentPanel.Visibility);
             }

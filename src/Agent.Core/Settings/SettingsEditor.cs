@@ -1,7 +1,7 @@
 namespace Agent.Core.Settings;
 
 /// <summary>次回起動用の設定。開くたびに探索し、保存先は常に exe 側とする。</summary>
-public sealed class SettingsEditor
+public sealed partial class SettingsEditor
 {
     private readonly SettingsDirectories _directories;
     private readonly string _workRoot;

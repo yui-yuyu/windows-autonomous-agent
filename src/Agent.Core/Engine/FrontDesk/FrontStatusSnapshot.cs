@@ -178,9 +178,10 @@ public static class FrontStatusSnapshot
                 lines.AddRange(framework.Lessons.TakeLast(3).Select(l => $"  - {l}"));
             }
         }
-        lines.Add($"- 全体の累計トークン: 入力 {state.TotalInputTokens:N0}" +
-                  $"（読 {state.TotalCachedReadTokens:N0}／書 {state.TotalCacheWriteTokens:N0}）" +
-                  $" / 出力 {state.TotalOutputTokens:N0} / 合計 {state.TotalTokens:N0}");
+        var totals = state.GetUsageSnapshot();
+        lines.Add($"- 全体の累計トークン: 入力 {totals.InputTokens:N0}" +
+                  $"（読 {totals.CachedReadTokens:N0}／書 {totals.CacheWriteTokens:N0}）" +
+                  $" / 出力 {totals.OutputTokens:N0} / 合計 {totals.TotalTokens:N0}");
         return string.Join("\n", lines);
     }
 

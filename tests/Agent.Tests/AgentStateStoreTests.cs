@@ -1,3 +1,4 @@
+using Agent.Core.Models;
 using Agent.Core.State;
 
 namespace Agent.Tests;
@@ -224,5 +225,19 @@ public sealed class AgentStateStoreTests : IDisposable
         Assert.NotNull(result.Error);
         Assert.Equal(StateSaveResult.Blocked, await store.SaveAsync(result.State, token));
         Assert.Equal("{", await File.ReadAllTextAsync(path, token));
+    }
+
+    [Fact]
+    public async Task SavedTotalsSurviveFurtherAddsAndRoundTrip()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var store = new AgentStateStore(StatePath);
+        var state = (await store.LoadAsync(token)).State;
+        var delta = new TokenUsage(7, 2, 10, 3, 1);
+        state.AddUsage(delta);
+        var copy = state.ShallowCopyForSave();
+        state.AddUsage(delta);
+        Assert.Equal(StateSaveResult.Saved, await store.SaveAsync(copy, token));
+        Assert.Equal(delta, (await store.LoadAsync(token)).State.GetUsageSnapshot());
     }
 }

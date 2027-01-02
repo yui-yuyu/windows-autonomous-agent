@@ -668,9 +668,7 @@ public sealed partial class GoalCycleEngine
     /// <summary>現在の見込み累計（状態の累計＋今サイクルの消費途中分）を発行する。</summary>
     private void EmitTokenProgress(CycleExecutionContext cycle)
     {
-        var totals = new TokenUsage(
-            _state.TotalInputTokens, _state.TotalOutputTokens, _state.TotalTokens,
-            _state.TotalCachedReadTokens, _state.TotalCacheWriteTokens)
+        var totals = _state.GetUsageSnapshot()
             .Add(cycle.LiveUsage).Normalized();
         SafeInvoke(() => TokenUsageUpdated?.Invoke(
             new TokenUsageProgressInfo(cycle.CycleNumber, totals)));

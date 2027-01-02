@@ -1051,9 +1051,7 @@ public partial class MainWindow : System.Windows.Window
     /// <summary>累計トークン消費をステータス付近に小さく表示する。</summary>
     private void UpdateTokenUsageDisplay()
     {
-        UpdateTokenUsageDisplay(new TokenUsage(
-            _state.TotalInputTokens, _state.TotalOutputTokens, _state.TotalTokens,
-            _state.TotalCachedReadTokens, _state.TotalCacheWriteTokens));
+        UpdateTokenUsageDisplay(_state.GetUsageSnapshot());
     }
 
     private void UpdateTokenUsageDisplay(TokenUsage totals)

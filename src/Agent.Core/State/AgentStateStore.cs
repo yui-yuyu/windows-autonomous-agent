@@ -158,7 +158,7 @@ public sealed class AgentStateStore
         await using (var stream = File.Create(tempPath))
         {
             await JsonSerializer.SerializeAsync(
-                stream, state, JsonOptions, cancellationToken);
+                stream, state.ShallowCopyForSave(), JsonOptions, cancellationToken);
             await stream.FlushAsync(cancellationToken);
         }
         File.Move(tempPath, _filePath, overwrite: true);
